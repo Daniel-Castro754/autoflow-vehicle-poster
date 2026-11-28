@@ -470,7 +470,11 @@ try {
   await assert.rejects(submit(historicalProposal,historicalSource,saleClient),error=>error.status===409)
   assert.equal(snapshot(),historicalBefore)
   const reviewedAudit=db.prepare("SELECT action,resource_id resourceId,details FROM integration_audit_events WHERE organization_id=? AND action IN ('stock:update','stock:sell') AND outcome='allowed' ORDER BY id").all(org)
-  assert.deepEqual(reviewedAudit.map(a=>[a.action,a.resourceId]),[['stock:update',reviewId],['stock:sell',reviewId]])
+  assert.deepEqual(reviewedAudit.map(a=>[a.action,a.resourceId]),[['stock:update',String(reviewId)],['stock:sell',String(reviewId)]])
+  assert.deepEqual(reviewedAudit.map(a=>JSON.parse(a.details)),[
+    {before:{price:68000,km:80000},after:{price:69000,km:81000}},
+    {before:{status:'Pronto'},after:{status:'Vendido'}},
+  ])
   assert(!JSON.stringify(reviewedAudit).includes(reviewRow.vin))
   await api('/integrations/credentials/'+saleGrant.id+'/revoke',{method:'POST'})
   await assert.rejects(submit(historicalProposal,historicalSource,saleClient),error=>error.status===401)
