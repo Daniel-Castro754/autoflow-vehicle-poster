@@ -124,7 +124,7 @@ export async function handleIntegrationRoute(
           db.prepare(`INSERT INTO integration_audit_events
             (organization_id,credential_id,actor_user_id,action,resource_type,resource_id,outcome,details)
             VALUES (?,?,?,?,'vehicle',?,'allowed',?)`).run(current.organizationId,current.credentialId,current.createdBy,scope,
-              result.vehicleId!,JSON.stringify({before:result.before,after:result.after}))
+              String(result.vehicleId),JSON.stringify({before:result.before,after:result.after}))
         }else audit(db,current,req,scope,'denied')
         response={status:result.applied?200:409,data:result}
       }
