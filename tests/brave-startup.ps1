@@ -33,6 +33,47 @@ $snapshot.policy.managed=1
 $recovery=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery | ForEach-Object {$_.state}) -join ','
 if ($recovery -cne 'eligible,execution_or_review,disabled') { throw 'Plano gerenciado incorreto.' }
 $snapshot.policy.managed=0
+function Assert-RecoveryFirst($expected) {
+    $actual=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery)
+    if ($actual[0].state -cne $expected -or $actual[1].state -cne 'execution_or_review' -or $actual[2].state -cne 'disabled') {
+        throw ('Plano de recuperacao inesperado: '+($actual.state -join ','))
+    }
+}
+$config | Add-Member -NotePropertyName legacyRecovery -NotePropertyValue $true
+$snapshot | Add-Member -NotePropertyName legacyAutopilot -NotePropertyValue 1
+Assert-RecoveryFirst 'consumer_not_confirmed_enabled'
+$snapshot.accounts[0] | Add-Member -NotePropertyName lastConsumerAutoRun -NotePropertyValue 1
+Assert-RecoveryFirst 'eligible'
+$snapshot.accounts[0].lastConsumerAutoRun=0
+Assert-RecoveryFirst 'consumer_not_confirmed_enabled'
+$snapshot.accounts[0].lastConsumerAutoRun=$null
+Assert-RecoveryFirst 'consumer_not_confirmed_enabled'
+$snapshot.accounts[0].lastConsumerAutoRun=1
+$snapshot.legacyAutopilot=0
+Assert-RecoveryFirst 'legacy_autopilot_disabled'
+$snapshot.legacyAutopilot=1
+$snapshot.accounts[0].ownerActive=0
+Assert-RecoveryFirst 'legacy_owner_inactive'
+$snapshot.accounts[0].ownerActive=1
+$snapshot.accounts[0].paused=1
+Assert-RecoveryFirst 'server_paused'
+$snapshot.accounts[0].paused=0
+$snapshot.accounts[0].active=1
+Assert-RecoveryFirst 'execution_or_review'
+$snapshot.accounts[0].active=0
+$snapshot.policy.managed=1
+$snapshot.policy.enabled=0
+Assert-RecoveryFirst 'central_disabled'
+$snapshot.policy.enabled=1
+$snapshot.policy.managed=0
+$config.legacyRecovery=$false
+Assert-RecoveryFirst 'central_management_required'
+$config.legacyRecovery='true'
+$rejected=$false
+try { Get-AutoFlowBravePlan $config $local $snapshot -Recovery | Out-Null } catch {$rejected=$true}
+if (-not $rejected) { throw 'Opt-in textual aceito.' }
+$config.legacyRecovery=$false
+Write-Host 'OK: legacy recovery requires explicit opt-in, enabled consumer, active owner and autopilot.'
 $now=[DateTime]::UtcNow
 if ((Get-AutoFlowBraveRecoveryState $null $now) -cne 'eligible') { throw 'Primeira tentativa bloqueada.' }
 $prior=[pscustomobject]@{version=1;attemptAt=$now.AddMinutes(-3).ToString('o')}

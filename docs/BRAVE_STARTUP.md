@@ -35,9 +35,9 @@ abertura, a rodada toda é ignorada, inclusive processos em segundo plano.
 Não identifica janelas por perfil, não desativa restauração nativa do navegador
 e não garante ausência de corridas com abertura manual ou mudança de fila.
 
-A recuperação periódica é opcional: após homologação do gerenciamento central, confira `start-brave-session.ps1 -PlanOnly -Recovery` e instale `install-brave-recovery-task.ps1 -Enable` somente se aprovado. A tarefa consulta a política, tenta apenas quando Brave está completamente fechado, respeita cooldown de 20 minutos e não fecha processos. A pausa local da extensão é
-preservada mas não pode ser inferida por SQLite; mantenha esses perfis
-desabilitados no arquivo de configuração até homologação explícita.
+A recuperação periódica é opcional. Em modo central, continua sujeita à política central. No modo legado, somente um opt-in explícito `"legacyRecovery": true` no nível raiz de `brave-startup.json` permite a recuperação: exige piloto automático habilitado, proprietário ativo e último estado do consumidor registrado como habilitado. Um estado ausente ou pausado impede a abertura. A última observação não comprova o estado local atual. Não altera a configuração de autonomia nem reativa a extensão.
+
+Confira `start-brave-session.ps1 -PlanOnly -Recovery` e instale `install-brave-recovery-task.ps1 -Enable` somente após homologação explícita. A tarefa tenta apenas quando Brave está completamente fechado, respeita cooldown de 20 minutos e não fecha processos. Mantenha perfis não homologados desabilitados na configuração. Não recupera um perfil individual enquanto Brave está aberto, nem resolve autenticação ou trabalhos em revisão.
 O marcador `%LOCALAPPDATA%\AutoFlow\brave-maintenance.flag` impede abertura;
 também respeita docker-maintenance.flag. Desabilitar a tarefa no Agendador
 impede novas execuções automáticas, sem fechar janelas existentes.
