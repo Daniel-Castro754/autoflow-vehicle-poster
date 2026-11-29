@@ -145,6 +145,43 @@ confirmação de aplicação vinculada a sessão. Sem nova migration.
 Nenhuma ativação administrativa existe ainda. Não altere central_managed
 em produção. Testes locais usam fila simulada e banco temporário.
 
+## Fase B.2.3 — ativação administrativa em duas etapas
+
+GET /api/operations/autonomy apresenta activationReadiness: ready,
+blockers, activeWork, compatibleAccountIds. A extensão atualizada
+declara protocol:2 no heartbeat quando a identificação local atende
+ao formato exigido. Protocolo 1 permanece aceito, mas não é sinal de
+compatibilidade gerenciada. A capacidade é autodeclarada, expira em
+cinco minutos e exige recibo da revisão atual. Não comprova login,
+identidade exclusiva, aplicação ou ausência de bloqueios locais.
+
+POST /api/operations/autonomy/activate (admin ativo, máximo 2 KiB):
+corpo exato {expectedRevision,confirm:"activate_managed_stopped"}.
+A operação exige revisão vigente, piloto recorrente e auto_publish
+legados desligados, nenhuma execução filling ou lease vigente na
+organização, inventário limitado e ao menos um perfil Facebook associado
+com recibo recente de protocolo 2. A mesma verificação é repetida em
+BEGIN IMMEDIATE. Perfis offline ou legados não impedem por si só a
+migração: ficam sujeitos à barreira de reserva do servidor.
+
+O cutover grava central_managed=1 e enabled=0, preserva os modos
+individuais, incrementa revisão e registra no audit o evento
+management_activated (changes com kind, before e after). Não altera
+pausas, trabalhos, leases, evidências nem settings legados. Não pode
+voltar para o modo legado; repetir a ativação retorna 409. A autorização
+posterior exige PATCH explícito com revisão atual. Desativar enabled
+bloqueia novas reservas de toda a organização, não cancela trabalhos
+já iniciados. O relatório não afirma que a extensão aplicou a política.
+
+As fases anteriores descrevem o estado dos respectivos PRs: a rota de
+ativação agora existe, mas a interface administrativa ainda não foi
+construída. Não execute a ativação na instalação real antes da conclusão
+da homologação integrada e backup. Não altere central_managed por SQL.
+Todos os modos gerenciados capazes de consumir permanecem supervisionados;
+não há publicação automática, remoção remota de pausa local, confirmação
+de aplicação vinculada a sessão ou execução manual gerenciada nesta fase.
+Sem nova migration. Testes em banco temporário e navegador simulado.
+
 ## Próximas fases (não implementadas aqui)
 
 B: separar pausa voluntária, emergência e bloqueios de segurança; protocolo
