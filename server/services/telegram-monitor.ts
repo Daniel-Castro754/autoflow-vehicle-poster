@@ -120,7 +120,7 @@ function collect(db:DatabaseSync,org:number,now:number){
       })
       // Preserve the existing summary if this optional analysis fails.
       let supervision='Supervisão operacional indisponível nesta consulta.'
-      try{supervision=supervisorReport(db,org,true)}catch{logger.warn('TelegramMonitor','Diagnóstico de supervisão indisponível',{organizationId:org})}
+      try{supervision=supervisorReport(db,org,true,now)}catch{logger.warn('TelegramMonitor','Diagnóstico de supervisão indisponível',{organizationId:org})}
       claim(db,org,{key:'daily:'+day,text:['📊 AutoFlow — resumo até '+clock(now),'Confirmações registradas hoje: '+confirmed.n,'Trabalhos com erro hoje: '+errors.n,'Aguardando revisão (atual): '+count('awaiting_confirmation'),'Pendentes (atual): '+count('pending'),'Perfis online: '+online+'/'+accounts.length,...lines,'',supervision].join('\n')},now,items)
     }
     const events=db.prepare('SELECT e.id,e.event_type type,e.created_at createdAt,e.details,j.id jobId,j.scheduled_at scheduledAt,a.label accountLabel,v.year,v.make,v.model,l.canonical_url url FROM publication_job_events e JOIN publication_jobs j ON j.id=e.publication_job_id AND j.organization_id=e.organization_id JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id LEFT JOIN social_accounts a ON a.id=j.social_account_id AND a.organization_id=j.organization_id LEFT JOIN publication_listing_ledger l ON l.publication_job_id=j.id AND l.organization_id=j.organization_id WHERE e.organization_id=? AND e.id>? ORDER BY e.id LIMIT 100').all(org,row.cursor) as Array<{id:number;type:string;createdAt:string;details:string;jobId:number;scheduledAt:string|null;accountLabel:string|null;year:number;make:string;model:string;url:string|null}>
