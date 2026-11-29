@@ -448,6 +448,7 @@ async function applyManagedQueue(queue, original) {
   // autoRun is an observed consumer setting, not a source of authorization.
   await chrome.storage.local.set({ autoRun: Boolean(allowed), autoRunManaged: true })
   if (isKnownPolicy(policy,original.activeAccountId) && policy.enforcement==='managed_guard' &&
+    queue.automation?.autoPublish===false && queue.automation?.autonomousMode===false && Array.isArray(queue.jobs) &&
     typeof state.instanceId==='string' && /^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId))
     managedApplication={accountId:state.activeAccountId,instanceId:state.instanceId,revision:policy.revision,running:Boolean(allowed),checkedAt:Date.now()}
   return { managed: true, authorization: allowed ? {protocol:2,revision:policy.revision} : null }
