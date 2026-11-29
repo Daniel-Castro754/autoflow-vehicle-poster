@@ -13,6 +13,7 @@ async function runConsumer(queue, network = {}, settings = {}) {
     activeAccountId: 4,
     token: 'extension-token',
     instanceId: 'worker-1',
+    ...(settings.localPauseReason ? { localPauseReason: settings.localPauseReason } : {}),
   }
   const requests = []
   const createdTabs = []
@@ -122,7 +123,7 @@ async function runConsumer(queue, network = {}, settings = {}) {
       return { ok: true, status: 200, json: async () => queue }
     }
     if (String(url).includes('/extension/presence')) {
-      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+      return { ok: true, status: 200, json: async () => ({ ok: true, autonomyPolicy: network.stagedPolicy }) }
     }
     if (String(url).includes('/prepare')) {
       return {
@@ -613,4 +614,43 @@ console.log('✓ Fechamento de aba preserva evidências e resultados; alarme ún
   assert(result.requests.filter(r=>r.url.includes('/extension/presence')).length>reports.length)
   assert.equal(result.stored.autoRunManuallyPaused,true)
   console.log('✓ Recovery precheck failure reports scoped liveness without dispatch, lease renewal or unpause.')
+}
+
+ 
+// The staged protocol observes policy and pause reasons even while stopped.
+// It must never use a desired policy as operational authorization.
+{
+  const network={stagedPolicy:{schemaVersion:1,enforcement:'staged_only',revision:8,enabled:true,
+    profile:{accountId:4,desiredMode:'full',desiredAutomaticConsumption:true}}}
+  const result=await runConsumer({jobs:[{jobId:22,jobStatus:'pending'}]},network,
+    {autoRun:false,autoRunManuallyPaused:true,localPauseReason:{accountId:4,code:'operator_pause'}})
+  const reports=()=>result.requests.filter(r=>r.url.includes('/extension/presence')).map(r=>JSON.parse(r.options.body).autonomySync)
+  result.listeners.startup()
+  for(let i=0;i<50;i++)await new Promise(resolve=>setImmediate(resolve))
+  assert(reports().some(r=>r?.receivedRevision===8&&r.localPause==='operator_pause'))
+  assert.equal(result.stored.autoRun,false)
+  assert.equal(result.createdTabs.length,0)
+  assert(!result.requests.some(r=>r.url.includes('/prepare')))
+  network.stagedPolicy={...network.stagedPolicy,revision:9}
+  result.listeners.alarm({name:'autoflow-heartbeat'})
+  for(let i=0;i<50;i++)await new Promise(resolve=>setImmediate(resolve))
+  assert(reports().some(r=>r?.receivedRevision===9))
+  result.stored.localPauseReason={accountId:99,code:'operator_pause'}
+  result.listeners.alarm({name:'autoflow-heartbeat'})
+  for(let i=0;i<50;i++)await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(reports().at(-1).localPause,'legacy_unknown')
+  assert.equal(result.stored.autoRunManuallyPaused,true)
+  assert.equal(result.createdTabs.length,0)
+  network.stagedPolicy={...network.stagedPolicy,profile:{...network.stagedPolicy.profile,accountId:99}}
+  result.listeners.alarm({name:'autoflow-heartbeat'})
+  for(let i=0;i<50;i++)await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(reports().at(-1).receivedRevision,null)
+  console.log('✓ Staged autonomy receipt: paused synchronization, revision changes, foreign response rejection and no dispatch.')
+}
+{
+  const result=await runConsumer({jobs:[{jobId:22,jobStatus:'pending',locked:false,publishUncertain:false}]},
+    {marketplaceReady:false})
+  assert.equal(result.stored.localPauseReason.code,'facebook_not_ready')
+  assert.equal(result.stored.localPauseReason.accountId,4)
+  assert.equal(result.stored.autoRunManuallyPaused,true)
 }
