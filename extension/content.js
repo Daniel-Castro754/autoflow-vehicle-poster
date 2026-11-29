@@ -681,14 +681,30 @@
         visible(option) && option.getAttribute('aria-disabled') !== 'true' &&
         locationMatches(option.innerText, target)) : []
     }
-    if (!await waitForDom(() => matching().length > 0, 6000)) return false
-    await sleep(350)
+    // Suggestions can arrive in batches or be replaced as the UI settles.
+    // Wait for one stable exact city/state option; never select an ambiguous
+    // match or write the location a second time in this execution.
+    let candidate = null
+    let stableSince = 0
+    const stable = await waitForDom(() => {
+      if (hasHumanChallenge()) return null
+      const matches = matching()
+      const current = matches.length === 1 ? matches[0] : null
+      if (current !== candidate) {
+        candidate = current
+        stableSince = Date.now()
+      }
+      return current && Date.now() - stableSince >= 350 ? current : null
+    }, 8000)
+    if (!stable || hasHumanChallenge()) return false
     const matches = matching()
-    if (matches.length !== 1 || hasHumanChallenge()) return false
-    matches[0].click()
-    if (!await waitForDom(() => locationConfirmed(labels, target, true), 2500)) return false
+    if (matches.length !== 1 || matches[0] !== stable) return false
+    stable.click()
+    // Allow the selection acknowledgement to arrive after a delayed render.
+    // Observe only: a timeout must not trigger another click or text write.
+    if (!await waitForDom(() => !hasHumanChallenge() && locationConfirmed(labels, target, true), 6000)) return false
     await sleep(350)
-    return locationConfirmed(labels, target, true)
+    return !hasHumanChallenge() && locationConfirmed(labels, target, true)
   }
 
   function contextError(error) {
