@@ -276,3 +276,58 @@ estar funcional no contexto desktop-linux. Caminhos nao padrao do
 executavel exigem ajuste ou o inicio nativo do Docker Desktop. O teste
 offline valida sintaxe e classificacao de estados, nao comprova a
 execucao real da tarefa, reinicio do Windows ou disponibilidade 24/7.
+
+
+## Etapa 5.2 — Monitor externo de infraestrutura
+
+O monitor consulta o contexto local desktop-linux, a identidade e o healthcheck
+do container Compose e, quando este esta saudavel, a resposta JSON ready da
+API em 127.0.0.1:3333. Nao segue redirecionamentos, nao usa proxy HTTP e nao
+transmite credenciais. O parametro -Port permite ajustar a porta local.
+Nao executa nenhuma recuperacao, alteracao no Docker ou acesso ao banco.
+
+Estados: ready, waiting (inicializacao), stopped (parado/pausado),
+engine_unavailable, container_unavailable, unhealthy, api_unavailable
+e unexpected_container. Os dois primeiros estados de espera/parada
+nao sao incidentes; o monitor nao distingue a causa exata de cada falha.
+O registro contem horario UTC, estado, inicio do estado observado,
+contagem de observacoes consecutivas e indicador de incidente.
+Observacoes consecutivas nao comprovam continuidade durante intervalos
+em que o PC ou a tarefa esteve desligado.
+
+Estado mais recente: %LOCALAPPDATA%\AutoFlow\docker-monitor-state.json.
+Historico de transicoes: docker-monitor.log e docker-monitor.log.1
+no mesmo diretorio, rotacao a partir de 256 KiB. Nao grava respostas
+brutas do Docker/API. Estado ilegivel ou invalido inicia nova contagem.
+
+Teste offline, sem executar consultas reais:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\docker-startup.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\docker-monitor.ps1
+```
+
+Apos homologacao, na instalacao principal:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\monitor-docker-infrastructure.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\monitor-docker-infrastructure.ps1 -Status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-docker-monitor-task.ps1 -PlanOnly
+```
+
+Para autorizar a tarefa recorrente, separadamente:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-docker-monitor-task.ps1 -IntervalMinutes 2
+Get-ScheduledTask -TaskName "AutoFlow - Monitor Infraestrutura"
+```
+
+Intervalo de 2 a 60 minutos. Tarefa interativa limitada a um minuto por
+execucao, sem elevacao, sem sobreposicao pelo Agendador e mutex de sessao,
+sem substituir tarefa existente. Desabilitar com Disable-ScheduledTask
+-TaskName "AutoFlow - Monitor Infraestrutura". Nao instalar em worktrees.
+A consulta -Status mostra a ultima observacao, nao uma checagem nova.
+O monitor depende de sessao Windows ativa, Docker CLI e disco local.
+Nao monitora a partir de outra maquina, nao acorda o PC e nao envia
+alertas pelo Telegram nesta etapa. A tarefa e os probes reais ainda
+precisam de homologacao Windows; testes offline nao comprovam disponibilidade.
