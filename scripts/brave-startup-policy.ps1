@@ -2,7 +2,7 @@
 # Pure validation and planning. No browser state or account is mutated.
 function Get-AutoFlowBravePlan {
     param($Config,$LocalState,$Snapshot)
-    if ($Config.version -ne 1 -or $Config.organizationId -isnot [int] -or $Config.organizationId -lt 1 -or
+    if ($Config.version -ne 1 -or ($Config.organizationId -isnot [int] -and $Config.organizationId -isnot [long]) -or $Config.organizationId -lt 1 -or
         $Config.profiles -isnot [array] -or $Config.profiles.Count -lt 1 -or $Config.profiles.Count -gt 4) {
         throw 'Configuracao Brave invalida.'
     }
@@ -12,7 +12,7 @@ function Get-AutoFlowBravePlan {
     }
     $ids=@{}; $dirs=@{}
     foreach ($p in $Config.profiles) {
-        if ($p.id -isnot [int] -or $p.id -lt 1 -or $p.directory -isnot [string] -or
+        if (($p.id -isnot [int] -and $p.id -isnot [long]) -or $p.id -lt 1 -or $p.directory -isnot [string] -or
             $p.directory -cnotmatch '^(Default|Profile [1-9][0-9]{0,3})$' -or
             $p.name -isnot [string] -or $p.name.Length -lt 1 -or $p.name.Length -gt 120 -or
             $p.enabled -isnot [bool] -or $ids.ContainsKey($p.id) -or $dirs.ContainsKey($p.directory)) {
