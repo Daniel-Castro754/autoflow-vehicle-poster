@@ -1,11 +1,12 @@
 #requires -version 5.1
 [CmdletBinding()]
-param([switch]$Status,[ValidateRange(1,65535)][int]$Port=3333)
+param([switch]$Status,[ValidateRange(1,65535)][int]$Port=3333,[ValidateRange(2,60)][int]$IntervalMinutes=2,[switch]$RecoverEngine)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'docker-startup-policy.ps1')
 . (Join-Path $PSScriptRoot 'docker-local-cli.ps1')
 . (Join-Path $PSScriptRoot 'docker-monitor-policy.ps1')
+. (Join-Path $PSScriptRoot 'docker-recovery-policy.ps1')
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ($root -match '[\\/]worktrees[\\/]' -or -not (Test-Path -LiteralPath (Join-Path $root 'data\autoflow.db') -PathType Leaf)) {
     throw 'Execute somente na instalacao principal.'
@@ -60,13 +61,39 @@ try {
     }
     $state=Get-AutoFlowInfrastructureState $engine.Ok $line $api
     $previous=Read-AutoFlowMonitorRecord $path
-    $record=New-AutoFlowMonitorRecord $state $previous ([DateTime]::UtcNow)
+    $record=New-AutoFlowMonitorRecord $state $previous ([DateTime]::UtcNow) $IntervalMinutes
+    $recoveryPath=Join-Path $dir 'docker-recovery-attempts.json'
+    $maintenancePath=Join-Path $dir 'docker-maintenance.flag'
+    $desktop=Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+    $desktopRunning=$null -ne (Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue)
+    $now=[DateTime]::UtcNow
+    $journal=Read-AutoFlowRecoveryJournal $recoveryPath $now
+    $decision=Get-AutoFlowEngineRecoveryDecision $record $journal.Attempts $now $RecoverEngine.IsPresent (Test-Path -LiteralPath $maintenancePath) $desktopRunning (Test-Path -LiteralPath $desktop -PathType Leaf) $journal.Valid
+    if ($decision -eq 'launch_desktop') {
+        # Recheck the engine, pause marker and desktop process immediately
+        # before reserving a durable attempt. Never restart a container.
+        $fresh=Invoke-LocalDocker 'info --format "{{.ServerVersion}}"'
+        if ($fresh.Ok -or (Test-Path -LiteralPath $maintenancePath) -or (Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue)) {
+            $decision='state_changed'
+        } else {
+            try {
+                Save-AutoFlowRecoveryAttempt $recoveryPath $journal.Attempts ([DateTime]::UtcNow)
+                if ((Test-Path -LiteralPath $maintenancePath) -or (Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue)) {
+                    $decision='state_changed'
+                } else {
+                    Start-Process -FilePath $desktop -ErrorAction Stop | Out-Null
+                    $decision='desktop_launch_requested'
+                }
+            } catch { $decision='launch_failed_or_unconfirmed' }
+        }
+    }
+    $record | Add-Member -NotePropertyName recovery -NotePropertyValue $decision
     $json=$record | ConvertTo-Json -Compress
     $temp=$path+'.tmp'
     [System.IO.File]::WriteAllText($temp,$json,[System.Text.UTF8Encoding]::new($false))
     if (Test-Path -LiteralPath $path) { [System.IO.File]::Replace($temp,$path,$null) }
     else { [System.IO.File]::Move($temp,$path) }
-    if ($null -eq $previous -or $previous.state -cne $state) {
+    if ($null -eq $previous -or $previous.state -cne $state -or $null -eq $previous.PSObject.Properties['recovery'] -or $previous.recovery -cne $decision) {
         if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -ge 262144) {
             Move-Item -LiteralPath $log -Destination ($log+'.1') -Force
         }
