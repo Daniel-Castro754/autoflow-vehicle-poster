@@ -50,9 +50,14 @@ if ($source -notmatch '(?m)^\s*\$argsForDocker=Get-AutoFlowBackupDockerArgs \$Pr
 $tokens=$null; $parseErrors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$parseErrors)
 $probes=@($ast.FindAll({param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-LocalDocker'},$true))
-if ($probes.Count -ne 2 -or $probes[0].CommandElements.Count -ne 2 -or
-    $probes[1].CommandElements.Count -ne 2 -or $probes[0].CommandElements[1].Value -cnotmatch '^info --format ' -or
-    $probes[1].CommandElements[1].Value -cnotmatch '^inspect --format .* autoflow-vehicle-poster$') {
+if ($probes.Count -ne 3 -or $probes[0].CommandElements.Count -ne 2 -or
+    $probes[1].CommandElements.Count -ne 2 -or $probes[2].CommandElements.Count -ne 2 -or $probes[0].CommandElements[1].Value -cnotmatch '^info --format ' -or
+    $probes[1].CommandElements[1].Value -cnotmatch '^inspect --format .* autoflow-vehicle-poster
+    throw 'Sondagem Docker inesperada.'
+}
+Write-Host 'OK: online backup syntax, safe destination, verified receipt and no stop/restart/restore command.'
+ -or
+    $probes[2].CommandElements[1].Value -cne 'image inspect --format "{{.Id}}" autoflow-vehicle-poster:local') {
     throw 'Sondagem Docker inesperada.'
 }
 Write-Host 'OK: online backup syntax, safe destination, verified receipt and no stop/restart/restore command.'
