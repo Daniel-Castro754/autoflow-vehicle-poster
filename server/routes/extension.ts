@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { logger } from '../lib/logger.ts'
 import { autonomyProfilePolicy } from '../services/autonomy-policy.ts'
 import { centralManaged, centralReservationGuard } from '../services/autonomy-guard.ts'
-import { recordStagedObservation, forgetStagedObservation } from '../services/autonomy-sync.ts'
+import { recordStagedObservation, forgetStagedObservation, recordApplication } from '../services/autonomy-sync.ts'
 import { persistConsumerHistory } from '../services/consumer-history.ts'
 import { openResultConflict, recordResultConflict, resultConflict, resultFingerprint, terminalConflictOutcome } from '../services/result-conflicts.ts'
 import { sanitizeExecutionDiagnostics, sanitizeConsumerDiagnostic, recordConsumerState, recordConsumerDecision } from '../services/execution-diagnostics.ts'
@@ -30,7 +30,7 @@ import {
   sanitizeSelectorHealth,
 } from '../services/selector-health.ts'
 
-type AuthContext = { userId: number; organizationId: number }
+type AuthContext = { userId: number; organizationId: number; sessionId?: string }
 type Group = { id: number; name: string; groupKey: string; url: string }
 type Dependencies = {
   db: DatabaseSync
@@ -160,7 +160,9 @@ export async function handleExtensionRoute(
     try {
       if (body?.autonomySync !== undefined) {
         const current = autonomyProfilePolicy(db,auth.organizationId,accountId)
-        if (recordStagedObservation(db,auth.organizationId,accountId,current.revision,body.autonomySync)) {
+        const now=Date.now()
+        if (recordStagedObservation(db,auth.organizationId,accountId,current.revision,body.autonomySync,now)) {
+          recordApplication(db,auth.organizationId,accountId,auth.userId,auth.sessionId,body.autonomyApplication,body.autoRun,now)
           res.setHeader('Cache-Control','no-store')
           return send(res,200,{ok:true,autonomyPolicy:current})
         }
