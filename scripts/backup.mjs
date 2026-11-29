@@ -73,6 +73,7 @@ function validateDatabase(path, uploadNames) {
         'alert_telegram_token',
         'alert_telegram_chat_id',
         'alert_webhook_url',
+        'google_stock_refresh_token',
       ].filter((field) => available.has(field))
       const encrypted = fields.length
         ? database
@@ -126,7 +127,13 @@ export async function createBackup(dataDirectory, backupRoot) {
     const vault = existsSync(vaultPath)
       ? { name: VAULT_FILE, bytes: statSync(vaultPath).size, sha256: sha256(vaultPath) }
       : null
-    if (vault) copyFileSync(vaultPath, join(staging, VAULT_FILE))
+    if (vault) {
+      copyFileSync(vaultPath, join(staging, VAULT_FILE))
+      if (sha256(join(staging, VAULT_FILE)) !== vault.sha256 || sha256(vaultPath) !== vault.sha256)
+        throw new Error('O cofre mudou durante o backup. Tente novamente.')
+    } else if (existsSync(vaultPath)) throw new Error('O cofre mudou durante o backup. Tente novamente.')
+    if (JSON.stringify(uploads) !== JSON.stringify(listUploads(uploadDirectory)))
+      throw new Error('Os uploads mudaram durante o backup. Tente novamente.')
     validateDatabase(
       join(staging, DATABASE_NAME),
       new Set([...copiedUploads.map((file) => file.name), ...(vault ? ['__vault_present__'] : [])]),
@@ -145,6 +152,7 @@ export async function createBackup(dataDirectory, backupRoot) {
     writeFileSync(join(staging, MANIFEST_NAME), `${JSON.stringify(manifest, null, 2)}\n`, {
       flag: 'wx',
     })
+    verifyBackup(staging)
     renameSync(staging, destination)
     return destination
   } catch (error) {
@@ -234,6 +242,14 @@ export function restoreBackup(backupDirectory, destinationDirectory) {
 
 async function main(args) {
   const [command, ...values] = args
+  if (command === 'create-json' && values.length === 1) {
+    const output = await createBackup(resolve(process.env.DATA_DIR || 'data'), values[0])
+    const manifest = verifyBackup(output)
+    log(JSON.stringify({ ok: true, backupId: output.split(sep).at(-1), createdAt: manifest.createdAt,
+      databaseBytes: manifest.database.bytes, imageCount: manifest.uploads.length,
+      vaultIncluded: Boolean(manifest.vault), integrity: 'verified' }))
+    return
+  }
   if (command === 'create' && values.length === 1) {
     const dataDirectory = resolve(process.env.DATA_DIR || 'data')
     const output = await createBackup(dataDirectory, values[0])
