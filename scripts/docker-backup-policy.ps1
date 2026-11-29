@@ -31,3 +31,15 @@ function ConvertFrom-AutoFlowBackupReceipt {
         }
     } catch { throw 'Resposta de backup invalida; nao considere a tentativa concluida.' }
 }
+
+# Construct the exact one-off invocation without running Docker. Keep this
+# shared by production and tests, rather than searching comments or 'Stop'.
+function Get-AutoFlowBackupDockerArgs {
+    param([string]$ProjectRoot,[string]$BackupRoot)
+    Assert-AutoFlowBackupRoot $ProjectRoot $BackupRoot
+    $composePath=Join-Path $ProjectRoot 'compose.yaml'
+    $mount="$($BackupRoot):/app/backups"
+    return @('--context','desktop-linux','compose','-f',$composePath,'--project-directory',$ProjectRoot,
+        'run','--rm','--no-deps','--no-build','--pull','never','-T','-v',$mount,'--entrypoint','node',
+        'app','scripts/backup.mjs','create-json','/app/backups')
+}
