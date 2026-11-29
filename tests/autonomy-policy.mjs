@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { startTestServer, createApiClient } from './helpers/server.mjs'
 import { parseAutonomyPatch } from '../server/services/autonomy-policy.ts'
+import { recordStagedObservation, stagedSynchronization } from '../server/services/autonomy-sync.ts'
 
 for (const input of [null, [], {}, {expectedRevision:0}, {expectedRevision:'0',enabled:true},
   {expectedRevision:0,enabled:1}, {expectedRevision:0,enabled:true,autoPublish:true},
@@ -11,6 +12,24 @@ for (const input of [null, [], {}, {expectedRevision:0}, {expectedRevision:'0',e
   {expectedRevision:0,profiles:[{accountId:1,mode:'unknown'}]},
   {expectedRevision:0,profiles:Array.from({length:251},(_,i)=>({accountId:i+1,mode:'manual'}))}]) {
   assert.throws(()=>parseAutonomyPatch(input),e=>e.status===400)
+}
+// A reported receipt is scoped, expiring and never an applied authorization.
+{
+  const db=new DatabaseSync(':memory:')
+  const now=1700000000000
+  const input={protocol:1,instanceId:'fixture-instance',receivedRevision:3,localPause:'legacy_unknown'}
+  try {
+    assert.equal(recordStagedObservation(db,1,4,3,input,now),true)
+    assert.equal(stagedSynchronization(db,1,4,3,now).state,'received')
+    assert.equal(stagedSynchronization(db,1,4,3,now).applied,false)
+    assert.equal(stagedSynchronization(db,2,4,3,now).state,'not_reported')
+    assert.equal(stagedSynchronization(db,1,5,3,now).state,'not_reported')
+    assert.equal(stagedSynchronization(db,1,4,4,now).state,'awaiting_revision')
+    assert.equal(stagedSynchronization(db,1,4,3,now-1).state,'not_reported')
+    assert.equal(stagedSynchronization(db,1,4,3,now+300001).state,'not_reported')
+    assert.equal(recordStagedObservation(db,1,4,3,{...input,receivedRevision:4},now),false)
+    assert.equal(recordStagedObservation(db,1,4,3,{...input,localPause:'arbitrary secret'},now),false)
+  } finally {db.close()}
 }
 const server=await startTestServer()
 const db=new DatabaseSync(join(server.dataDir,'autoflow.db'))
