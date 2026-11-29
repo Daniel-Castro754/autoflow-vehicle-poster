@@ -20,6 +20,9 @@ export async function handleAutonomyPolicyRoute(req: IncomingMessage, res: Serve
   if (![base,base+'/audit',extensionPath].includes(path)) return false
   res.setHeader('Cache-Control','no-store')
   try {
+    if (!activeSession() || !db.prepare('SELECT id FROM users WHERE id=? AND organization_id=? AND active=1').get(auth.userId,auth.organizationId)) {
+      send(res,401,{error:'Sessão ou vínculo organizacional inválido.'}); return true
+    }
     if (path === extensionPath) {
       if (req.method !== 'GET') { send(res,405,{error:'Método não permitido.'}); return true }
       const raw = url.searchParams.get('accountId')
