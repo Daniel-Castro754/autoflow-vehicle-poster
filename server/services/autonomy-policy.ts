@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { profileSupervisionReport } from './profile-supervision.ts'
+import { stagedSynchronization } from './autonomy-sync.ts'
 
 const modes = ['disabled', 'manual', 'supervised', 'full'] as const
 type Mode = (typeof modes)[number]
@@ -74,7 +75,7 @@ export function autonomyPolicyReport(db: DatabaseSync, org: number) {
     auto_publish autoPublish,require_confirmation requireConfirmation FROM organization_settings WHERE organization_id=?`).get(org)
   return {
     ...common(p), truncated: rows.length > 250, existingAutomation: existing ?? null,
-    profiles: rows.slice(0,250).map(row => ({ ...viewProfile(row,Boolean(p.enabled)), observed: observed.get(row.id) ?? null })),
+    profiles: rows.slice(0,250).map(row => ({ ...viewProfile(row,Boolean(p.enabled)), observed: observed.get(row.id) ?? null, synchronization: stagedSynchronization(db,org,row.id,p.revision) })),
   }
 }
 export function autonomyProfilePolicy(db: DatabaseSync, org: number, accountId: number) {
