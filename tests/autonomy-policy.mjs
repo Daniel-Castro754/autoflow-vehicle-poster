@@ -31,6 +31,11 @@ for (const input of [null, [], {}, {expectedRevision:0}, {expectedRevision:'0',e
     assert.equal(stagedSynchronization(db,1,4,3,now+300001).state,'not_reported')
     assert.equal(recordStagedObservation(db,1,4,3,{...input,receivedRevision:4},now),false)
     assert.equal(recordStagedObservation(db,1,4,3,{...input,localPause:'arbitrary secret'},now),false)
+    assert.equal(recordStagedObservation(db,1,4,3,{...input,protocol:2,instanceId:'short'},now),false)
+    assert.equal(recordStagedObservation(db,1,4,3,{...input,protocol:2},now),true)
+    assert.equal(stagedSynchronization(db,1,4,3,now).protocol,2)
+    assert.equal(stagedSynchronization(db,1,4,3,now+300001).protocol,null)
+
   } finally {db.close()}
 }
 const server=await startTestServer()
