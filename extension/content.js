@@ -1003,7 +1003,7 @@
   }
 
   function hasHumanChallenge() {
-    const text = normalize(document.body.innerText)
+    const text = normalize(document.body?.innerText || '')
     return [
       'captcha',
       'confirme que voce e humano',
@@ -1721,12 +1721,15 @@
         })
         boundTask = { ...task, documentId: execution.documentId }
       }
-      if (task?.startupError) throw new Error(task.startupError)
       const session = marketplaceSessionStatus()
+      // A login or checkpoint takes precedence over a stale startup timeout.
+      // Do not treat an authentication restriction as a transient retry.
       if (!session.ready)
         throw Object.assign(new Error(session.reason || 'O Marketplace não está disponível.'), {
           failureCode: session.failureCode,
         })
+      if (task?.startupError && task.startupError !== 'O formulário do Marketplace não ficou disponível.')
+        throw new Error(task.startupError)
       stopActivity = startExecutionActivity(boundTask)
       return await fill(boundTask)
     } catch (error) {
@@ -1756,7 +1759,10 @@
     let attempts = 0
     const timer = setInterval(() => {
       attempts++
-      if (document.querySelector('input,textarea,[role="combobox"],[contenteditable="true"]')) {
+      const session = marketplaceSessionStatus()
+      // Generic inputs (for example search) do not mean the vehicle form is
+      // ready. Authentication blocks must be reported immediately, not retried.
+      if (session.ready || session.blocked) {
         clearInterval(timer)
         void run(task).finally(() => {
           if (!legacy) return
@@ -1768,7 +1774,9 @@
         })
       } else if (attempts > 40) {
         clearInterval(timer)
-        void run({ ...task, startupError: 'O formulário do Marketplace não ficou disponível.' })
+        // Recheck readiness inside run after binding the execution identity.
+        // If the form has just loaded, continue; otherwise report its real state.
+        void run(task)
       }
     }, 500)
   }
