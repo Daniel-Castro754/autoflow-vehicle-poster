@@ -18,7 +18,7 @@ if ($PlanOnly) {
 if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) { throw 'Tarefa ja existe; nao sera substituida.' }
 $planOutput=& $script -PlanOnly -Recovery
 $plan=$planOutput | ConvertFrom-Json
-if ($plan.state -cne 'plan_only' -or @($plan.profiles | Where-Object {$_.state -eq 'eligible'}).Count -eq 0) { throw 'Nenhum perfil gerenciado elegivel no plano. Nenhuma tarefa instalada.' }
+if ($plan.state -cne 'plan_only' -or @($plan.profiles | Where-Object {$_.state -eq 'eligible'}).Count -eq 0) { throw 'Nenhum perfil elegivel no plano de recuperacao. Nenhuma tarefa instalada.' }
 $action=New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument (
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$script+'" -Recovery'
 ) -WorkingDirectory $root
@@ -27,5 +27,5 @@ $action=New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerS
 $trigger=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 365)
 $principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Recuperacao opt-in, apenas se Brave fechado e politica central autorizar; respeita manutencao e cooldown.' | Out-Null
+Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Recuperacao opt-in, apenas se Brave fechado e plano autorizar; respeita manutencao e cooldown.' | Out-Null
 Write-Host 'Tarefa de recuperacao instalada. Nenhum navegador foi aberto.'
