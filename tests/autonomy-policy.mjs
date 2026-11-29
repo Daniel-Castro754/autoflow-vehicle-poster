@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
+import { jpegBase64 } from './helpers/images.mjs'
+import { centralReservationGuard } from '../server/services/autonomy-guard.ts'
 import { startTestServer, createApiClient } from './helpers/server.mjs'
 import { parseAutonomyPatch } from '../server/services/autonomy-policy.ts'
 import { recordStagedObservation, stagedSynchronization } from '../server/services/autonomy-sync.ts'
@@ -107,4 +109,64 @@ try {
   assert.deepEqual(db.prepare('SELECT * FROM organization_settings WHERE organization_id=?').get(owner.org),legacy.settings)
   assert.equal(db.prepare('SELECT enabled FROM autonomy_policies WHERE organization_id=?').get(other).enabled,0)
   console.log('OK: staged autonomy, strict input, admin permissions, scoped reads, atomic batch, revision, identity invalidation, audit and legacy preservation.')
+
+  // Managed enforcement is exercised in this disposable database only.
+  // No public activation endpoint or production migration is used by the test.
+  const c=await create('Profile C')
+  db.prepare("UPDATE social_accounts SET status='connected',automation_paused=0 WHERE id=?").run(c.id)
+  db.prepare('UPDATE organization_settings SET auto_publish=1,auto_advance=1,execution_interval_minutes=0 WHERE organization_id=?').run(owner.org)
+  const beforeActivation=await api(base)
+  const configuredC=await patch({expectedRevision:beforeActivation.revision,enabled:true,profiles:[{accountId:c.id,mode:'supervised'}]})
+  const created=await api('/vehicles',{method:'POST',body:JSON.stringify({
+    year:2023,make:'Toyota',model:'Corolla',trim:'XEi',price:119900,km:42000,
+    vehicleType:'Carro/picape',location:'São Paulo, SP',transmission:'Automático',fuelType:'Flex',
+    bodyType:'Sedã',condition:'Excelente',exteriorColor:'Prateado',interiorColor:'Preto',
+    description:'Veículo de teste central supervisionado com dados reais de fixture.',status:'Pronto'
+  })})
+  await api('/vehicles/'+created.id+'/images',{method:'POST',body:JSON.stringify({
+    name:'foto.jpg',mimeType:'image/jpeg',dataBase64:jpegBase64('central-guard-fixture')
+  })})
+  const photo=await api('/vehicles/'+created.id+'/photos/curation')
+  await api('/vehicles/'+created.id+'/photos/selection',{method:'POST',body:JSON.stringify({
+    photoIds:photo.recommendation,fingerprint:photo.fingerprint
+  })})
+  const job=Number(db.prepare("INSERT INTO publication_jobs(organization_id,vehicle_id,social_account_id,status) VALUES(?,?,?,'pending')").run(owner.org,created.id,c.id).lastInsertRowid)
+  assert.deepEqual(centralReservationGuard(db,owner.org,c.id,job,undefined),{managed:false,allowed:true})
+  db.prepare('UPDATE autonomy_policies SET central_managed=1 WHERE organization_id=?').run(owner.org)
+  const managed=await api(base)
+  assert.equal(managed.enforcement,'managed_guard')
+  assert.equal(managed.revision,configuredC.revision+1)
+  assert.throws(()=>db.prepare('UPDATE autonomy_policies SET central_managed=0 WHERE organization_id=?').run(owner.org),/cannot fall back/)
+  const proof={protocol:2,revision:managed.revision}
+  const prepare=(centralAuthorization)=>api('/extension/jobs/'+job+'/prepare',{method:'POST',body:JSON.stringify({
+    accountId:c.id,instanceId:'managed_fixture_01',tabId:101,document:'/marketplace/create/vehicle',centralAuthorization
+  })})
+  const blocked=(promise,reason)=>assert.rejects(promise,e=>e.status===409&&e.body.centralBlock===reason)
+  await blocked(prepare(undefined),'protocol_required')
+  await blocked(prepare({...proof,revision:proof.revision-1}),'revision_required')
+  await blocked(prepare({...proof,extra:true}),'revision_required')
+  assert.equal(db.prepare('SELECT status FROM publication_jobs WHERE id=?').get(job).status,'pending')
+  assert.equal(centralReservationGuard(db,owner.org,b.id,job,proof).reason,'profile_unavailable')
+  assert.equal(centralReservationGuard(db,owner.org,a.id,job,proof).reason,'profile_unavailable')
+  const review=Number(db.prepare("INSERT INTO publication_jobs(organization_id,vehicle_id,social_account_id,status) VALUES(?,?,?,'awaiting_confirmation')").run(owner.org,created.id,c.id).lastInsertRowid)
+  await blocked(prepare(proof),'unresolved_work')
+  db.prepare('DELETE FROM publication_jobs WHERE id=?').run(review)
+  const queue=await api('/extension/queue?accountId='+c.id)
+  assert.equal(queue.centralPolicy.enforcement,'managed_guard')
+  assert.equal(queue.automation.autoPublish,false)
+  assert.equal(queue.automation.autonomousMode,false)
+  const prepared=await prepare(proof)
+  assert.equal(prepared.automation.autoPublish,false)
+  assert.equal(db.prepare('SELECT status FROM publication_jobs WHERE id=?').get(job).status,'filling')
+  const body={leaseToken:prepared.leaseToken,tabId:prepared.tabId,document:prepared.document,documentId:prepared.documentId}
+  for(const action of ['publish-check','publish-started']){
+    await blocked(api('/extension/jobs/'+job+'/'+action,{method:'POST',body:JSON.stringify(body)}),'supervised_only')
+  }
+  const paused=await patch({expectedRevision:managed.revision,enabled:false})
+  assert.equal(paused.enforcement,'managed_guard')
+  await blocked(prepare(proof),'central_disabled')
+  assert.equal(db.prepare('SELECT publish_attempt_at FROM publication_jobs WHERE id=?').get(job).publish_attempt_at,null)
+  assert.equal(db.prepare('SELECT status FROM publication_jobs WHERE id=?').get(job).status,'filling')
+  console.log('OK: managed reservation guard, no legacy fallback, stale revision, unresolved work, supervised payload and publication fencing.')
+
 } finally { db.close(); await server.close() }
