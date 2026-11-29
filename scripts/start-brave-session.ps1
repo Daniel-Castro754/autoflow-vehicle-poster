@@ -1,6 +1,6 @@
 #requires -version 5.1
 [CmdletBinding()]
-param([switch]$PlanOnly,[ValidateRange(15,480)][int]$WaitSeconds=240)
+param([switch]$PlanOnly,[switch]$Recovery,[ValidateRange(15,480)][int]$WaitSeconds=240)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'brave-startup-policy.ps1')
@@ -14,6 +14,8 @@ $configPath=Join-Path $dir 'brave-startup.json'
 $maintenance=Join-Path $dir 'docker-maintenance.flag'
 $pause=Join-Path $dir 'brave-maintenance.flag'
 $statusPath=Join-Path $dir 'brave-startup-status.json'
+$attemptPath=Join-Path $dir 'brave-recovery-attempt.json'
+if ($Recovery) { $statusPath=Join-Path $dir 'brave-recovery-status.json' }
 $mutex=New-Object System.Threading.Mutex($false,'Local\AutoFlowBraveStartup')
 $locked=$false
 function Write-BraveResult($state,$profiles=@()) {
@@ -49,7 +51,16 @@ function Get-BraveSnapshot {
     # Fixed read-only query in the existing container. No secrets or external
     # browser data are read. No interpolation from config into SQL or commands.
     $js=@'
-import {DatabaseSync} from 'node:sqlite'; const d=new DatabaseSync('/app/data/autoflow.db',{readOnly:true}); try { const o=d.prepare('SELECT id FROM organizations ORDER BY id LIMIT 2').all(); const accounts=o.length===1?d.prepare("SELECT a.id,a.browser_profile browserProfile,a.platform,a.status,COALESCE(a.automation_paused,0) paused,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND j.status='filling') active,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND j.status='awaiting_confirmation') review FROM social_accounts a WHERE a.organization_id=? ORDER BY a.id LIMIT 251").all(o[0].id):[]; console.log(JSON.stringify({organizationCount:o.length,organizationId:o.length===1?o[0].id:null,accounts})); } finally {d.close()}
+import {DatabaseSync} from 'node:sqlite';
+const d=new DatabaseSync('/app/data/autoflow.db',{readOnly:true});
+try {
+ d.exec('BEGIN');
+ const o=d.prepare('SELECT id FROM organizations ORDER BY id LIMIT 2').all();
+ const policy=o.length===1?d.prepare('SELECT central_managed managed,enabled,revision FROM autonomy_policies WHERE organization_id=?').get(o[0].id):null;
+ const accounts=o.length===1?d.prepare("SELECT a.id,a.browser_profile browserProfile,a.platform,a.status,COALESCE(a.automation_paused,0) paused,COALESCE(u.active,0) ownerActive,COALESCE(p.mode,'disabled') mode,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND j.status='filling') active,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND j.status='awaiting_confirmation') review FROM social_accounts a LEFT JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id LEFT JOIN autonomy_profile_policies p ON p.account_id=a.id AND p.organization_id=a.organization_id AND p.owner_user_id=a.user_id AND p.browser_profile=a.browser_profile WHERE a.organization_id=? ORDER BY a.id LIMIT 251").all(o[0].id):[];
+ d.exec('COMMIT');
+ console.log(JSON.stringify({organizationCount:o.length,organizationId:o.length===1?o[0].id:null,policy,accounts}));
+} finally {d.close()}
 '@
     # Base64 carries the constant source without Windows native quote parsing.
     # Node imports it as a data URL; no eval or shell is used.
@@ -68,6 +79,11 @@ try {
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw 'Configuracao local ausente.' }
     if (Test-Maintenance) { Write-BraveResult 'maintenance'; return }
     if (-not $PlanOnly -and (Test-BraveRunning)) { Write-BraveResult 'browser_already_running'; return }
+    if ($Recovery -and -not $PlanOnly -and (Test-Path -LiteralPath $attemptPath)) {
+        $previous=Read-BraveJson $attemptPath 4096
+        $recoveryState=Get-AutoFlowBraveRecoveryState $previous ([DateTime]::UtcNow)
+        if ($recoveryState -cne 'eligible') { Write-BraveResult $recoveryState; return }
+    }
     $config=Read-BraveJson $configPath 8192
     $data=Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data'
     $local=Read-BraveJson (Join-Path $data 'Local State') 16777216
@@ -75,10 +91,10 @@ try {
     do {
         if (Test-Maintenance) { Write-BraveResult 'maintenance'; return }
         if (Test-BraveApi) { break }
-        if ($PlanOnly -or [DateTime]::UtcNow -ge $deadline) { Write-BraveResult 'api_unavailable'; exit 1 }
+        if ($PlanOnly -or $Recovery -or [DateTime]::UtcNow -ge $deadline) { Write-BraveResult 'api_unavailable'; exit 1 }
         Start-Sleep -Seconds 5
     } while ($true)
-    $plan=@(Get-AutoFlowBravePlan $config $local (Get-BraveSnapshot))
+    $plan=@(Get-AutoFlowBravePlan $config $local (Get-BraveSnapshot) -Recovery:$Recovery)
     if ($PlanOnly) { Write-BraveResult 'plan_only' $plan; return }
     $candidates=@(
         (Join-Path $env:ProgramFiles 'BraveSoftware\Brave-Browser\Application\brave.exe')
@@ -91,6 +107,7 @@ try {
     if (-not $exe) { Write-BraveResult 'browser_missing'; exit 1 }
     if (Test-BraveRunning) { Write-BraveResult 'browser_already_running'; return }
     $results=@()
+    $recoveryCharged=$false
     foreach ($p in $plan) {
         $decision=$p.state
         if ($decision -eq 'eligible') {
@@ -98,12 +115,18 @@ try {
             # Opening a window is not permission to unpause or publish.
             if ((Test-Maintenance) -or -not (Test-BraveApi)) { $decision='launch_deferred' }
             else {
-                $fresh=@(Get-AutoFlowBravePlan $config (Read-BraveJson (Join-Path $data 'Local State') 16777216) (Get-BraveSnapshot) | Where-Object {$_.id -eq $p.id})
+                $fresh=@(Get-AutoFlowBravePlan $config (Read-BraveJson (Join-Path $data 'Local State') 16777216) (Get-BraveSnapshot) -Recovery:$Recovery | Where-Object {$_.id -eq $p.id})
                 $decision=$fresh[0].state
                 if ($decision -eq 'eligible') {
                     if (-not (Test-Path -LiteralPath (Join-Path $data $p.directory) -PathType Container)) { $decision='mapping_unconfirmed' }
                     elseif (Test-Maintenance) { $decision='launch_deferred' }
                     else {
+                        if ($Recovery -and -not $recoveryCharged) {
+                            # Durable cooldown before requesting the first window.
+                            if (Test-BraveRunning) { Write-BraveResult 'browser_already_running'; return }
+                            Save-AutoFlowJsonAtomic $attemptPath (([pscustomobject]@{version=1;attemptAt=[DateTime]::UtcNow.ToString('o')}) | ConvertTo-Json -Compress)
+                            $recoveryCharged=$true
+                        }
                         Start-Process -FilePath $exe -ArgumentList ('--profile-directory="'+$p.directory+'" --new-window about:blank') | Out-Null
                         $decision='launch_requested'
                         Start-Sleep -Seconds 3
