@@ -86,6 +86,46 @@ export function autonomyProfilePolicy(db: DatabaseSync, org: number, accountId: 
   const p = policy(db,org)
   return { ...common(p), profile: viewProfile(row,Boolean(p.enabled)) }
 }
+// A one-way cutover deliberately starts stopped. A separate PATCH is required
+// to authorize consumption. Compatibility reports are advisory, not proof of
+// session validity. Offline or legacy profiles remain fenced by the server.
+export function activateCentralManagement(db: DatabaseSync, org: number, actor: number, raw: unknown, authorize: () => boolean) {
+  const body = object(raw)
+  if (Object.keys(body).length !== 2 || body.confirm !== 'activate_managed_stopped' ||
+      typeof body.expectedRevision !== 'number' || !Number.isSafeInteger(body.expectedRevision) || body.expectedRevision < 0) return invalid()
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    if (!authorize() || !db.prepare("SELECT id FROM users WHERE id=? AND organization_id=? AND active=1 AND role='admin'").get(actor,org))
+      throw new AutonomyPolicyError(403,'Somente administradores ativos desta organização podem ativar o controle central.')
+    const before = policy(db,org)
+    if (before.revision !== body.expectedRevision) throw new AutonomyPolicyError(409,'Configuração alterada. Consulte a revisão atual.')
+    if (before.centralManaged) throw new AutonomyPolicyError(409,'Controle central já ativado; não é possível retornar ao modo legado.')
+    const settings = db.prepare('SELECT autopilot_enabled autopilot,auto_publish autoPublish FROM organization_settings WHERE organization_id=?').get(org)
+    if (!settings || settings.autopilot !== 0 || settings.autoPublish !== 0)
+      throw new AutonomyPolicyError(409,'Desative o piloto recorrente e a publicação automática legada antes da migração.')
+    if (db.prepare("SELECT id FROM publication_jobs WHERE organization_id=? AND (status='filling' OR (lease_expires_at IS NOT NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP)) LIMIT 1").get(org))
+      throw new AutonomyPolicyError(409,'Há execução ou reserva ativa. Aguarde a conclusão e preserve as evidências.')
+    const inventory = db.prepare(profileSelect+' ORDER BY a.id LIMIT 251').all(org) as Profile[]
+    if (inventory.length > 250) throw new AutonomyPolicyError(409,'Inventário de perfis excede o limite de migração.')
+    if (!inventory.some(row => row.platform==='facebook' && row.browserProfile?.trim() &&
+      (() => { const sync=stagedSynchronization(db,org,row.id,before.revision); return sync.protocol===2 && sync.state==='received' })()))
+      throw new AutonomyPolicyError(409,'Nenhum perfil informou compatibilidade recente com a revisão atual. Atualize e conecte ao menos uma extensão.')
+    // Retain chosen modes, but start globally disabled. Migration trigger
+    // increments the revision once; no other flags, jobs or evidence change.
+    db.prepare('UPDATE autonomy_policies SET enabled=0,central_managed=1 WHERE organization_id=?').run(org)
+    const after = policy(db,org)
+    db.prepare(`INSERT INTO autonomy_policy_audit(organization_id,actor_user_id,revision,before_enabled,after_enabled,changes)
+      VALUES(?,?,?,?,?,?)`).run(org,actor,after.revision,before.enabled,0,
+        JSON.stringify([{kind:'management_activated',before:'staged_only',after:'managed_guard'}]))
+    const report = autonomyPolicyReport(db,org)
+    db.exec('COMMIT')
+    return { ...report, changed:true }
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
 export function autonomyAudit(db: DatabaseSync, org: number) {
   const rows = db.prepare(`SELECT id,actor_user_id actorUserId,revision,before_enabled beforeEnabled,
     after_enabled afterEnabled,changes,created_at createdAt
