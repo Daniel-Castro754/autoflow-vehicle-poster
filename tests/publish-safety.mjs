@@ -12,10 +12,12 @@ import { initializeBaseSchema } from '../server/database/schema.ts'
 import { applyMigrations } from '../server/database/migrations.ts'
 import assert from 'node:assert/strict'
 
-// Test-only rollback of migration 39 to construct genuine older fixtures.
+// Test-only rollback of migrations 39 and 40 to construct genuine older fixtures.
 // Drop triggers before their referenced tables. Never use this on live data.
 function removeAutonomySchema(db) {
   db.exec(`
+    DROP TRIGGER autonomy_managed_no_fallback;
+    DROP TRIGGER autonomy_managed_revision;
     DROP TRIGGER invalidate_autonomy_profile_identity;
     DROP TRIGGER autonomy_profile_added;
     DROP TRIGGER autonomy_profile_removed;
@@ -23,7 +25,7 @@ function removeAutonomySchema(db) {
     DROP TABLE autonomy_policy_audit;
     DROP TABLE autonomy_profile_policies;
     DROP TABLE autonomy_policies;
-    DELETE FROM schema_migrations WHERE version=39;
+    DELETE FROM schema_migrations WHERE version>=39;
   `)
 }
 
@@ -132,7 +134,7 @@ for (const legacy of [true, false]) {
   }finally{db.close()}
 }
 
-// Upgrade 38 -> 39: pre-existing profiles, pause, publication evidence and
+// Upgrade 38 -> 40: pre-existing profiles, pause, publication evidence and
 // settings must survive. The new policy starts disabled and remains staged.
 {
   const db = new DatabaseSync(':memory:')
@@ -163,6 +165,7 @@ for (const legacy of [true, false]) {
     assert.deepEqual(db.prepare('SELECT version,checksum FROM schema_migrations WHERE version<=38 ORDER BY version').all(),prior)
     assert.equal(db.prepare('SELECT COUNT(*) n FROM schema_migrations').get().n,EXPECTED_SCHEMA_VERSION)
     assert.equal(db.prepare('SELECT enabled FROM autonomy_policies WHERE organization_id=1').get().enabled,0)
+    assert.equal(db.prepare('SELECT central_managed FROM autonomy_policies WHERE organization_id=1').get().central_managed,0)
     assert.equal(db.prepare('SELECT revision FROM autonomy_policies WHERE organization_id=1').get().revision,0)
     assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_profile_policies').get().n,0)
     assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_policy_audit').get().n,0)

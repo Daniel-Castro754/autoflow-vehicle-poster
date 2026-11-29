@@ -4,7 +4,7 @@ import { stagedSynchronization } from './autonomy-sync.ts'
 
 const modes = ['disabled', 'manual', 'supervised', 'full'] as const
 type Mode = (typeof modes)[number]
-type Policy = { enabled: number; revision: number; updatedAt: string }
+type Policy = { enabled: number; revision: number; updatedAt: string; centralManaged: number }
 type Profile = { id: number; label: string; browserProfile: string | null; ownerId: number; platform: string; mode: Mode; updatedAt: string | null }
 type Patch = { expectedRevision: number; enabled?: boolean; profiles: { accountId: number; mode: Mode }[] }
 export class AutonomyPolicyError extends Error {
@@ -43,7 +43,7 @@ export function parseAutonomyPatch(value: unknown): Patch {
   return { expectedRevision: body.expectedRevision, enabled: body.enabled as boolean | undefined, profiles }
 }
 function policy(db: DatabaseSync, org: number) {
-  const row = db.prepare('SELECT enabled,revision,updated_at updatedAt FROM autonomy_policies WHERE organization_id=?').get(org) as Policy | undefined
+  const row = db.prepare('SELECT enabled,revision,updated_at updatedAt,central_managed centralManaged FROM autonomy_policies WHERE organization_id=?').get(org) as Policy | undefined
   if (!row) throw new AutonomyPolicyError(404, 'Organização sem política de autonomia.')
   return row
 }
@@ -62,9 +62,11 @@ function viewProfile(row: Profile, enabled: boolean) {
 }
 function common(p: Policy) {
   return {
-    schemaVersion: 1, enforcement: 'staged_only' as const,
+    schemaVersion: 1, enforcement: p.centralManaged ? 'managed_guard' as const : 'staged_only' as const,
     enabled: Boolean(p.enabled), revision: p.revision, updatedAt: p.updatedAt,
-    note: 'Política em preparação; não altera consumo, pausas ou publicação existentes. Nenhuma autorização operacional emitida.',
+    note: p.centralManaged
+      ? 'Controle central obrigatório. Apenas reservas supervisionadas com revisão atual; publicação automática bloqueada nesta etapa.'
+      : 'Política em preparação; não altera consumo, pausas ou publicação existentes. Nenhuma autorização operacional emitida.',
   }
 }
 export function autonomyPolicyReport(db: DatabaseSync, org: number) {

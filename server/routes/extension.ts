@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { randomBytes } from 'node:crypto'
 import { logger } from '../lib/logger.ts'
 import { autonomyProfilePolicy } from '../services/autonomy-policy.ts'
+import { centralManaged, centralReservationGuard } from '../services/autonomy-guard.ts'
 import { recordStagedObservation, forgetStagedObservation } from '../services/autonomy-sync.ts'
 import { persistConsumerHistory } from '../services/consumer-history.ts'
 import { openResultConflict, recordResultConflict, resultConflict, resultFingerprint, terminalConflictOutcome } from '../services/result-conflicts.ts'
@@ -265,19 +266,21 @@ export async function handleExtensionRoute(
         )
         .get(auth.organizationId, accountId) as { scheduledAt?: string | null }
     ).scheduledAt
+    const managed = centralManaged(db,auth.organizationId)
     return send(res, 200, {
       account,
       jobs,
       nextScheduledAt,
+      ...(managed ? { centralPolicy: autonomyProfilePolicy(db,auth.organizationId,accountId) } : {}),
       capacity: profileCapacity(db, auth.organizationId, accountId),
       automation: {
         autoAdvance: Boolean(settings?.autoAdvance),
         fillGroups: Boolean(settings?.fillGroups),
         targetGroups,
-        autoPublish: Boolean(settings?.autoPublish),
+        autoPublish: !managed && Boolean(settings?.autoPublish),
         // Scheduling alone does not consent to automatic publication.
         autonomousMode: Boolean(
-          settings?.autopilotEnabled && settings?.autoAdvance && settings?.autoPublish,
+          !managed && settings?.autopilotEnabled && settings?.autoAdvance && settings?.autoPublish,
         ),
       },
     })
@@ -332,6 +335,7 @@ export async function handleExtensionRoute(
       instanceId?: string
       tabId?: number
       document?: string
+      centralAuthorization?: unknown
     }
     const accountId = Number(b.accountId)
     const instanceId = String(b.instanceId || '')
@@ -392,6 +396,8 @@ export async function handleExtensionRoute(
         }
       | undefined
     if (!job) return send(res, 404, { error: 'Trabalho não encontrado para este perfil.' })
+    const preflight = centralReservationGuard(db,auth.organizationId,accountId,job.id,b.centralAuthorization)
+    if (!preflight.allowed) return send(res,409,{error:'Reserva bloqueada pela política central de autonomia.',centralBlock:preflight.reason})
     if (jobsIncludeSoldVehicle([job.id], auth.organizationId))
       return send(res, 409, { error: 'Veículos vendidos não podem ser publicados.' })
     if(openResultConflict(db,auth.organizationId,job.id)) return send(res,409,{error:'Resultado em conflito. Resolva a ocorrência antes de nova execução.'})
@@ -502,7 +508,18 @@ export async function handleExtensionRoute(
     // Checking and reserving capacity must be atomic across API processes.
     db.exec('BEGIN IMMEDIATE')
     let acquired: boolean
+    let supervisedReservation = false
     try {
+      const guard = centralReservationGuard(db,auth.organizationId,accountId,job.id,b.centralAuthorization)
+      if (!guard.allowed) {
+        db.exec('ROLLBACK')
+        return send(res,409,{error:'Reserva bloqueada pela política central de autonomia.',centralBlock:guard.reason})
+      }
+      supervisedReservation = guard.managed
+      if (supervisedReservation && !allowedExtensionAccount(accountId,auth)) {
+        db.exec('ROLLBACK')
+        return send(res,403,{error:'Perfil não autorizado.'})
+      }
       // Enforce capacity after BEGIN IMMEDIATE as well: two API processes cannot
       // claim two jobs between the preflight capacity check and the lease update.
       if(openResultConflict(db,auth.organizationId,job.id)){db.exec('COMMIT');return send(res,409,{error:'Resultado em conflito. Resolva a ocorrência antes de nova execução.'})}
@@ -554,10 +571,11 @@ export async function handleExtensionRoute(
         recordJobEvent(auth.organizationId, job.id, 'filling_started', null, {
           accountId,
           instanceId,
+          ...(guard.managed ? { centralRevision:guard.revision, centralMode:'supervised' } : {}),
           automation: {
             autoAdvance: Boolean(settings?.autoAdvance),
             fillGroups: Boolean(settings?.fillGroups),
-            autoPublish: Boolean(settings?.autoPublish),
+            autoPublish: !supervisedReservation && Boolean(settings?.autoPublish),
             configuredGroupCount: Math.min(targetGroups.length, 20),
           },
         })
@@ -586,7 +604,7 @@ export async function handleExtensionRoute(
         autoAdvance: Boolean(settings?.autoAdvance),
         fillGroups: Boolean(settings?.fillGroups),
         targetGroups,
-        autoPublish: Boolean(settings?.autoPublish),
+        autoPublish: !supervisedReservation && Boolean(settings?.autoPublish),
       },
     })
   }
@@ -674,6 +692,7 @@ export async function handleExtensionRoute(
       return send(res, 409, {
         error: 'Esta execução não está mais autorizada a publicar nesta aba.',
       })
+    if (centralManaged(db,auth.organizationId)) return send(res,409,{error:'Publicação automática bloqueada nesta etapa do controle central.',centralBlock:'supervised_only'})
     if(openResultConflict(db,auth.organizationId,job.id))return send(res,409,{error:'Resultado em conflito; revisão obrigatória.'})
     if (jobsIncludeSoldVehicle([job.id], auth.organizationId))
       return send(res, 409, { error: 'O veículo foi vendido. A publicação foi interrompida.' })
@@ -733,6 +752,10 @@ export async function handleExtensionRoute(
     }
     db.exec('BEGIN IMMEDIATE')
     try{
+      if (centralManaged(db,auth.organizationId)) {
+        db.exec('ROLLBACK')
+        return send(res,409,{error:'Publicação automática bloqueada nesta etapa do controle central.',centralBlock:'supervised_only'})
+      }
       if(openResultConflict(db,auth.organizationId,job.id)){db.exec('ROLLBACK');return send(res,409,{error:'Resultado em conflito; revisão obrigatória.'})}
       const updated=db.prepare(
         "UPDATE publication_jobs SET fill_report=?,publish_attempt_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=? AND status='filling' AND lease_token=? AND execution_tab_id=? AND execution_document=? AND execution_document_id=? AND paused=0 AND extension_visible=1 AND datetime(lease_expires_at)>CURRENT_TIMESTAMP",
