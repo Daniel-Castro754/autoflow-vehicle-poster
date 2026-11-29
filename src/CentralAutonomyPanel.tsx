@@ -50,20 +50,28 @@ export function CentralAutonomyPanel({api}:{api:Api}){
     revision.current=next.revision
     setReport(next)
   },[])
-  const load=useCallback(async()=>{
-    if(mutation.current)return
+  const load=useCallback(async(signal?:AbortSignal)=>{
+    if(mutation.current||signal?.aborted)return
     const id=++sequence.current
     try{
-      const next=await api<Report>('/operations/autonomy')
-      if(id===sequence.current&&!mutation.current){accept(next);setError('')}
+      const next=await api<Report>('/operations/autonomy',signal?{signal}:{})
+      if(!signal?.aborted&&id===sequence.current&&!mutation.current){accept(next);setError('')}
     }catch{
-      if(id===sequence.current&&!mutation.current){setReport(null);setConfirmation(null);setSelected([]);setError('Não foi possível consultar a política central. Atualize antes de enviar comandos.')}
+      if(!signal?.aborted&&id===sequence.current&&!mutation.current){setReport(null);setConfirmation(null);setSelected([]);setError('Não foi possível consultar a política central. Atualize antes de enviar comandos.')}
     }
   },[api,accept])
   useEffect(()=>{
-    void load()
-    const timer=window.setInterval(()=>void load(),20000)
-    return ()=>{window.clearInterval(timer);sequence.current++}
+    // Schedule the initial read outside the effect body. Cancel this
+    // polling lifetime on unmount/API change, including in-flight reads.
+    const controller=new AbortController()
+    const refresh=()=>void load(controller.signal)
+    const initial=window.setTimeout(refresh,0)
+    const timer=window.setInterval(refresh,20000)
+    return ()=>{
+      controller.abort()
+      window.clearTimeout(initial)
+      window.clearInterval(timer)
+    }
   },[load])
   async function apply(action:'activate'|'enable'|'authorize'|'disable'|'pause'){
     if(!report||mutation.current)return
