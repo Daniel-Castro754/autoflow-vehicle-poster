@@ -99,7 +99,7 @@ export function updateAutonomyPolicy(db: DatabaseSync, org: number, actor: numbe
     if (before.revision !== patch.expectedRevision) throw new AutonomyPolicyError(409,'Configuração alterada. Consulte a revisão atual antes de salvar.')
     const enabled = patch.enabled === undefined ? before.enabled : Number(patch.enabled)
     const changes: { accountId: number; before: Mode; after: Mode }[] = []
-    // Validate every account before writing. A foreign or missing ID rejects the entire batch.
+    // A foreign or missing ID rolls back the entire transaction, including previous batch items.
     for (const item of patch.profiles) {
       const row = db.prepare(profileSelect+' AND a.id=?').get(org,item.accountId) as Profile | undefined
       if (!row || row.platform !== 'facebook') throw new AutonomyPolicyError(404,'Perfil não encontrado nesta organização.')
