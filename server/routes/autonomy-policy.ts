@@ -1,0 +1,52 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { DatabaseSync } from 'node:sqlite'
+import { autonomyAudit, autonomyPolicyReport, autonomyProfilePolicy, AutonomyPolicyError, updateAutonomyPolicy } from '../services/autonomy-policy.ts'
+
+type Auth = { userId: number; organizationId: number }
+type Dependencies = {
+  db: DatabaseSync
+  send: (res: ServerResponse, status: number, body: unknown) => void
+  jsonBody: (req: IncomingMessage, maxBytes?: number) => Promise<unknown>
+  isAdmin: (auth: Auth) => boolean
+  activeSession: () => boolean
+  allowedExtensionAccount: (accountId: number, auth: Auth) => unknown
+}
+
+export async function handleAutonomyPolicyRoute(req: IncomingMessage, res: ServerResponse, url: URL, auth: Auth,
+  { db, send, jsonBody, isAdmin, activeSession, allowedExtensionAccount }: Dependencies) {
+  const path = url.pathname
+  const base = '/api/operations/autonomy'
+  const extensionPath = '/api/extension/autonomy-policy'
+  if (![base,base+'/audit',extensionPath].includes(path)) return false
+  res.setHeader('Cache-Control','no-store')
+  try {
+    if (path === extensionPath) {
+      if (req.method !== 'GET') { send(res,405,{error:'Método não permitido.'}); return true }
+      const raw = url.searchParams.get('accountId')
+      const id = Number(raw)
+      if (!raw || !/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(id) || url.searchParams.getAll('accountId').length !== 1) {
+        send(res,400,{error:'Identificador de perfil inválido.'}); return true
+      }
+      if (!allowedExtensionAccount(id,auth)) { send(res,403,{error:'Perfil não autorizado.'}); return true }
+      send(res,200,autonomyProfilePolicy(db,auth.organizationId,id))
+      return true
+    }
+    if (!isAdmin(auth)) { send(res,403,{error:'Somente administradores podem gerenciar a política de autonomia.'}); return true }
+    if (req.method === 'GET') {
+      send(res,200,path===base ? autonomyPolicyReport(db,auth.organizationId) : autonomyAudit(db,auth.organizationId))
+      return true
+    }
+    if (req.method === 'PATCH' && path===base) {
+      const raw=await jsonBody(req,32768)
+      if (!activeSession()) { send(res,401,{error:'Sessão encerrada ou revogada.'}); return true }
+      send(res,200,updateAutonomyPolicy(db,auth.organizationId,auth.userId,raw,()=>activeSession()&&isAdmin(auth)))
+      return true
+    }
+    send(res,405,{error:'Método não permitido.'})
+    return true
+  } catch (error) {
+    if (!(error instanceof AutonomyPolicyError)) throw error
+    send(res,error.status,{error:error.message})
+    return true
+  }
+}
