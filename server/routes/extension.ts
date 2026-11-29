@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { logger } from '../lib/logger.ts'
 import { autonomyProfilePolicy } from '../services/autonomy-policy.ts'
 import { centralManaged, centralReservationGuard } from '../services/autonomy-guard.ts'
-import { recordStagedObservation, forgetStagedObservation, recordApplication } from '../services/autonomy-sync.ts'
+import { recordStagedObservation, forgetStagedObservation, recordApplication, recordPauseOffer, takePauseRelease } from '../services/autonomy-sync.ts'
 import { persistConsumerHistory } from '../services/consumer-history.ts'
 import { openResultConflict, recordResultConflict, resultConflict, resultFingerprint, terminalConflictOutcome } from '../services/result-conflicts.ts'
 import { sanitizeExecutionDiagnostics, sanitizeConsumerDiagnostic, recordConsumerState, recordConsumerDecision } from '../services/execution-diagnostics.ts'
@@ -163,8 +163,10 @@ export async function handleExtensionRoute(
         const now=Date.now()
         if (recordStagedObservation(db,auth.organizationId,accountId,current.revision,body.autonomySync,now)) {
           recordApplication(db,auth.organizationId,accountId,auth.userId,auth.sessionId,body.autonomyApplication,body.autoRun,now)
+          recordPauseOffer(db,auth.organizationId,accountId,auth.userId,auth.sessionId,body.autonomyPause,body.autoRun,now)
+          const release=takePauseRelease(db,auth.organizationId,accountId,current.revision,now)
           res.setHeader('Cache-Control','no-store')
-          return send(res,200,{ok:true,autonomyPolicy:current})
+          return send(res,200,{ok:true,autonomyPolicy:current,...(release?{autonomyRelease:release}:{})})
         }
       }
       forgetStagedObservation(db,auth.organizationId,accountId)
