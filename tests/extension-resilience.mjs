@@ -172,3 +172,61 @@ function contentFixture() {
 console.log(
   '✓ Extensão: retomada ordenada de fotos, upload ambíguo sem duplicação e contexto recarregado.',
 )
+
+// Reload readiness is based on the same session contract as the worker.
+// A search box is not enough; authentication must not be retried as a timeout.
+{
+  const sessionStart = source.indexOf('  function hasHumanChallenge()')
+  const sessionEnd = source.indexOf('  function marketplaceStage()', sessionStart)
+  const resumeStart = source.indexOf('  function resumeWhenReady(')
+  const resumeEnd = source.indexOf("  chrome.storage.local.get(['pendingJob'", resumeStart)
+  assert(sessionStart >= 0 && sessionEnd > sessionStart)
+  assert(resumeStart >= 0 && resumeEnd > resumeStart)
+  let tick, cleared = false, calls = [], form = false, login = false
+  const doc = {
+    body: null,
+    querySelector(selector) {
+      if (selector === 'input[type="password"]') return login ? {} : null
+      if (selector.startsWith('input[type="file"]')) return form ? {} : null
+      return {}
+    },
+  }
+  const context = {
+    document: doc,
+    normalize: value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(),
+    setInterval(fn) { tick = fn; return 1 },
+    clearInterval() { cleared = true },
+    run: async task => { calls.push({ task, state: context.session() }) },
+  }
+  vm.runInNewContext(source.slice(sessionStart, sessionEnd) + source.slice(resumeStart, resumeEnd) +
+    '\nthis.resume = resumeWhenReady; this.session = marketplaceSessionStatus', context)
+  const task = { jobId: 20 }
+  const reset = () => { cleared = false; calls = []; form = false; login = false; doc.body = null; context.resume(task) }
+  reset()
+  tick()
+  assert.equal(calls.length, 0, 'Generic input or absent body is not vehicle readiness')
+  form = true
+  tick()
+  assert.equal(cleared, true)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].state.ready, true)
+  reset()
+  login = true
+  tick()
+  assert.equal(cleared, true)
+  assert.equal(calls[0].state.failureCode, 'facebook_auth_required')
+  reset()
+  doc.body = { innerText: 'Confirme que você é humano' }
+  tick()
+  assert.equal(cleared, true)
+  assert.equal(calls[0].state.failureCode, 'facebook_checkpoint_required')
+  reset()
+  for (let i = 0; i < 40; i++) tick()
+  assert.equal(calls.length, 0)
+  tick()
+  assert.equal(cleared, true)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].task, task, 'Timeout must not inject stale state into the execution')
+  assert.equal(calls[0].state.failureCode, 'marketplace_form_timeout')
+  console.log('✓ Retomada: formulário tardio, login, verificação de segurança e timeout classificados corretamente.')
+}
