@@ -159,8 +159,10 @@ export async function handleExtensionRoute(
     try {
       if (body?.autonomySync !== undefined) {
         const current = autonomyProfilePolicy(db,auth.organizationId,accountId)
-        if (recordStagedObservation(db,auth.organizationId,accountId,current.revision,body.autonomySync))
+        if (recordStagedObservation(db,auth.organizationId,accountId,current.revision,body.autonomySync)) {
+          res.setHeader('Cache-Control','no-store')
           return send(res,200,{ok:true,autonomyPolicy:current})
+        }
       }
       forgetStagedObservation(db,auth.organizationId,accountId)
     } catch {
