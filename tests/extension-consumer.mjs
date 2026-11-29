@@ -87,6 +87,10 @@ async function runConsumer(queue, network = {}, settings = {}) {
     storage: {
       local: {
         get: (_keys, callback) => {
+          if (_keys === 'pendingJob' && network.failRecoveryProbe) {
+            network.failRecoveryProbe = false
+            return Promise.reject(new Error('simulated recovery precheck failure'))
+          }
           const result = { ...stored }
           callback?.(result)
           return Promise.resolve(result)
@@ -590,4 +594,23 @@ console.log('✓ Fechamento de aba preserva evidências e resultados; alarme ún
   assert.equal(result.stored.autoRun,false)
   assert.equal(result.requests.filter(r=>r.url.includes('/fill-result')).length,1)
   console.log('✓ HTTP 409 preserves local evidence and excludes the quarantined job.')
+}
+
+{
+  const network={}
+  const result=await runConsumer({jobs:[]},network,{autoRun:false,autoRunManuallyPaused:true})
+  network.failRecoveryProbe=true
+  result.listeners.alarm({name:'autoflow-heartbeat'})
+  for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve))
+  const reports=result.requests.filter(r=>r.url.includes('/extension/presence')).map(r=>JSON.parse(r.options.body))
+  assert(reports.some(r=>r.accountId===4&&r.diagnostic?.code==='consumer_check_failed'))
+  assert.equal(result.createdTabs.length,0)
+  assert.equal(result.stored.autoRun,false)
+  assert.equal(result.stored.autoRunManuallyPaused,true)
+  assert(!result.requests.some(r=>r.url.includes('/prepare')||r.url.includes('/heartbeat')))
+  result.listeners.alarm({name:'autoflow-heartbeat'})
+  for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve))
+  assert(result.requests.filter(r=>r.url.includes('/extension/presence')).length>reports.length)
+  assert.equal(result.stored.autoRunManuallyPaused,true)
+  console.log('✓ Recovery precheck failure reports scoped liveness without dispatch, lease renewal or unpause.')
 }
