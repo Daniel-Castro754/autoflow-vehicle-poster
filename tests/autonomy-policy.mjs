@@ -110,8 +110,7 @@ try {
   assert.equal(db.prepare('SELECT enabled FROM autonomy_policies WHERE organization_id=?').get(other).enabled,0)
   console.log('OK: staged autonomy, strict input, admin permissions, scoped reads, atomic batch, revision, identity invalidation, audit and legacy preservation.')
 
-  // Managed enforcement is exercised in this disposable database only.
-  // No public activation endpoint or production migration is used by the test.
+  // Administrative cutover and managed enforcement in a disposable database.
   const c=await create('Profile C')
   db.prepare("UPDATE social_accounts SET status='connected',automation_paused=0 WHERE id=?").run(c.id)
   db.prepare('UPDATE organization_settings SET auto_publish=1,auto_advance=1,execution_interval_minutes=0 WHERE organization_id=?').run(owner.org)
@@ -133,10 +132,47 @@ try {
   const job=Number(db.prepare("INSERT INTO publication_jobs(organization_id,vehicle_id,social_account_id,status) VALUES(?,?,?,'pending')").run(owner.org,created.id,c.id).lastInsertRowid)
   assert.deepEqual(centralReservationGuard(db,owner.org,c.id,job,undefined),{managed:false,allowed:true})
   assert.equal(centralReservationGuard(db,owner.org,c.id,job,{protocol:2,revision:configuredC.revision}).reason,'managed_policy_unavailable')
-  db.prepare('UPDATE autonomy_policies SET central_managed=1 WHERE organization_id=?').run(owner.org)
-  const managed=await api(base)
-  assert.equal(managed.enforcement,'managed_guard')
-  assert.equal(managed.revision,configuredC.revision+1)
+  const activate=(body,client=api)=>client(base+'/activate',{method:'POST',body:JSON.stringify(body)})
+  const activation={expectedRevision:configuredC.revision,confirm:'activate_managed_stopped'}
+  const presence=(protocol,receivedRevision)=>api('/extension/presence',{method:'POST',body:JSON.stringify({
+    accountId:c.id,autoRun:false,autonomySync:{protocol,instanceId:'managed_fixture_01',receivedRevision,localPause:'none'}
+  })})
+  await expectStatus(activate(activation,anon),401)
+  await expectStatus(activate(activation,seller),403)
+  await expectStatus(activate({...activation,confirm:'yes'}),400)
+  await expectStatus(activate({...activation,enabled:true}),400)
+  await expectStatus(activate({...activation,expectedRevision:activation.expectedRevision-1}),409)
+  await expectStatus(activate(activation),409)
+  assert((await api(base)).activationReadiness.blockers.includes('legacy_automation_enabled'))
+  db.prepare('UPDATE organization_settings SET auto_publish=0,autopilot_enabled=0 WHERE organization_id=?').run(owner.org)
+  await presence(1,configuredC.revision)
+  assert((await api(base)).activationReadiness.blockers.includes('compatible_extension_required'))
+  await expectStatus(activate(activation),409)
+  await presence(2,configuredC.revision-1)
+  await expectStatus(activate(activation),409)
+  await presence(2,configuredC.revision)
+  assert.equal((await api(base)).activationReadiness.ready,true)
+  db.prepare("UPDATE publication_jobs SET status='filling' WHERE id=?").run(job)
+  await expectStatus(activate(activation),409)
+  db.prepare("UPDATE publication_jobs SET status='pending',lease_expires_at=datetime('now','+2 minutes') WHERE id=?").run(job)
+  await expectStatus(activate(activation),409)
+  db.prepare('UPDATE publication_jobs SET lease_expires_at=NULL WHERE id=?').run(job)
+  const preCutover=snapshot()
+  const cutover=await activate(activation)
+  assert.equal(cutover.enforcement,'managed_guard')
+  assert.equal(cutover.revision,configuredC.revision+1)
+  assert.equal(cutover.enabled,false)
+  assert(cutover.profiles.every(p=>!p.desiredAutomaticConsumption))
+  assert.equal(cutover.profiles.find(p=>p.accountId===c.id).desiredMode,'supervised')
+  assert.deepEqual(snapshot(),preCutover,'Cutover must preserve settings, pauses and all existing jobs')
+  assert.equal(db.prepare('SELECT central_managed FROM autonomy_policies WHERE organization_id=?').get(other).central_managed,0)
+  assert.deepEqual((await api(base+'/audit')).events[0].changes,[{kind:'management_activated',before:'staged_only',after:'managed_guard'}])
+  await expectStatus(activate({...activation,expectedRevision:cutover.revision}),409)
+  assert.equal(centralReservationGuard(db,owner.org,c.id,job,{protocol:2,revision:cutover.revision}).reason,'central_disabled')
+  const managed=await patch({expectedRevision:cutover.revision,enabled:true})
+  assert.equal(managed.revision,cutover.revision+1)
+  // The publication fence must remain effective even if legacy settings are later enabled.
+  db.prepare('UPDATE organization_settings SET auto_publish=1 WHERE organization_id=?').run(owner.org)
   assert.throws(()=>db.prepare('UPDATE autonomy_policies SET central_managed=0 WHERE organization_id=?').run(owner.org),/cannot fall back/)
   const proof={protocol:2,revision:managed.revision}
   const prepare=(centralAuthorization)=>api('/extension/jobs/'+job+'/prepare',{method:'POST',body:JSON.stringify({
