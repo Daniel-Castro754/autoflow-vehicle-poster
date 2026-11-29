@@ -76,7 +76,26 @@ export function recordConfirmedListing(
     const settings = db
       .prepare('SELECT auto_publish autoPublish FROM organization_settings WHERE organization_id=?')
       .get(input.organizationId) as { autoPublish?: number } | undefined
-    if (settings?.autoPublish && input.socialAccountId != null) {
+    let centralFullAuto = false
+    if (input.socialAccountId != null) {
+      try {
+        const central = db
+          .prepare(
+            `SELECT p.central_managed managed,p.enabled,COALESCE(ap.mode,'disabled') mode
+             FROM autonomy_policies p
+             LEFT JOIN autonomy_profile_policies ap ON ap.organization_id=p.organization_id AND ap.account_id=?
+             WHERE p.organization_id=?`,
+          )
+          .get(input.socialAccountId, input.organizationId) as
+          { managed: number; enabled: number; mode: string } | undefined
+        centralFullAuto = Boolean(
+          central && central.managed === 1 && central.enabled === 1 && central.mode === 'full',
+        )
+      } catch {
+        centralFullAuto = false
+      }
+    }
+    if ((settings?.autoPublish || centralFullAuto) && input.socialAccountId != null) {
       try {
         publishWithRandomDelay(db, input.organizationId, input.socialAccountId)
       } catch {

@@ -12,10 +12,13 @@ import { initializeBaseSchema } from '../server/database/schema.ts'
 import { applyMigrations } from '../server/database/migrations.ts'
 import assert from 'node:assert/strict'
 
-// Test-only rollback of migrations 39 and 40 to construct genuine older fixtures.
+// Test-only rollback of migrations 39..41 to construct genuine older fixtures.
 // Drop triggers before their referenced tables. Never use this on live data.
 function removeAutonomySchema(db) {
   db.exec(`
+    DROP TABLE IF EXISTS central_executor_presence;
+    DROP TABLE IF EXISTS central_orchestrator_decisions;
+    DROP TABLE IF EXISTS central_execution_commands;
     DROP TRIGGER autonomy_managed_no_fallback;
     DROP TRIGGER autonomy_managed_revision;
     DROP TRIGGER invalidate_autonomy_profile_identity;
@@ -233,6 +236,51 @@ for (const legacy of [true, false]) {
     )
     assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_profile_policies').get().n, 0)
     assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_policy_audit').get().n, 0)
+  } finally {
+    db.close()
+  }
+}
+
+// Upgrade 40 -> 41: preserves all 40 prior checksums, policies, settings and jobs.
+{
+  const db = new DatabaseSync(':memory:')
+  try {
+    initializeBaseSchema(db)
+    applyMigrations(db)
+    db.exec(`
+      DROP TABLE central_executor_presence;
+      DROP TABLE central_orchestrator_decisions;
+      DROP TABLE central_execution_commands;
+      DELETE FROM schema_migrations WHERE version>=41;
+      INSERT INTO organizations(id,name) VALUES(1,'Schema40');
+      INSERT INTO users(id,organization_id,name,email,password_hash)
+        VALUES(1,1,'Owner','schema40@example.local','fixture');
+      INSERT INTO organization_settings(organization_id,auto_advance,auto_publish,autopilot_enabled)
+        VALUES(1,1,1,1);
+      INSERT INTO social_accounts(id,organization_id,user_id,label,browser_profile)
+        VALUES(1,1,1,'Main','Default');
+    `)
+    const prior = db
+      .prepare('SELECT version,checksum FROM schema_migrations ORDER BY version')
+      .all()
+    assert.equal(prior.length, 40)
+    applyMigrations(db)
+    applyMigrations(db)
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT version,checksum FROM schema_migrations WHERE version<=40 ORDER BY version',
+        )
+        .all(),
+      prior,
+    )
+    assert.equal(
+      db.prepare('SELECT COUNT(*) n FROM schema_migrations').get().n,
+      EXPECTED_SCHEMA_VERSION,
+    )
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM central_execution_commands').get().n, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM central_orchestrator_decisions').get().n, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM central_executor_presence').get().n, 0)
   } finally {
     db.close()
   }

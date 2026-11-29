@@ -1,4 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite'
+import {
+  centralManagedIfConfigured,
+  centralProfileEligibleForRouting,
+} from '../services/autonomy-guard.ts'
 import { consumerOperationalBlock, consumerState } from '../services/execution-diagnostics.ts'
 
 // Shared account selection, independent of Facebook extension transport.
@@ -76,15 +80,22 @@ export function findBestAccountForVehicle(
 
   // Filtra contas elegíveis (com espaço no limite diário e sem job ativo para o veículo)
   const eligible: AvailableAccount[] = []
+  const managed = centralManagedIfConfigured(db, organizationId)
 
   for (const acc of accounts) {
     const limit = Math.max(1, Number(acc.profileDailyLimit) || dailyLimit)
     if (acc.todayCount >= limit) continue
 
     if (acc.busy) continue
-    const consumer = consumerState(db, organizationId, acc.id).state
-    if (!consumerRoutingEligible(consumer, mode)) continue
-    if (mode !== 'default' && consumerOperationalBlock(db, organizationId, acc.id)) continue
+    let consumer = consumerState(db, organizationId, acc.id).state
+    if (managed) {
+      const central = centralProfileEligibleForRouting(db, organizationId, acc.id)
+      if (!central.eligible) continue
+      consumer = 'enabled'
+    } else {
+      if (!consumerRoutingEligible(consumer, mode)) continue
+      if (mode !== 'default' && consumerOperationalBlock(db, organizationId, acc.id)) continue
+    }
 
     // Calcula score: menor volume hoje e maior recência ganham prioridade
     const capacityRemaining = limit - acc.todayCount

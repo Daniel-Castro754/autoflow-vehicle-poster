@@ -560,6 +560,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         isAdmin,
         activeSession: () => activeSession(auth),
         allowedExtensionAccount,
+        jobsIncludeSoldVehicle,
+        publicationDuplicateRisk,
       })
     )
       return

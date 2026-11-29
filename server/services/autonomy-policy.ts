@@ -106,12 +106,16 @@ function viewProfile(row: Profile, enabled: boolean) {
 function common(p: Policy) {
   return {
     schemaVersion: 1,
+    protocolVersion: 3,
+    orchestrationMode: p.centralManaged
+      ? ('server_dispatched' as const)
+      : ('legacy_queue' as const),
     enforcement: p.centralManaged ? ('managed_guard' as const) : ('staged_only' as const),
     enabled: Boolean(p.enabled),
     revision: p.revision,
     updatedAt: p.updatedAt,
     note: p.centralManaged
-      ? 'Controle central obrigatório. Apenas reservas supervisionadas com revisão atual; publicação automática bloqueada nesta etapa.'
+      ? 'Orquestração central ativa (protocolo 3). O servidor decide o despacho por perfil nos modos manual, supervisionado e autônomo integral (full).'
       : 'Política em preparação; não altera consumo, pausas ou publicação existentes. Nenhuma autorização operacional emitida.',
   }
 }
@@ -126,25 +130,36 @@ function managementReadiness(db: DatabaseSync, org: number, p: Policy, rows: Pro
       "SELECT COUNT(*) count FROM publication_jobs WHERE organization_id=? AND (status='filling' OR (lease_expires_at IS NOT NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP))",
     )
     .get(org) as { count: number }
+  let activeCommands: number
+  try {
+    const row = db
+      .prepare(
+        "SELECT COUNT(*) count FROM central_execution_commands WHERE organization_id=? AND delivery_state IN ('issued','delivered','acknowledged','started')",
+      )
+      .get(org) as { count: number }
+    activeCommands = row.count
+  } catch {
+    activeCommands = 0
+  }
   const compatible = rows
     .slice(0, 250)
     .filter((row) => {
       if (row.platform !== 'facebook' || !row.browserProfile?.trim()) return false
       const sync = stagedSynchronization(db, org, row.id, p.revision)
-      return sync.protocol === 2 && sync.state === 'received'
+      return sync.protocol === 3 && sync.state === 'received'
     })
     .map((row) => row.id)
   const blockers: string[] = []
   if (p.centralManaged) blockers.push('already_managed')
   if (!settings || settings.autopilot !== 0 || settings.autoPublish !== 0)
     blockers.push('legacy_automation_enabled')
-  if (activeWork.count > 0) blockers.push('active_work')
+  if (activeWork.count > 0 || activeCommands > 0) blockers.push('active_work')
   if (rows.length > 250) blockers.push('inventory_limit')
   if (!compatible.length) blockers.push('compatible_extension_required')
   return {
     ready: blockers.length === 0,
     blockers,
-    activeWork: activeWork.count,
+    activeWork: activeWork.count + activeCommands,
     compatibleAccountIds: compatible,
   }
 }

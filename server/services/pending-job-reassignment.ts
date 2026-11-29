@@ -1,4 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite'
+import {
+  centralAutomationActive,
+  centralManagedIfConfigured,
+  centralProfileEligibleForRouting,
+} from './autonomy-guard.ts'
 import { consumerOperationalBlock, consumerState } from './execution-diagnostics.ts'
 import { profileCapacity, parseSqliteTimestamp } from './profile-capacity.ts'
 import { publicationDuplicateRisk, publicationReadinessIssues } from './publication-policy.ts'
@@ -36,17 +41,11 @@ export function redistributeOfflinePendingJobs(
   const transfers: PendingTransfer[] = []
   db.exec('BEGIN IMMEDIATE')
   try {
-    if (
-      !ownsLease() ||
-      !db
-        .prepare(
-          'SELECT 1 FROM organization_settings WHERE organization_id=? AND autopilot_enabled=1',
-        )
-        .get(org)
-    ) {
+    if (!ownsLease() || !centralAutomationActive(db, org)) {
       db.exec('COMMIT')
       return transfers
     }
+    const managed = centralManagedIfConfigured(db, org)
     const candidates = db
       .prepare(
         `SELECT j.id,j.vehicle_id vehicleId,j.social_account_id accountId,a.user_id userId,
@@ -62,7 +61,7 @@ export function redistributeOfflinePendingJobs(
         AND j.execution_tab_id IS NULL AND COALESCE(j.execution_document,'')='' AND COALESCE(j.execution_document_id,'')=''
         AND COALESCE(j.fill_report,'')='' AND COALESCE(j.result_url,'')='' AND COALESCE(j.error_code,'')=''
         AND datetime(j.scheduled_at)<=datetime('now','-15 minutes')
-        AND a.automation_paused=0 AND a.last_consumer_auto_run=1
+        AND a.automation_paused=0 AND (?=1 OR a.last_consumer_auto_run=1)
         AND (a.next_publication_allowed_at IS NULL OR datetime(a.next_publication_allowed_at)<=CURRENT_TIMESTAMP)
         AND datetime(a.last_seen_at)<=datetime('now','-15 minutes')
         AND v.status='Pronto' AND v.sold_at IS NULL
@@ -74,9 +73,11 @@ export function redistributeOfflinePendingJobs(
             AND json_extract(e.details,'$.trigger')='recurring')
         AND NOT EXISTS (SELECT 1 FROM publication_listing_ledger l
           WHERE l.organization_id=j.organization_id AND l.publication_job_id=j.id)
+        AND NOT EXISTS (SELECT 1 FROM central_execution_commands c
+          WHERE c.publication_job_id=j.id AND c.delivery_state IN ('issued','delivered','acknowledged','started'))
       ORDER BY datetime(j.scheduled_at),j.id LIMIT 10`,
       )
-      .all(org) as Candidate[]
+      .all(org, managed ? 1 : 0) as Candidate[]
     for (const job of candidates) {
       if (consumerState(db, org, job.accountId).state !== 'unknown') continue
       // Offline reassignment is not a way around a limit or safety cooldown.
@@ -128,11 +129,14 @@ export function redistributeOfflinePendingJobs(
         )
         .all(org, job.userId, job.accountId) as Target[]
       for (const target of targets) {
-        if (
+        if (managed) {
+          if (!centralProfileEligibleForRouting(db, org, target.id).eligible) continue
+        } else if (
           consumerState(db, org, target.id).state !== 'enabled' ||
           consumerOperationalBlock(db, org, target.id)
-        )
+        ) {
           continue
+        }
         const cap = profileCapacity(db, org, target.id)
         // Count all outstanding jobs in addition to current-day reservations,
         // including work created on earlier dates. Never transfer to a full profile.
