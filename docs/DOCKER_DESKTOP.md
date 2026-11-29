@@ -214,3 +214,65 @@ em um gerenciador de senhas, fora do GitHub.
 - `unhealthy`: verifique `docker compose logs --tail=100 app`; a
   verificação de integridade consulta `/api/health/ready`. O Docker não
   reinicia um processo apenas porque o healthcheck ficou unhealthy.
+
+
+## Etapa 5.1 — Inicializacao opcional no login do Windows
+
+O Compose ja utiliza restart: unless-stopped. A tarefa opcional de login
+inicia o Docker Desktop se o contexto desktop-linux estiver indisponivel
+e o processo Desktop ainda nao estiver aberto. Depois verifica a identidade
+do container Compose existente e aguarda o healthcheck ficar saudavel.
+Nao executa git pull, npm, build, compose up, start, restart, stop ou remove.
+Um container parado/pausado deliberadamente continua parado. Se ainda nao
+existe container ou a verificacao falha, o operador deve diagnosticar.
+Nao usa o launcher de desenvolvimento nem cria uma segunda API.
+
+Teste offline (na worktree de testes, sem acessar Docker):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\docker-startup.ps1
+```
+
+Somente depois de incorporar o PR e atualizar a instalacao principal,
+em uma sessao Windows com Docker Desktop instalado:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-docker-session.ps1 -CheckOnly
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-docker-startup-task.ps1 -PlanOnly
+```
+
+O primeiro comando diagnostica o container, sem iniciar o Docker Desktop;
+o segundo apenas mostra a tarefa que seria instalada. Para autorizar o
+agendamento, execute separadamente:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-docker-startup-task.ps1
+Get-ScheduledTask -TaskName "AutoFlow - Inicializacao Docker"
+```
+
+A tarefa e exclusiva para o usuario interativo atual, sem elevacao, sem
+senha armazenada e nao substitui tarefas existentes. Comeca no proximo
+login; nao e executada imediatamente pelo instalador. O limite da tarefa
+e 10 minutos. A verificacao aguarda por padrao 240 segundos (cada chamada
+Docker tem limite de espera de 10 segundos, alem do encerramento do CLI).
+O mutex local evita duas verificacoes simultaneas na mesma sessao.
+Apenas estados fixos sao registrados em
+%LOCALAPPDATA%\AutoFlow\docker-session.log, com rotacao em 256 KiB.
+Nao grava respostas brutas do Docker, variaveis .env ou credenciais.
+Codigo de saida 0: saudavel ou outra verificacao em andamento; 1:
+indisponivel no prazo; 2: parado ou identidade/healthcheck inesperado.
+O comando -CheckOnly tambem grava diagnostico local.
+
+Para desabilitar, use o Agendador de Tarefas ou:
+
+```powershell
+Disable-ScheduledTask -TaskName "AutoFlow - Inicializacao Docker"
+```
+
+A tarefa nao substitui o ajuste de energia do Windows, nao acorda o PC,
+nao executa antes do login, nao abre perfis Brave e nao monitora a API
+continuamente depois da verificacao inicial. O Docker Desktop precisa
+estar funcional no contexto desktop-linux. Caminhos nao padrao do
+executavel exigem ajuste ou o inicio nativo do Docker Desktop. O teste
+offline valida sintaxe e classificacao de estados, nao comprova a
+execucao real da tarefa, reinicio do Windows ou disponibilidade 24/7.
