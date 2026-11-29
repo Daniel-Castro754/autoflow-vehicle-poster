@@ -17,7 +17,9 @@ export function centralManaged(db: DatabaseSync, org: number) {
  */
 export function centralReservationGuard(db: DatabaseSync, org: number, accountId: number, jobId: number, raw: unknown): Guard {
   const p = db.prepare('SELECT central_managed centralManaged,enabled,revision FROM autonomy_policies WHERE organization_id=?').get(org) as Policy | undefined
-  if (p?.centralManaged === 0) return {managed:false,allowed:true}
+  if (p?.centralManaged === 0) return raw === undefined
+    ? {managed:false,allowed:true}
+    : {managed:true,allowed:false,reason:'managed_policy_unavailable'}
   const deny = (reason: string): Guard => ({managed:true,allowed:false,reason})
   if (!p || p.centralManaged !== 1 || p.enabled !== 1) return deny('central_disabled')
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return deny('protocol_required')
