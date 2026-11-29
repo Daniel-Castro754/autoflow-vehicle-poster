@@ -397,3 +397,38 @@ restaurada automaticamente nem usada para reiniciar o orcamento de
 recuperacao. Falha na reserva continua impedindo o inicio do Desktop.
 Os testes offline exercitam criacao e duas substituicoes consecutivas
 com a mesma rotina usada em producao.
+
+
+## Etapa 5.4 — Supervisao e reconexao dos perfis Brave
+
+A extensao ja possui alarmes periodicos, recuperacao ao iniciar o Brave,
+renovacao de sessao autorizada, entrega de resultados duraveis e verificacao
+do documento anterior antes de consumir novos trabalhos. Se uma verificacao
+preliminar de recuperacao falhar, a extensao agora tenta enviar presenca
+e consumer_check_failed para o mesmo perfil, sem despachar trabalho, alterar
+pausa ou renovar lease. O proximo alarme repete o fluxo normal. Se a sessao
+ou API nao permitir comunicacao, a presenca permanece desconhecida.
+
+GET /api/operations/profile-supervision exige administrador autenticado
+e retorna ate 250 perfis da organizacao, com indicador de truncamento,
+contagens de trabalhos ativos/em revisao, evidencia recente e orientacao
+fixa. A consulta listar_perfis do Commander inclui a mesma classificacao,
+sem ampliar as permissoes de escrita ou criar uma ferramenta de execucao.
+
+As prioridades sao preservar trabalhos ativos/em revisao, respeitar a
+pausa do servidor, verificar presenca, orientar revisao de sessao AutoFlow
+ou Facebook quando houver diagnostico recente, respeitar pausa local e
+aguardar nova comunicacao ou as regras operacionais. A presenca nao prova
+que um perfil Brave especifico esta aberto. A retransmissao de diagnostico
+antigo nao conta como evidencia nova: para esta supervisao o horario
+observado e o recebimento precisam estar nos ultimos cinco minutos.
+Isso nao modifica a politica de elegibilidade da fila.
+
+Nao inicia nem fecha Brave automaticamente, nao armazena credenciais
+Facebook, nao contorna login, desafios ou pausa e nao reenvia publicacoes
+incertas. Nao ha observacao de processos Windows por perfil. O endpoint
+e a consulta do Commander sao somente leitura, nao uma nova tela do painel.
+Testes offline incluem isolamento, sinais vencidos, pausa, trabalhos em
+revisao e falha simulada de recuperacao. A homologacao com os perfis reais
+exige atualizar a instalacao principal, recarregar a extensao em cada
+perfil sem trabalho ativo e verificar a comunicacao; nao foi realizada.
