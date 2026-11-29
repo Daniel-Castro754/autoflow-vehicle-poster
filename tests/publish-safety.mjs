@@ -1,3 +1,4 @@
+import { EXPECTED_SCHEMA_VERSION, EXPECTED_SCHEMA_VERSIONS } from './helpers/schema-checkpoint.mjs'
 import { pickFreePort, createApiClient } from './helpers/server.mjs'
 import { jpegBase64 } from './helpers/images.mjs'
 import { spawn } from 'node:child_process'
@@ -51,7 +52,7 @@ for (const legacy of [true, false]) {
   applyMigrations(migrationDb)
   // Keep the expected schema explicit: missing or unexpected migrations must fail.
   const versions = migrationDb.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-  assert.deepEqual(versions.map(row => row.version), Array.from({ length: 39 }, (_, i) => i + 1))
+  assert.deepEqual(versions.map(row => row.version), EXPECTED_SCHEMA_VERSIONS)
   const consumerColumn = migrationDb.prepare('PRAGMA table_info(social_accounts)').all()
     .find(column => column.name === 'last_consumer_auto_run')
   assert.equal(consumerColumn?.type, 'INTEGER')
@@ -110,7 +111,7 @@ for (const legacy of [true, false]) {
     db.exec('UPDATE social_accounts SET last_consumer_auto_run=0 WHERE id=1')
     applyMigrations(db)
     assert.equal(db.prepare('SELECT last_consumer_auto_run value FROM social_accounts WHERE id=1').get().value,0)
-    assert.equal(db.prepare('SELECT COUNT(*) count FROM schema_migrations').get().count,39)
+    assert.equal(db.prepare('SELECT COUNT(*) count FROM schema_migrations').get().count,EXPECTED_SCHEMA_VERSION)
   } finally {
     db.close()
   }
@@ -160,7 +161,7 @@ for (const legacy of [true, false]) {
     applyMigrations(db)
     assert.deepEqual(snapshot(),before)
     assert.deepEqual(db.prepare('SELECT version,checksum FROM schema_migrations WHERE version<=38 ORDER BY version').all(),prior)
-    assert.equal(db.prepare('SELECT COUNT(*) n FROM schema_migrations').get().n,39)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM schema_migrations').get().n,EXPECTED_SCHEMA_VERSION)
     assert.equal(db.prepare('SELECT enabled FROM autonomy_policies WHERE organization_id=1').get().enabled,0)
     assert.equal(db.prepare('SELECT revision FROM autonomy_policies WHERE organization_id=1').get().revision,0)
     assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_profile_policies').get().n,0)
