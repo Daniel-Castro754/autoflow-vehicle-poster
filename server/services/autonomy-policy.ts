@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { profileSupervisionReport } from './profile-supervision.ts'
-import { stagedSynchronization, reportedApplication } from './autonomy-sync.ts'
+import { stagedSynchronization, reportedApplication, currentPauseOffer, queuePauseRelease, pauseReleaseStatus } from './autonomy-sync.ts'
 
 const modes = ['disabled', 'manual', 'supervised', 'full'] as const
 type Mode = (typeof modes)[number]
@@ -98,7 +98,7 @@ export function autonomyPolicyReport(db: DatabaseSync, org: number) {
       const application=reportedApplication(db,org,row.id,p.revision)
       return { ...viewProfile(row,Boolean(p.enabled)), observed: observed.get(row.id) ?? null,
         synchronization: { ...stagedSynchronization(db,org,row.id,p.revision), applied:application!==null }, application,
-        acknowledgedRevision:application?.revision ?? null }
+        acknowledgedRevision:application?.revision ?? null, pauseRelease:pauseReleaseStatus(db,org,row.id,p.revision) }
     }),
   }
 }
@@ -145,6 +145,44 @@ export function activateCentralManagement(db: DatabaseSync, org: number, actor: 
     db.exec('ROLLBACK')
     throw error
   }
+}
+
+export function requestVoluntaryPauseRelease(db:DatabaseSync,org:number,actor:number,actorSessionId:string|undefined,raw:unknown,authorize:()=>boolean){
+  const body=object(raw)
+  if(Object.keys(body).length!==3||body.confirm!=='release_voluntary_pauses'||
+    typeof body.expectedRevision!=='number'||!Number.isSafeInteger(body.expectedRevision)||body.expectedRevision<0||
+    !Array.isArray(body.profiles)||body.profiles.length<1||body.profiles.length>250)return invalid()
+  const ids=new Set<number>()
+  const requested=body.profiles.map(value=>{
+    const row=object(value)
+    if(Object.keys(row).length!==2||!validId(row.accountId)||ids.has(row.accountId)||
+      typeof row.pauseId!=='string'||!/^[a-zA-Z0-9_-]{12,100}$/.test(row.pauseId))return invalid()
+    ids.add(row.accountId)
+    return {accountId:row.accountId,pauseId:row.pauseId}
+  })
+  db.exec('BEGIN IMMEDIATE')
+  let commands:Parameters<typeof queuePauseRelease>[2][]
+  try{
+    if(!actorSessionId||!authorize()||!db.prepare("SELECT id FROM users WHERE id=? AND organization_id=? AND active=1 AND role='admin'").get(actor,org))
+      throw new AutonomyPolicyError(403,'Somente administradores ativos podem solicitar a retomada.')
+    const before=policy(db,org)
+    if(before.revision!==body.expectedRevision||before.centralManaged!==1||before.enabled!==1)
+      throw new AutonomyPolicyError(409,'Política alterada ou consumo central desautorizado.')
+    const now=Date.now()
+    commands=requested.map(item=>{
+      const offer=currentPauseOffer(db,org,item.accountId,before.revision,now)
+      if(!offer||offer.pauseId!==item.pauseId||!pauseReleaseStatus(db,org,item.accountId,before.revision,now).eligible)
+        throw new AutonomyPolicyError(409,'Pausa voluntária não confirmada, alterada ou bloqueada. Atualize e revise os perfis.')
+      return {...offer,accountId:item.accountId,actorId:actor,actorSessionId,revision:before.revision+1,expiresAt:now+180000}
+    })
+    db.prepare('UPDATE autonomy_policies SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE organization_id=?').run(org)
+    db.prepare(`INSERT INTO autonomy_policy_audit(organization_id,actor_user_id,revision,before_enabled,after_enabled,changes)
+      VALUES(?,?,?,?,?,?)`).run(org,actor,before.revision+1,before.enabled,before.enabled,
+      JSON.stringify(requested.map(item=>({kind:'voluntary_pause_release_requested',accountId:item.accountId}))))
+    db.exec('COMMIT')
+  }catch(error){db.exec('ROLLBACK');throw error}
+  for(const command of commands)queuePauseRelease(db,org,command)
+  return {...autonomyPolicyReport(db,org),changed:true}
 }
 
 export function autonomyAudit(db: DatabaseSync, org: number) {
