@@ -43,7 +43,7 @@ function Test-LocalApiReady {
         if ($null -ne $response) { $response.Dispose() }
     }
 }
-$mutex=New-Object System.Threading.Mutex($false,'Local\AutoFlowInfrastructureMonitor')
+$mutex=New-Object System.Threading.Mutex($false,'Local\AutoFlowDockerSessionStartup')
 $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $locked=$true }
