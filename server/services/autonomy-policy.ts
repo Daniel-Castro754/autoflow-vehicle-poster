@@ -55,7 +55,7 @@ const profileSelect = `SELECT a.id,substr(a.label,1,120) label,a.browser_profile
   WHERE a.organization_id=?`
 function viewProfile(row: Profile, enabled: boolean) {
   return {
-    accountId: row.id, label: row.label, browserProfile: row.browserProfile,
+    accountId: row.id, label: row.label, browserProfile: row.browserProfile, platform:row.platform,
     desiredMode: row.mode, desiredAutomaticConsumption: enabled && ['supervised','full'].includes(row.mode),
     policyUpdatedAt: row.updatedAt, acknowledgedRevision: null,
   }
