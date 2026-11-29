@@ -745,4 +745,15 @@ for(const code of ['operator_pause','maintenance_pause','result_conflict','legac
   for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))
   assert.equal(prepareRequests(result).length,1,'Reconnect must fetch fresh authorization')
 }
+{
+  const policy={...managedQueue(false).centralPolicy,enforcement:'staged_only'}
+  const result=await runConsumer({jobs:[]},{stagedPolicy:policy},
+    {...managedSettings,autoRunManuallyPaused:true})
+  result.listeners.startup()
+  for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))
+  const receipts=result.requests.filter(r=>r.url.includes('/extension/presence')).map(r=>JSON.parse(r.options.body).autonomySync)
+  assert(receipts.some(r=>r?.protocol===2&&r.receivedRevision===12))
+  assert.equal(result.stored.autoRunManuallyPaused,true)
+  assert.equal(result.createdTabs.length,0)
+}
 console.log('✓ Managed consumer: central enable, disable, stale rejection, no fallback, pause preservation, supervised response and recovery.')
