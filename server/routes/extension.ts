@@ -508,15 +508,15 @@ export async function handleExtensionRoute(
     // Checking and reserving capacity must be atomic across API processes.
     db.exec('BEGIN IMMEDIATE')
     let acquired: boolean
-    let supervisedReservation: boolean
+    let managedReservationRevision: number | null
     try {
       const guard = centralReservationGuard(db,auth.organizationId,accountId,job.id,b.centralAuthorization)
       if (!guard.allowed) {
         db.exec('ROLLBACK')
         return send(res,409,{error:'Reserva bloqueada pela política central de autonomia.',centralBlock:guard.reason})
       }
-      supervisedReservation = guard.managed
-      if (supervisedReservation && !allowedExtensionAccount(accountId,auth)) {
+      managedReservationRevision = guard.managed ? guard.revision : null
+      if (managedReservationRevision !== null && !allowedExtensionAccount(accountId,auth)) {
         db.exec('ROLLBACK')
         return send(res,403,{error:'Perfil não autorizado.'})
       }
@@ -575,7 +575,7 @@ export async function handleExtensionRoute(
           automation: {
             autoAdvance: Boolean(settings?.autoAdvance),
             fillGroups: Boolean(settings?.fillGroups),
-            autoPublish: !supervisedReservation && Boolean(settings?.autoPublish),
+            autoPublish: managedReservationRevision === null && Boolean(settings?.autoPublish),
             configuredGroupCount: Math.min(targetGroups.length, 20),
           },
         })
@@ -599,12 +599,13 @@ export async function handleExtensionRoute(
       leaseSeconds,
       tabId,
       document,
+      ...(managedReservationRevision !== null ? { centralReservation:{protocol:2,revision:managedReservationRevision,mode:'supervised'} } : {}),
       vehicle: { ...vehicle, title: preparedTitle, description: preparedDescription, images },
       automation: {
         autoAdvance: Boolean(settings?.autoAdvance),
         fillGroups: Boolean(settings?.fillGroups),
         targetGroups,
-        autoPublish: !supervisedReservation && Boolean(settings?.autoPublish),
+        autoPublish: managedReservationRevision === null && Boolean(settings?.autoPublish),
       },
     })
   }
