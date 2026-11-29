@@ -321,8 +321,9 @@ async function recordConsumerDecision(accountId, code, details = {}) {
 // clears the original pause or can overwrite a new safety/emergency pause.
 function localPaused(state) {
   if (!state.autoRunManuallyPaused) return false
-  const reason=state.localPauseReason,release=state.releasedVoluntaryPause
-  return !(state.centralManagedSeen && reason?.code==='operator_pause' &&
+  const reason=state.localPauseReason
+  const release=reason?.code==='emergency_pause'?state.releasedEmergencyPause:state.releasedVoluntaryPause
+  return !(state.centralManagedSeen && ['operator_pause','emergency_pause'].includes(reason?.code) &&
     reason.accountId===state.activeAccountId && typeof reason.pauseId==='string' &&
     /^[a-zA-Z0-9_-]{12,100}$/.test(reason.pauseId) &&
     release?.accountId===state.activeAccountId && release?.instanceId===state.instanceId &&
@@ -336,7 +337,7 @@ async function acceptVoluntaryRelease(command,policy,original) {
     command.expiresAt>Date.now()+180000||typeof command.pauseId!=='string'||
     !/^[a-zA-Z0-9_-]{12,100}$/.test(command.pauseId))return
   const state=await chrome.storage.local.get(['activeAccountId','instanceId','token','refreshToken','centralManagedSeen',
-    'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','authNeeded','pendingJob','pendingPublish','pendingPublishes','pendingResult','pendingResults'])
+    'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause','authNeeded','pendingJob','pendingPublish','pendingPublishes','pendingResult','pendingResults'])
   if(!state.centralManagedSeen||state.activeAccountId!==original.activeAccountId||state.instanceId!==original.instanceId||
     (!state.token&&!state.refreshToken)||state.authNeeded||classifiedLocalPause(state)!=='operator_pause'||
     state.localPauseReason?.pauseId!==command.pauseId||state.pendingJob||state.pendingPublish||state.pendingResult||
@@ -372,7 +373,7 @@ function isKnownPolicy(value, accountId) {
 // It does not assert Facebook login, DOM readiness or a successful publication.
 async function reportExtensionPresence(previousReport) {
   const state = await chrome.storage.local.get(['activeAccountId', 'token', 'refreshToken', 'consumerDiagnostics', 'autoRun',
-    'instanceId','autoRunManuallyPaused','authNeeded','localPauseReason','centralManagedSeen','releasedVoluntaryPause'])
+    'instanceId','autoRunManuallyPaused','authNeeded','localPauseReason','centralManagedSeen','releasedVoluntaryPause','releasedEmergencyPause'])
   if (!state.activeAccountId || (!state.token && !state.refreshToken)) return
   const diagnostic = Array.isArray(state.consumerDiagnostics)
     ? [...state.consumerDiagnostics].reverse().find((entry) => entry.accountId === state.activeAccountId)
@@ -461,7 +462,7 @@ async function markManagedUnavailable(original) {
 // can change the effective local pause; all other pauses remain binding.
 async function applyManagedQueue(queue, original) {
   const state = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen',
-    'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','authNeeded','token','refreshToken','pendingJob','pendingResults','pendingPublishes','pendingPublish'])
+    'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause','authNeeded','token','refreshToken','pendingJob','pendingResults','pendingPublishes','pendingPublish'])
   if (state.activeAccountId !== original.activeAccountId || state.instanceId !== original.instanceId)
     return { managed: true, authorization: null }
   managedApplication=null
@@ -500,7 +501,7 @@ async function synchronizeAutonomousConsumption() {
     'autoRun',
     'autoRunManaged',
     'autoRunManuallyPaused',
-    'localPauseReason','releasedVoluntaryPause',
+    'localPauseReason','releasedVoluntaryPause','releasedEmergencyPause',
     'authNeeded',
   ])
   if (state.authNeeded || localPaused(state)) return false
@@ -523,7 +524,7 @@ async function synchronizeAutonomousConsumption() {
   const central = await applyManagedQueue(queue,state)
   if (central.managed) return Boolean(central.authorization)
   // Re-read the user's choice after network I/O, including a changed profile.
-  const current = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen','autoRun','autoRunManaged','autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','authNeeded'])
+  const current = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen','autoRun','autoRunManaged','autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause','authNeeded'])
   if (current.activeAccountId !== state.activeAccountId || current.instanceId !== state.instanceId || current.centralManagedSeen || current.authNeeded || localPaused(current)) return false
   if (queue?.automation?.autonomousMode === true) {
     if (!current.autoRun) {
@@ -551,7 +552,7 @@ async function consumeQueue() {
     const state = await chrome.storage.local.get([
       'autoRun',
       'centralManagedSeen',
-      'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause',
+      'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause',
       'authNeeded',
       'activeAccountId',
       'token',
@@ -607,7 +608,7 @@ async function consumeQueue() {
     // or an administrator disabling full-cycle automation. Recheck before
     // opening a tab or reserving a job. Never treat missing mode as consent.
     const refreshed = await chrome.storage.local.get([
-      'activeAccountId', 'instanceId', 'centralManagedSeen', 'autoRun', 'autoRunManaged', 'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause',
+      'activeAccountId', 'instanceId', 'centralManagedSeen', 'autoRun', 'autoRunManaged', 'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause',
       'authNeeded', 'pendingJob',
     ])
     if (refreshed.activeAccountId !== state.activeAccountId || refreshed.instanceId !== state.instanceId || !refreshed.autoRun ||
@@ -668,7 +669,7 @@ async function consumeQueue() {
       await chrome.storage.local.set({
         facebookSession: { accountId: state.activeAccountId, ready: true, checkedAt: Date.now() },
       })
-      const current = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen','autoRun','autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','authNeeded','pendingResults'])
+      const current = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen','autoRun','autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause','authNeeded','pendingResults'])
       if (current.activeAccountId !== state.activeAccountId || current.instanceId !== state.instanceId || !current.autoRun || localPaused(current) || current.authNeeded || (current.centralManagedSeen && !central.managed) || hasQuarantinedResult(current.pendingResults,job.jobId)) {
         await chrome.tabs.remove(tab.id).catch(() => {})
         return
@@ -701,7 +702,7 @@ async function consumeQueue() {
         if (prepared.automation?.autoPublish !== false || prepared.centralReservation?.protocol !== 2 ||
             prepared.centralReservation.revision !== central.authorization.revision || prepared.centralReservation.mode !== 'supervised')
           throw new Error('Resposta de reserva central sem garantia de preenchimento supervisionado.')
-        const after = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen','autoRun','autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','authNeeded','token','refreshToken'])
+        const after = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen','autoRun','autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause','authNeeded','token','refreshToken'])
         if (after.activeAccountId !== state.activeAccountId || after.instanceId !== state.instanceId || !after.autoRun ||
             localPaused(after) || after.authNeeded || (!after.token && !after.refreshToken))
           throw new Error('Autorização local mudou após a reserva; preserve o trabalho para revisão.')
