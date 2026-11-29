@@ -128,9 +128,9 @@ Substitua o nome de exemplo pela pasta realmente criada.
 ## Backup automático e troca segura da chave (Docker Desktop)
 
 O script `scripts/backup-docker.ps1` executa o backup **sem instalar npm no host**.
-Ele interrompe somente o serviço `app`, usa a imagem Docker já criada,
-verifica o backup com o mecanismo oficial do projeto e reinicia o app no
-bloco `finally` se estava rodando anteriormente:
+Ele usa a imagem Docker já criada em um serviço temporário dedicado ao backup,
+sem parar ou reiniciar o serviço `app`. Exige o container saudável e verifica
+a cópia específica antes de registrar sucesso:
 
 ```powershell
 cd "$HOME\autoflow-vehicle-poster"
@@ -151,8 +151,8 @@ Get-ScheduledTask -TaskName "AutoFlow - Backup Diario"
 ```
 
 O agendamento é opcional e só é criado após executar o instalador.
-O script não agenda publicações no Marketplace. A cópia para e reinicia o
-Auto Flow por um curto período; escolha um horário sem trabalho na fila.
+O script não agenda publicações no Marketplace e não interrompe o AutoFlow.
+Prefira horários de baixa atividade para reduzir I/O e conflitos de arquivos.
 O Docker Desktop não executa uma tarefa com o computador desligado.
 
 ### AUTH_SECRET exposto: rotação offline para banco sem credenciais criptografadas
@@ -482,3 +482,59 @@ nao deduz a causa da falha. Testes offline nao enviam Telegram real.
 
 Testes: npm run test:infrastructure-report, npm run test:telegram-commander,
 npm run test:telegram-monitor e os testes PowerShell da etapa 5.
+
+
+## Etapa 5.6 — Backup online verificado
+
+O backup diario usa o snapshot SQLite e copia uploads/cofre para um
+diretorio temporario. Confere os hashes dos uploads antes/depois da
+copia, repete a listagem da origem, confere o cofre copiado e valida
+o manifesto e a integridade SQLite antes de renomear o diretorio.
+O comando create-json verifica novamente a copia concluida e informa
+seu ID exato, eliminando a selecao ambigua da pasta mais recente.
+
+A rotina Docker exige o container existente e saudavel no contexto
+desktop-linux, respeita o marcador de manutencao, usa uma execucao
+temporaria sem build/pull/dependencias e nao executa stop/restart/up.
+A tarefa nao deve ser instalada em worktrees. O mutex evita backups
+simultaneos na mesma sessao; nao coordena outros hosts nem comandos
+manuais que ignorem o mutex. A execucao usa a imagem local ja atualizada.
+O agendamento continua opcional, uma vez por dia as 03:00 por padrao.
+
+Planejar e consultar (na instalacao principal, apos homologacao):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-backup-task.ps1 -PlanOnly
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\backup-docker.ps1 -Status
+```
+
+O ultimo estado e a ultima copia verificada ficam em
+%LOCALAPPDATA%\AutoFlow\docker-backup-status.json e
+docker-backup-last-verified.json, com substituicao atomica.
+Uma falha nao apaga o ultimo recibo de sucesso. Se o processo for
+interrompido abruptamente, running pode permanecer no estado; confira
+a tarefa e a existencia/integridade da copia antes de concluir sucesso.
+O recibo registra uma verificacao passada, nao a integridade atual.
+
+Nao ha restauracao automatica, nem exclusao automatica de copias.
+O ensaio de restauracao isolado existente continua sendo necessario
+para verificar a inicializacao restrita, sem trabalhadores ou
+publicacoes. Nao e uma restauracao do servidor ativo. O manifesto
+protege contra corrupcao detectavel, nao contra adulteracao intencional
+de todos os arquivos e do proprio manifesto.
+
+O snapshot SQLite e as fotos/cofre nao formam uma transacao global.
+Uma alteracao concorrente detectada pode interromper o backup; tente
+novamente em horario de baixa atividade. Rotacao de chaves deve ser
+feita separadamente, fora da janela de backup. Nao garantimos uma
+copia perfeitamente atomica entre arquivos se houver mudancas
+concorrentes nao detectadas. O backup nao inclui .env, segredos de
+ambiente, perfis Brave ou credenciais Google externas: guarde esses
+itens de recuperacao separadamente e de forma protegida. Mantenha
+uma copia em outro dispositivo e revise o espaco em disco.
+
+Testes offline: npm run test:backup, npm run test:backup-verification
+e powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\docker-backup.ps1.
+A tarefa real, a copia do estoque real e a recuperacao em outro host
+ainda precisam de homologacao. Nao executar os comandos de restauracao
+sobre a instalacao principal.
