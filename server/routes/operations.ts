@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
 import { operationalHealth, prometheusMetrics } from '../services/operational-health.ts'
 import { organizationScheduleHistory } from '../services/schedule-history.ts'
+import { profileSupervisionReport } from '../services/profile-supervision.ts'
 import { systemReadiness } from '../services/system-readiness.ts'
 import { monitorFilters, operationalMonitor } from '../services/operational-monitor.ts'
 
@@ -14,6 +15,12 @@ export function handleOperationsRoute(
   send: (res: ServerResponse, status: number, data: unknown) => void,
   isAdmin = false,
 ): boolean {
+  if(req.method==='GET'&&url.pathname==='/api/operations/profile-supervision'){
+    res.setHeader('Cache-Control','no-store')
+    if(!isAdmin){send(res,403,{error:'Somente administradores podem consultar a supervisão dos perfis.'});return true}
+    send(res,200,profileSupervisionReport(db,auth.organizationId))
+    return true
+  }
   if (req.method === 'GET' && url.pathname === '/api/operations/monitor') {
     res.setHeader('Cache-Control','no-store')
     if (!isAdmin) { send(res,403,{error:'Somente administradores podem consultar o monitor.'}); return true }

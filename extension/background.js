@@ -626,15 +626,31 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 async function recoverConsumer() {
   if (recoveryInFlight) return recoveryInFlight
   recoveryInFlight = (async () => {
-    await validatePendingTab()
-    await flushPendingResults()
-    await synchronizeConflictResolutions()
-    await synchronizeAutonomousConsumption()
-    const previousReport = await reportExtensionPresence()
-    await consumeQueue()
-    // Keep the pre-check heartbeat for routing, then publish a changed decision
-    // in the same recovery pass instead of waiting for the next alarm.
-    await reportExtensionPresence(previousReport)
+    const { activeAccountId } = await chrome.storage.local.get('activeAccountId')
+    try {
+      await validatePendingTab()
+      await flushPendingResults()
+      await synchronizeConflictResolutions()
+      await synchronizeAutonomousConsumption()
+      const previousReport = await reportExtensionPresence()
+      await consumeQueue()
+      // Keep the pre-check heartbeat for routing, then publish a changed decision
+      // in the same recovery pass instead of waiting for the next alarm.
+      await reportExtensionPresence(previousReport)
+    } catch (error) {
+      // A failed recovery pre-check is not permission to dispatch. Report
+      // liveness and the failure best-effort, only for the original profile.
+      try {
+        const current = await chrome.storage.local.get('activeAccountId')
+        if (activeAccountId && current.activeAccountId === activeAccountId) {
+          await recordConsumerDecision(Number(activeAccountId), 'consumer_check_failed')
+          await reportExtensionPresence()
+        }
+      } catch {
+        // If local storage or the API is unavailable, retry on the next alarm.
+      }
+      throw error
+    }
   })()
   try {
     await recoveryInFlight

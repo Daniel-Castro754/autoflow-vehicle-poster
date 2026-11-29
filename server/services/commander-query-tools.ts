@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { profileCapacity, parseSqliteTimestamp } from './profile-capacity.ts'
 import { consumerState, latestConsumerDecision, sanitizeExecutionDiagnostics, sanitizeConsumerDiagnostic } from './execution-diagnostics.ts'
+import { profileSupervision } from './profile-supervision.ts'
 import { readPublicationReport, publicationReviewKind, publicationMayExist } from './publication-evidence.ts'
 import { classifyExtensionFailure, publicationReadinessIssues } from './publication-policy.ts'
 import { openResultConflict } from './result-conflicts.ts'
@@ -27,7 +28,7 @@ const definitions = {
   consultar_veiculo:{description:'Detalhes essenciais e campos faltantes de um veículo, sem descrição livre nem arquivos.',properties:{vehicleId:id('ID do veículo')},required:['vehicleId'],sources:['vehicles','vehicle_images']},
   listar_publicacoes:{description:'Trabalhos, agendamento, perfil, tentativas e status atual; não confirma estado externo.',properties:{limit,beforeId,vehicleId:id('Filtrar veículo'),accountId:id('Filtrar perfil'),status:{type:'string',enum:statuses,description:'Status do trabalho'}},sources:['publication_jobs','vehicles','social_accounts']},
   diagnosticar_trabalho:{description:'Evidências estruturadas do preenchimento, campos faltantes e diagnóstico da última execução de um trabalho.',properties:{jobId:id('ID do trabalho')},required:['jobId'],sources:['publication_jobs','publication_job_events']},
-  listar_perfis:{description:'Presença recente, estado do consumidor, capacidade e limites internos de cada perfil.',properties:{limit,beforeId},sources:['social_accounts','publication_job_events','organization_settings']},
+  listar_perfis:{description:'Presença recente, estado do consumidor, capacidade, orientação de recuperação e limites internos de cada perfil. Não confirma processo Brave nem login Facebook.',properties:{limit,beforeId},sources:['social_accounts','publication_jobs','publication_job_events','organization_settings']},
   historico_operacional:{description:'Eventos operacionais conhecidos e datas; sem detalhes brutos ou credenciais.',properties:{limit,beforeId,hours,jobId:id('Filtrar trabalho')},sources:['publication_job_events']},
   historico_consumidor:{description:'Diagnósticos estruturados do consumidor da extensão; retenção máxima de 30 dias.',properties:{limit,beforeId,hours,accountId:id('Filtrar perfil')},sources:['consumer_history']},
   consultar_configuracoes:{description:'Regras operacionais não secretas e último estado do piloto automático.',properties:{},sources:['organization_settings','autopilot_state']},
@@ -161,7 +162,7 @@ export function runCommanderQuery(db:DatabaseSync,org:number,tool:unknown,input:
       data=list(rows.map(a=>{
         const cap=profileCapacity(db,org,Number(a.id),now)
         const decision=latestConsumerDecision(db,org,Number(a.id),now)
-        return {id:a.id,label:safeText(a.label),online:online(a.status,a.lastSeenAt,now),lastSeenAt:a.lastSeenAt,paused:Boolean(a.paused),consumer:consumerState(db,org,Number(a.id),now),decision:sanitizeConsumerDiagnostic(decision),capacity:{used:cap.used,remaining:cap.remaining,queuedToday:cap.queuedToday,dailyLimit:cap.dailyLimit,intervalMinutes:cap.intervalMinutes,nextAllowedAt:cap.nextAllowedAt}}
+        return {id:a.id,label:safeText(a.label),online:online(a.status,a.lastSeenAt,now),lastSeenAt:a.lastSeenAt,paused:Boolean(a.paused),consumer:consumerState(db,org,Number(a.id),now),decision:sanitizeConsumerDiagnostic(decision),supervision:profileSupervision(db,org,{id:Number(a.id),status:String(a.status),lastSeenAt:typeof a.lastSeenAt==='string'?a.lastSeenAt:null,paused:Number(a.paused)},now),capacity:{used:cap.used,remaining:cap.remaining,queuedToday:cap.queuedToday,dailyLimit:cap.dailyLimit,intervalMinutes:cap.intervalMinutes,nextAllowedAt:cap.nextAllowedAt}}
       }),n);break
     }
     case 'historico_operacional': {
