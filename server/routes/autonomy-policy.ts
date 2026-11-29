@@ -1,8 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
-import { activateCentralManagement, autonomyAudit, autonomyPolicyReport, autonomyProfilePolicy, AutonomyPolicyError, updateAutonomyPolicy } from '../services/autonomy-policy.ts'
+import { activateCentralManagement, autonomyAudit, autonomyPolicyReport, autonomyProfilePolicy, AutonomyPolicyError, updateAutonomyPolicy, requestVoluntaryPauseRelease } from '../services/autonomy-policy.ts'
 
-type Auth = { userId: number; organizationId: number }
+type Auth = { userId: number; organizationId: number; sessionId?: string }
 type Dependencies = {
   db: DatabaseSync
   send: (res: ServerResponse, status: number, body: unknown) => void
@@ -17,7 +17,7 @@ export async function handleAutonomyPolicyRoute(req: IncomingMessage, res: Serve
   const path = url.pathname
   const base = '/api/operations/autonomy'
   const extensionPath = '/api/extension/autonomy-policy'
-  if (![base,base+'/audit',base+'/activate',extensionPath].includes(path)) return false
+  if (![base,base+'/audit',base+'/activate',base+'/resume',extensionPath].includes(path)) return false
   res.setHeader('Cache-Control','no-store')
   try {
     if (!activeSession() || !db.prepare('SELECT id FROM users WHERE id=? AND organization_id=? AND active=1').get(auth.userId,auth.organizationId)) {
@@ -35,6 +35,13 @@ export async function handleAutonomyPolicyRoute(req: IncomingMessage, res: Serve
       return true
     }
     if (!isAdmin(auth)) { send(res,403,{error:'Somente administradores podem gerenciar a política de autonomia.'}); return true }
+    if (path === base+'/resume') {
+      if (req.method !== 'POST') { send(res,405,{error:'Método não permitido.'}); return true }
+      const raw=await jsonBody(req,32768)
+      if (!activeSession()) { send(res,401,{error:'Sessão encerrada ou revogada.'}); return true }
+      send(res,200,requestVoluntaryPauseRelease(db,auth.organizationId,auth.userId,auth.sessionId,raw,()=>activeSession()&&isAdmin(auth)))
+      return true
+    }
     if (path === base+'/activate') {
       if (req.method !== 'POST') { send(res,405,{error:'Método não permitido.'}); return true }
       const raw=await jsonBody(req,2048)
