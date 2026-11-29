@@ -626,7 +626,8 @@ async function consumeQueue() {
       await chrome.storage.local.set({ pendingJob: prepared })
       reserved = true
       if (central.managed) {
-        if (prepared.automation?.autoPublish !== false)
+        if (prepared.automation?.autoPublish !== false || prepared.centralReservation?.protocol !== 2 ||
+            prepared.centralReservation.revision !== central.authorization.revision || prepared.centralReservation.mode !== 'supervised')
           throw new Error('Resposta de reserva central sem garantia de preenchimento supervisionado.')
         const after = await chrome.storage.local.get(['activeAccountId','instanceId','autoRun','autoRunManuallyPaused','authNeeded','token','refreshToken'])
         if (after.activeAccountId !== state.activeAccountId || after.instanceId !== state.instanceId || !after.autoRun ||
