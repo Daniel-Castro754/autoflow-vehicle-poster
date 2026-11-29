@@ -168,6 +168,7 @@ export function takePauseRelease(db:DatabaseSync,org:number,account:number,revis
     releaseCommands.get(db)?.delete(key);return null
   }
   releaseCommands.get(db)?.delete(key)
+  pauseOffers.get(db)?.delete(key)
   return {accountId:account,instanceId:offer.instanceId,pauseId:offer.pauseId,revision,expiresAt:command.expiresAt}
 }
 export function pauseReleaseStatus(db:DatabaseSync,org:number,account:number,revision:number,now=Date.now()){
