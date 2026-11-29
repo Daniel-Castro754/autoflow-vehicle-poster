@@ -1469,17 +1469,23 @@
       // Do not carry stale success into the audience page. Recheck immediately
       // before the transition; the preview alone never establishes success.
       resultMap.set('Câmbio', ['Câmbio', false, true])
-      advanced = Boolean(resultMap.get('Localização')?.[1]) &&
+      const locationReady = Boolean(resultMap.get('Localização')?.[1])
+      // If the location preflight prevents navigation, still inspect the
+      // transmission control without changing it. Do not invent a missing
+      // selector just because the beforeAdvance callback was never invoked.
+      if (!locationReady) await recheckTransmission()
+      advanced = locationReady &&
         await advanceToGroups(repairFields, async () => {
           if (!verifyLocation()) return false
           await recheckTransmission()
           return true
         })
-      if (!advanced && !verifyLocation() &&
+      const locationBlocked = !advanced && !verifyLocation()
+      if (locationBlocked &&
           !flowIssues.some(issue => issue.startsWith('Localização não confirmada')))
         flowIssues.push('Localização não confirmada após a validação do formulário. Revise a cidade manualmente; o avanço foi interrompido.')
       trace(advanced ? 'advanced' : 'advance_failed')
-      if (!advanced)
+      if (!advanced && locationReady && !locationBlocked)
         flowIssues.push(
           'O Facebook não liberou a segunda etapa após as tentativas de preenchimento e correção.',
         )
