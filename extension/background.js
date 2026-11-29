@@ -397,6 +397,19 @@ function scheduleConsumer(nextAt) {
     periodInMinutes: 1,
   })
 }
+// A transient central communication failure stops consumption but does not
+// create a permanent local pause. The next alarm must obtain fresh policy.
+async function markManagedUnavailable(original) {
+  if (!original) return false
+  try {
+    const current = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen'])
+    if (!current.centralManagedSeen || current.activeAccountId !== original.activeAccountId || current.instanceId !== original.instanceId) return false
+    await chrome.storage.local.set({ autoRun: false, autoRunManaged: true })
+    return true
+  } catch {
+    return Boolean(original.centralManagedSeen)
+  }
+}
 // Central authorization is derived only from a fresh queue response, never a
 // cached receipt or local autoRun flag. This phase deliberately cannot release
 // any local pause, including ambiguous legacy pauses.
@@ -446,10 +459,14 @@ async function synchronizeAutonomousConsumption() {
       `${API}/extension/queue?accountId=${encodeURIComponent(state.activeAccountId)}`,
     )
   } catch {
-    // Temporary outages must not alter the user's running/paused choice.
+    // Preserve the legacy choice, but stop a managed consumer until fresh policy.
+    if (await markManagedUnavailable(state)) return false
     return Boolean(state.autoRun)
   }
-  if (!response.ok) return Boolean(state.autoRun)
+  if (!response.ok) {
+    if (await markManagedUnavailable(state)) return false
+    return Boolean(state.autoRun)
+  }
   const queue = await response.json().catch(() => null)
   const central = await applyManagedQueue(queue,state)
   if (central.managed) return Boolean(central.authorization)
@@ -477,6 +494,7 @@ async function consumeQueue() {
   let accountId = 0
   let currentJobId = 0
   let queueHttpError = false
+  let consumerScope = null
   try {
     const state = await chrome.storage.local.get([
       'autoRun',
@@ -492,6 +510,7 @@ async function consumeQueue() {
       'pendingPublish',
       'pendingResults',
     ])
+    consumerScope = state
     accountId = Number(state.activeAccountId) || 0
     if (!accountId) return
     if ((!state.autoRun && !state.centralManagedSeen) || state.autoRunManuallyPaused || state.authNeeded) {
@@ -517,6 +536,7 @@ async function consumeQueue() {
       // An API outage during refresh is transient: retry on the next alarm.
       if (authNeeded) await chrome.storage.local.set({ autoRun: false, autoRunManuallyPaused: true,
         localPauseReason: { accountId, code: 'authentication_required' } })
+      await markManagedUnavailable(state)
       await recordConsumerDecision(accountId, 'api_unauthorized', { httpStatus: 401 })
       return
     }
@@ -656,6 +676,7 @@ async function consumeQueue() {
       throw error
     }
   } catch (error) {
+    await markManagedUnavailable(consumerScope)
     if (!currentJobId && !queueHttpError) await recordConsumerDecision(accountId, 'consumer_check_failed')
     console.warn(
       'AutoFlow: consumidor da fila pausado até a próxima verificação',
