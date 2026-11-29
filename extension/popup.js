@@ -418,8 +418,11 @@ function showManualLaunchError() {
   })
 }
 function updateAutoRunButton() {
-  chrome.storage.local.get(['autoRun','centralManagedSeen'], ({ autoRun, centralManagedSeen }) => {
-    $('autoRun').textContent = autoRun ? 'Pausar consumo automático' : centralManagedSeen ? 'Autonomia gerenciada pelo AutoFlow' : 'Iniciar consumo automático'
+  chrome.storage.local.get(['autoRun','centralManagedSeen','autoRunManuallyPaused'], ({ autoRun, centralManagedSeen, autoRunManuallyPaused }) => {
+    $('autoRun').textContent = centralManagedSeen
+      ? (autoRunManuallyPaused ? 'Pausa local — gerencie no AutoFlow' : 'Pausar localmente (emergência)')
+      : (autoRun ? 'Pausar consumo automático' : 'Iniciar consumo automático')
+    if (centralManagedSeen) $('accountSelect').disabled = true
     $('autoRun').classList.toggle('running', Boolean(autoRun))
     $('autoRun').setAttribute('aria-pressed', String(Boolean(autoRun)))
   })
@@ -494,9 +497,9 @@ $('logout').onclick = async () => {
 }
 $('refresh').onclick = loadQueue
 $('autoRun').onclick = () =>
-  chrome.storage.local.get(['autoRun','centralManagedSeen'], ({ autoRun,centralManagedSeen }) => {
-    if (centralManagedSeen && !autoRun) { updateAutoRunButton(); return }
-    const next = !autoRun
+  chrome.storage.local.get(['autoRun','centralManagedSeen','autoRunManuallyPaused'], ({ autoRun,centralManagedSeen,autoRunManuallyPaused }) => {
+    if (centralManagedSeen && autoRunManuallyPaused) { updateAutoRunButton(); return }
+    const next = centralManagedSeen ? false : !autoRun
     chrome.storage.local.set(
       { autoRun: next, autoRunManuallyPaused: !next, autoRunManaged: false,
         localPauseReason: next ? null : { accountId: activeAccountId, code: 'operator_pause' } },
