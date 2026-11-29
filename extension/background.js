@@ -329,8 +329,8 @@ function localPaused(state) {
     release?.accountId===state.activeAccountId && release?.instanceId===state.instanceId &&
     release?.pauseId===reason.pauseId)
 }
-async function acceptVoluntaryRelease(command,policy,original) {
-  if(!command||!isKnownPolicy(policy,original.activeAccountId)||policy.enforcement!=='managed_guard'||
+async function acceptVoluntaryRelease(command,policy,original,offer) {
+  if(!command||!offer||command.pauseId!==offer.pauseId||command.revision!==offer.revision||!isKnownPolicy(policy,original.activeAccountId)||policy.enforcement!=='managed_guard'||
     !policy.profile.desiredAutomaticConsumption||command.revision!==policy.revision||
     command.accountId!==original.activeAccountId||command.instanceId!==original.instanceId||
     !Number.isSafeInteger(command.expiresAt)||command.expiresAt<=Date.now()||
@@ -425,7 +425,7 @@ async function reportExtensionPresence(previousReport) {
           data.autonomyPolicy.enforcement!=='managed_guard' || data.autonomyPolicy.revision!==managedApplication.revision)) managedApplication=null
         stagedPolicyReceipt = isKnownPolicy(data?.autonomyPolicy,state.activeAccountId)
           ? {accountId:state.activeAccountId,instanceId:state.instanceId,revision:data.autonomyPolicy.revision} : null
-        await acceptVoluntaryRelease(data?.autonomyRelease,data?.autonomyPolicy,state)
+        await acceptVoluntaryRelease(data?.autonomyRelease,data?.autonomyPolicy,state,autonomyPause)
       }
       return reportKey
     }
