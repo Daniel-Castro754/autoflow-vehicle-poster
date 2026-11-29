@@ -113,6 +113,38 @@ modo manual e ativação administrativa segura; nenhum deployment deve
 ativar central_managed antes da integração e homologação. O teste de
 autonomy-policy usa reserva real em servidor temporário, sem Facebook.
 
+## Fase B.2.2 — cliente gerenciado supervisionado
+
+O worker consulta a fila no startup/alarmes existentes, mesmo sem autoRun
+local ativo quando o perfil não tem uma pausa local. Em modo gerenciado,
+somente uma resposta atual e consistente com centralPolicy managed_guard,
+conta selecionada, modo autorizado e autoPublish:false permite preparar
+um novo trabalho. Exige identificação da instância e preserva todos os
+bloqueios locais e evidências pendentes. Uma reserva envia
+centralAuthorization:{protocol:2,revision}; o servidor exige a revisão
+vigente e devolve centralReservation:{protocol:2,revision,mode:'supervised'}.
+Sem esse retorno consistente, o cliente conserva a reserva para revisão
+e não despacha o preenchimento. Um servidor staged rejeita protocolo 2.
+
+Depois de observar o modo gerenciado, o marcador persistente
+centralManagedSeen impede fallback automático ao legado na instalação
+da extensão (inclusive após logout ou restart). Ausência de política,
+falha de comunicação, resposta inválida ou revisão rejeitada interrompem
+novas reservas; a reconexão exige nova consulta. O marcador não é uma
+autorização em cache. O popup mantém pausa de emergência, não inicia
+consumo gerenciado e não troca automaticamente de conta gerenciada.
+Logout preserva estado operacional e evidências neste modo.
+
+A mudança de conta em instalação gerenciada exige um futuro fluxo
+administrativo de reassociação. Não limpe storage para contornar isso.
+Pausas anteriores, inclusive operator_pause e legacy_unknown, não são
+liberadas nesta entrega. O modo full ainda equivale a preenchimento
+supervisionado; publicação automática e abertura manual gerenciada
+continuam bloqueadas. Recibo de revisão continua informativo, não é
+confirmação de aplicação vinculada a sessão. Sem nova migration.
+Nenhuma ativação administrativa existe ainda. Não altere central_managed
+em produção. Testes locais usam fila simulada e banco temporário.
+
 ## Próximas fases (não implementadas aqui)
 
 B: separar pausa voluntária, emergência e bloqueios de segurança; protocolo

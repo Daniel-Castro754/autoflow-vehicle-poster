@@ -12,7 +12,9 @@ async function runConsumer(queue, network = {}, settings = {}) {
     autoRunManaged: settings.autoRunManaged ?? false,
     activeAccountId: 4,
     token: 'extension-token',
-    instanceId: 'worker-1',
+    instanceId: settings.instanceId ?? 'worker-1',
+    ...(settings.centralManagedSeen ? {centralManagedSeen:true} : {}),
+    ...(settings.pendingResults ? {pendingResults:settings.pendingResults} : {}),
     ...(settings.localPauseReason ? { localPauseReason: settings.localPauseReason } : {}),
   }
   const requests = []
@@ -126,6 +128,9 @@ async function runConsumer(queue, network = {}, settings = {}) {
       return { ok: true, status: 200, json: async () => ({ ok: true, autonomyPolicy: network.stagedPolicy }) }
     }
     if (String(url).includes('/prepare')) {
+      const body=JSON.parse(options.body)
+      network.onPrepare?.(stored)
+      if(network.prepareStatus===409) return {ok:false,status:409,json:async()=>({error:'Política alterada',centralBlock:'revision_required'})}
       return {
         ok: true,
         status: 200,
@@ -135,6 +140,8 @@ async function runConsumer(queue, network = {}, settings = {}) {
           tabId: 1,
           document: '/marketplace/create/vehicle',
           documentId: 'document-22',
+          ...(body.centralAuthorization ? {automation:{autoPublish:network.unsafeManagedResponse===true},
+            ...(network.missingManagedReservation ? {} : {centralReservation:{protocol:2,revision:body.centralAuthorization.revision,mode:'supervised'}})} : {}),
         }),
       }
     }
@@ -654,3 +661,88 @@ console.log('✓ Fechamento de aba preserva evidências e resultados; alarme ún
   assert.equal(result.stored.localPauseReason.accountId,4)
   assert.equal(result.stored.autoRunManuallyPaused,true)
 }
+
+
+// Managed mode never derives execution consent from the legacy local toggle.
+const managedQueue=(enabled=true,overrides={})=>({
+  centralPolicy:{schemaVersion:1,enforcement:'managed_guard',revision:12,enabled,
+    profile:{accountId:4,desiredMode:'supervised',desiredAutomaticConsumption:enabled}},
+  automation:{autoPublish:false,autonomousMode:false},
+  jobs:[{jobId:22,jobStatus:'pending',locked:false,publishUncertain:false}],
+  ...overrides,
+})
+const managedSettings={autoRun:false,instanceId:'managed_worker_01',sync:true}
+const prepareRequests=result=>result.requests.filter(r=>r.url.includes('/prepare'))
+{
+  const result=await runConsumer(managedQueue(),{},managedSettings)
+  assert.equal(result.stored.centralManagedSeen,true)
+  assert.equal(result.stored.autoRun,true)
+  assert.equal(result.createdTabs.length,1)
+  assert.deepEqual(JSON.parse(prepareRequests(result)[0].options.body).centralAuthorization,{protocol:2,revision:12})
+  assert.equal(result.stored.pendingJob.automation.autoPublish,false)
+}
+{
+  const queue=managedQueue(false)
+  const result=await runConsumer(queue,{},managedSettings)
+  assert.equal(result.stored.autoRun,false)
+  assert.equal(result.createdTabs.length,0)
+  Object.assign(queue,managedQueue())
+  result.listeners.alarm({name:'autoflow-heartbeat'})
+  for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(prepareRequests(result).length,1,'Central enable should resume without local click')
+}
+for(const queue of [
+  managedQueue(false),
+  managedQueue(true,{automation:{autoPublish:true,autonomousMode:false}}),
+  managedQueue(true,{centralPolicy:{...managedQueue().centralPolicy,profile:{accountId:99,desiredMode:'supervised',desiredAutomaticConsumption:true}}}),
+  managedQueue(true,{jobs:[{jobId:21,jobStatus:'awaiting_confirmation'},...managedQueue().jobs]}),
+  managedQueue(true,{jobs:[{jobId:21,jobStatus:'pending',publishUncertain:true},...managedQueue().jobs]}),
+  {automation:{autonomousMode:true},jobs:managedQueue().jobs},
+]){
+  const result=await runConsumer(queue,{}, {...managedSettings,centralManagedSeen:true,autoRun:true})
+  assert.equal(result.createdTabs.length,0)
+  assert.equal(prepareRequests(result).length,0)
+  assert.equal(result.stored.autoRun,false)
+}
+for(const code of ['operator_pause','maintenance_pause','result_conflict','legacy_unknown','authentication_required','facebook_not_ready','dispatch_failed']){
+  const result=await runConsumer(managedQueue(),{stagedPolicy:managedQueue().centralPolicy},
+    {...managedSettings,centralManagedSeen:true,autoRunManuallyPaused:true,localPauseReason:{accountId:4,code}})
+  assert.equal(result.createdTabs.length,0)
+  assert.equal(result.stored.autoRunManuallyPaused,true)
+}
+{
+  const result=await runConsumer(managedQueue(),{}, {...managedSettings,centralManagedSeen:true,
+    pendingResults:{'21:old':{jobId:21,rejectedAt:1}}})
+  assert.equal(prepareRequests(result).length,0)
+}
+{
+  const result=await runConsumer(managedQueue(),{prepareStatus:409},managedSettings)
+  assert.equal(prepareRequests(result).length,1)
+  assert.equal(result.stored.pendingJob,undefined)
+}
+{
+  const result=await runConsumer(managedQueue(),{unsafeManagedResponse:true},managedSettings)
+  assert.equal(result.stored.pendingJob.jobId,22)
+  assert.equal(result.stored.autoRun,false)
+  assert.equal(result.stored.autoRunManuallyPaused,true)
+  const missing=await runConsumer(managedQueue(),{missingManagedReservation:true},managedSettings)
+  assert.equal(missing.stored.pendingJob.jobId,22)
+  assert.equal(missing.stored.autoRun,false)
+  assert.equal(missing.stored.autoRunManuallyPaused,true)
+}
+{
+  const result=await runConsumer(managedQueue(),{onPrepare:stored=>{stored.autoRunManuallyPaused=true}},managedSettings)
+  assert.equal(result.stored.pendingJob.jobId,22)
+  assert.equal(result.stored.autoRun,false)
+  assert.equal(result.stored.autoRunManuallyPaused,true)
+}
+{
+  const network={queueOffline:true}
+  const result=await runConsumer(managedQueue(),network,{...managedSettings,centralManagedSeen:true})
+  assert.equal(prepareRequests(result).length,0)
+  network.queueOffline=false
+  result.listeners.alarm({name:'autoflow-heartbeat'})
+  for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(prepareRequests(result).length,1,'Reconnect must fetch fresh authorization')
+}
+console.log('✓ Managed consumer: central enable, disable, stale rejection, no fallback, pause preservation, supervised response and recovery.')

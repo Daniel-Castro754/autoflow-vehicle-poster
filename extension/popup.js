@@ -73,10 +73,10 @@ async function loadAccounts() {
   try {
     const { accounts } = await request('/extension/accounts')
     if (seq !== loadAccountsSeq) return
-    const { activeAccountId: saved } = await chrome.storage.local.get('activeAccountId')
+    const { activeAccountId: saved, centralManagedSeen } = await chrome.storage.local.get(['activeAccountId','centralManagedSeen'])
     if (seq !== loadAccountsSeq) return
     availableAccounts = accounts
-    const selected = accounts.find((account) => account.id === Number(saved)) || accounts[0]
+    const selected = accounts.find((account) => account.id === Number(saved)) || (centralManagedSeen ? undefined : accounts[0])
     $('accountSelect').innerHTML = ''
     accounts.forEach((account) => {
       const option = document.createElement('option')
@@ -94,7 +94,7 @@ async function loadAccounts() {
       return
     }
     activeAccountId = selected.id
-    $('accountSelect').disabled = false
+    $('accountSelect').disabled = Boolean(centralManagedSeen)
     $('accountSelect').value = String(selected.id)
     $('autoRun').disabled = false
     updateProfileMeta(selected)
@@ -418,8 +418,11 @@ function showManualLaunchError() {
   })
 }
 function updateAutoRunButton() {
-  chrome.storage.local.get('autoRun', ({ autoRun }) => {
-    $('autoRun').textContent = autoRun ? 'Pausar consumo automático' : 'Iniciar consumo automático'
+  chrome.storage.local.get(['autoRun','centralManagedSeen','autoRunManuallyPaused'], ({ autoRun, centralManagedSeen, autoRunManuallyPaused }) => {
+    $('autoRun').textContent = centralManagedSeen
+      ? (autoRunManuallyPaused ? 'Pausa local — gerencie no AutoFlow' : 'Pausar localmente (emergência)')
+      : (autoRun ? 'Pausar consumo automático' : 'Iniciar consumo automático')
+    if (centralManagedSeen) $('accountSelect').disabled = true
     $('autoRun').classList.toggle('running', Boolean(autoRun))
     $('autoRun').setAttribute('aria-pressed', String(Boolean(autoRun)))
   })
@@ -469,8 +472,9 @@ $('logout').onclick = async () => {
       error instanceof Error ? error.message : String(error),
     )
   }
+  const { centralManagedSeen } = await chrome.storage.local.get('centralManagedSeen')
   chrome.storage.local.remove(
-    [
+    centralManagedSeen ? ['token','refreshToken','user'] : [
       'token',
       'refreshToken',
       'user',
@@ -493,8 +497,9 @@ $('logout').onclick = async () => {
 }
 $('refresh').onclick = loadQueue
 $('autoRun').onclick = () =>
-  chrome.storage.local.get('autoRun', ({ autoRun }) => {
-    const next = !autoRun
+  chrome.storage.local.get(['autoRun','centralManagedSeen','autoRunManuallyPaused'], ({ autoRun,centralManagedSeen,autoRunManuallyPaused }) => {
+    if (centralManagedSeen && autoRunManuallyPaused) { updateAutoRunButton(); return }
+    const next = centralManagedSeen ? false : !autoRun
     chrome.storage.local.set(
       { autoRun: next, autoRunManuallyPaused: !next, autoRunManaged: false,
         localPauseReason: next ? null : { accountId: activeAccountId, code: 'operator_pause' } },
@@ -504,7 +509,13 @@ $('autoRun').onclick = () =>
       },
     )
   })
-$('accountSelect').onchange = () => {
+$('accountSelect').onchange = async () => {
+  const { centralManagedSeen } = await chrome.storage.local.get('centralManagedSeen')
+  if (centralManagedSeen) {
+    $('accountSelect').value = String(activeAccountId)
+    $('accountSelect').disabled = true
+    return
+  }
   activeAccountId = Number($('accountSelect').value)
   capacitySeq++
   capacity = null
