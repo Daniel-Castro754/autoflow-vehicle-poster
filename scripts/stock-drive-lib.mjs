@@ -42,7 +42,7 @@ async function request(url,token,fetcher){
 async function json(url,token,fetcher){
   return JSON.parse((await boundedBytes(await request(url,token,fetcher),2*1024*1024)).toString('utf8'))
 }
-async function children(parent,token,fetcher,max){
+export async function children(parent,token,fetcher,max){
   if(!validId(parent))throw new Error('ID da pasta Drive inválido.')
   const files=[]
   const pages=new Set()
@@ -75,6 +75,21 @@ async function children(parent,token,fetcher,max){
     }
   }while(pageToken)
   return files
+}
+export async function verifyDriveRoot(rootId,token,fetcher=fetch){
+  const root=await json(fileUrl(rootId),token,fetcher)
+  if(root.id!==rootId||root.mimeType!==folderMime||root.trashed!==false)
+    throw new Error('Pasta raiz Drive inválida.')
+}
+export async function readDriveDescription(file,token,fetcher=fetch){
+  if(file.name!=='anuncio.txt'||file.mimeType!=='text/plain'||typeof file.size!=='string'||
+     !/^\d{1,5}$/.test(file.size)||Number(file.size)<1||Number(file.size)>16384)
+    throw new Error('Descrição Drive inválida.')
+  const bytes=await boundedBytes(await request(fileUrl(file.id,true),token,fetcher),Number(file.size))
+  if(bytes.length!==Number(file.size))throw new Error('Descrição mudou durante leitura.')
+  const value=new TextDecoder('utf-8',{fatal:true}).decode(bytes).trim()
+  if(!value||value.length>4000)throw new Error('Descrição vazia ou longa demais.')
+  return value
 }
 export async function readDrivePhoto(file,token,fetcher=fetch){
   if(!photoMimes.has(file.mimeType)||!Number.isSafeInteger(file.size)||file.size<1||file.size>maxPhotoBytes)
