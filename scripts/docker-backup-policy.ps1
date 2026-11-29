@@ -40,6 +40,6 @@ function Get-AutoFlowBackupDockerArgs {
     $composePath=Join-Path $ProjectRoot 'compose.yaml'
     $mount="$($BackupRoot):/app/backups"
     return @('--context','desktop-linux','compose','-f',$composePath,'--project-directory',$ProjectRoot,
-        'run','--rm','--no-deps','--no-build','--pull','never','-T','-v',$mount,'--entrypoint','node',
+        'run','--rm','--no-deps','--pull','never','-T','-v',$mount,'--entrypoint','node',
         'app','scripts/backup.mjs','create-json','/app/backups')
 }

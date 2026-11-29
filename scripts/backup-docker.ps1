@@ -39,6 +39,10 @@ try {
         if (-not $engine.Ok) { throw 'Docker local indisponivel.' }
         $inspect=Invoke-LocalDocker 'inspect --format "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{index .Config.Labels \"com.docker.compose.project\"}}|{{index .Config.Labels \"com.docker.compose.service\"}}|{{.HostConfig.RestartPolicy.Name}}" autoflow-vehicle-poster'
         if (-not $inspect.Ok -or (Get-AutoFlowStartupState $inspect.Output) -ne 'ready') { throw 'Container nao esta saudavel.' }
+        # Compose run has no --no-build option. Require the existing local
+        # image before invoking run, and never request a build or pull.
+        $image=Invoke-LocalDocker 'image inspect --format "{{.Id}}" autoflow-vehicle-poster:local'
+        if (-not $image.Ok -or $image.Output -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'Imagem local ausente ou invalida.' }
         New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
         $docker=Get-Command docker.exe -CommandType Application -ErrorAction Stop
         # Use only the one-off backup invocation defined in the tested policy.
