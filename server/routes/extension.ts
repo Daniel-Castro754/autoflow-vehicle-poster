@@ -2,6 +2,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
 import { randomBytes } from 'node:crypto'
 import { logger } from '../lib/logger.ts'
+import { autonomyProfilePolicy } from '../services/autonomy-policy.ts'
+import { recordStagedObservation, forgetStagedObservation } from '../services/autonomy-sync.ts'
 import { persistConsumerHistory } from '../services/consumer-history.ts'
 import { openResultConflict, recordResultConflict, resultConflict, resultFingerprint, terminalConflictOutcome } from '../services/result-conflicts.ts'
 import { sanitizeExecutionDiagnostics, sanitizeConsumerDiagnostic, recordConsumerState, recordConsumerDecision } from '../services/execution-diagnostics.ts'
@@ -152,6 +154,20 @@ export async function handleExtensionRoute(
     if (diagnostic) logger.info('ExtensionConsumer', 'Estado operacional do perfil', {
       organizationId: auth.organizationId, accountId, autoRun: typeof body?.autoRun === 'boolean' ? body.autoRun : null, ...diagnostic,
     })
+    // Protocol negotiation is advisory. Old clients keep the exact legacy
+    // response, and invalid metadata cannot affect existing execution state.
+    try {
+      if (body?.autonomySync !== undefined) {
+        const current = autonomyProfilePolicy(db,auth.organizationId,accountId)
+        if (recordStagedObservation(db,auth.organizationId,accountId,current.revision,body.autonomySync)) {
+          res.setHeader('Cache-Control','no-store')
+          return send(res,200,{ok:true,autonomyPolicy:current})
+        }
+      }
+      forgetStagedObservation(db,auth.organizationId,accountId)
+    } catch {
+      forgetStagedObservation(db,auth.organizationId,accountId)
+    }
     return send(res, 200, { ok: true })
   }
   if (req.method === 'GET' && url.pathname === '/api/extension/accounts') {

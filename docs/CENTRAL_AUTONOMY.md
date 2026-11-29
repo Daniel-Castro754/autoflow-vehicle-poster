@@ -43,6 +43,37 @@ retorna enforcement: staged_only e acknowledgedRevision: null. Estado
 observado vem do supervisor existente, não comprova login Facebook nem
 confirma aplicação da nova política.
 
+## Fase B.1 — negociação em modo de preparação
+
+A extensão atualizada envia metadados opcionais no heartbeat já existente
+(POST /api/extension/presence): autonomySync com protocol:1, instanceId
+(formato restrito), receivedRevision (inteiro ou null) e localPause. O
+servidor retorna a política staged_only do perfil autorizado. A extensão
+valida conta, revisão, modo e consistência; somente então pode informar
+a revisão recebida no próximo heartbeat. O recibo não é uma autorização
+e não modifica autoRun. Startup, alarmes e abertura do popup reutilizam a
+presença existente; a sincronização também ocorre com consumo pausado.
+Clientes antigos recebem a resposta anterior; metadados inválidos são
+ignorados e não impedem a presença.
+
+Motivos locais distintos: none, operator_pause, maintenance_pause,
+authentication_required, facebook_not_ready, dispatch_failed,
+result_conflict, legacy_unknown. A classificação tem escopo do perfil
+selecionado; um bloqueio antigo sem motivo comprovado permanece ambíguo.
+Nesta entrega, os flags legados continuam com o mesmo comportamento:
+nenhuma pausa é removida pela política. Não é possível inferir o motivo de
+uma pausa histórica a partir de um diagnóstico antigo.
+
+O GET administrativo inclui synchronization por perfil: not_reported,
+awaiting_revision ou received; receivedRevision, localPause, observedAt
+e applied:false. O campo acknowledgedRevision (aplicação efetiva) permanece
+null. Observações são limitadas a 1000 contas em memória por processo,
+expiram após 5 minutos e não sobrevivem ao restart do servidor. O recibo
+do cliente fica em memória do worker e é renegociado após restart.
+O relatório representa o último sinal válido, não comprova exclusividade
+da instância, autenticação Facebook ou aplicação da política. IDs de
+instância não são expostos ao painel. Sem nova migration.
+
 ## Próximas fases (não implementadas aqui)
 
 B: separar pausa voluntária, emergência e bloqueios de segurança; protocolo

@@ -5,6 +5,8 @@ let queueConsumerRunning = false
 let manualLaunchRunning = false
 let refreshInFlight = null
 let recoveryInFlight = null
+let stagedPolicyReceipt = null
+let stagedPresenceSequence = 0
 
 // Only the extension process uses the refresh secret; content scripts never receive it.
 // A single in-flight rotation prevents racing requests from invalidating each other.
@@ -29,10 +31,11 @@ async function refreshSession() {
     }
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) {
-        const current = await chrome.storage.local.get('refreshToken')
+        const current = await chrome.storage.local.get(['refreshToken','activeAccountId'])
         if (current.refreshToken === refreshToken) {
           await chrome.storage.local.remove(['token', 'refreshToken'])
-          await chrome.storage.local.set({ autoRun: false, autoRunManuallyPaused: true, authNeeded: true })
+          await chrome.storage.local.set({ autoRun: false, autoRunManuallyPaused: true, authNeeded: true,
+            localPauseReason: { accountId: current.activeAccountId, code: 'authentication_required' } })
         }
       }
       return null
@@ -311,17 +314,44 @@ async function recordConsumerDecision(accountId, code, details = {}) {
   }
 }
 
+// A legacy pause may mean an operator choice or an unresolved safety block.
+// Do not guess from old history or clear the pause during migration.
+function classifiedLocalPause(state) {
+  if (state.authNeeded) return 'authentication_required'
+  if (!state.autoRunManuallyPaused) return 'none'
+  const reason = state.localPauseReason
+  return reason?.accountId === state.activeAccountId &&
+    ['operator_pause','maintenance_pause','authentication_required','facebook_not_ready','dispatch_failed','result_conflict'].includes(reason.code)
+    ? reason.code : 'legacy_unknown'
+}
+function stagedObservation(state) {
+  if (typeof state.instanceId !== 'string' || !/^[a-zA-Z0-9_-]{1,120}$/.test(state.instanceId)) return undefined
+  const receipt = stagedPolicyReceipt
+  return { protocol:1, instanceId:state.instanceId,
+    receivedRevision:receipt?.accountId === state.activeAccountId && receipt?.instanceId === state.instanceId ? receipt.revision : null,
+    localPause:classifiedLocalPause(state) }
+}
+function isStagedPolicy(value, accountId) {
+  return value?.schemaVersion === 1 && value.enforcement === 'staged_only' &&
+    Number.isSafeInteger(value.revision) && value.revision >= 0 &&
+    typeof value.enabled === 'boolean' && value.profile?.accountId === accountId &&
+    ['disabled','manual','supervised','full'].includes(value.profile?.desiredMode) &&
+    value.profile.desiredAutomaticConsumption === (value.enabled && ['supervised','full'].includes(value.profile.desiredMode))
+}
 // This only reports that the local extension can reach AutoFlow.
 // It does not assert Facebook login, DOM readiness or a successful publication.
 async function reportExtensionPresence(previousReport) {
-  const state = await chrome.storage.local.get(['activeAccountId', 'token', 'refreshToken', 'consumerDiagnostics', 'autoRun'])
+  const state = await chrome.storage.local.get(['activeAccountId', 'token', 'refreshToken', 'consumerDiagnostics', 'autoRun',
+    'instanceId','autoRunManuallyPaused','authNeeded','localPauseReason'])
   if (!state.activeAccountId || (!state.token && !state.refreshToken)) return
   const diagnostic = Array.isArray(state.consumerDiagnostics)
     ? [...state.consumerDiagnostics].reverse().find((entry) => entry.accountId === state.activeAccountId)
     : undefined
   // Compare only operational metadata, never credentials.
-  const reportKey = JSON.stringify([state.activeAccountId, Boolean(state.autoRun), diagnostic])
+  const autonomySync = stagedObservation(state)
+  const reportKey = JSON.stringify([state.activeAccountId, Boolean(state.autoRun), diagnostic, autonomySync])
   if (reportKey === previousReport) return reportKey
+  const sequence = ++stagedPresenceSequence
   try {
     const response = await authorizedFetch(`${API}/extension/presence`, {
       method: 'POST',
@@ -329,6 +359,7 @@ async function reportExtensionPresence(previousReport) {
       body: JSON.stringify({
         accountId: state.activeAccountId,
         autoRun: Boolean(state.autoRun),
+        autonomySync,
         diagnostic,
         // Re-send the bounded local buffer on heartbeat; the server deduplicates.
         diagnosticHistory:Array.isArray(state.consumerDiagnostics)
@@ -339,7 +370,15 @@ async function reportExtensionPresence(previousReport) {
           : [],
       }),
     })
-    if (response.ok) return reportKey
+    if (response.ok) {
+      const data = await response.json().catch(() => null)
+      const current = await chrome.storage.local.get(['activeAccountId','instanceId'])
+      if (sequence === stagedPresenceSequence && current.activeAccountId === state.activeAccountId && current.instanceId === state.instanceId) {
+        stagedPolicyReceipt = isStagedPolicy(data?.autonomyPolicy,state.activeAccountId)
+          ? {accountId:state.activeAccountId,instanceId:state.instanceId,revision:data.autonomyPolicy.revision} : null
+      }
+      return reportKey
+    }
   } catch {
     // A temporary outage does not change manual pause or authentication state.
   }
@@ -441,7 +480,8 @@ async function consumeQueue() {
     if (response.status === 401) {
       const { authNeeded } = await chrome.storage.local.get('authNeeded')
       // An API outage during refresh is transient: retry on the next alarm.
-      if (authNeeded) await chrome.storage.local.set({ autoRun: false, autoRunManuallyPaused: true })
+      if (authNeeded) await chrome.storage.local.set({ autoRun: false, autoRunManuallyPaused: true,
+        localPauseReason: { accountId, code: 'authentication_required' } })
       await recordConsumerDecision(accountId, 'api_unauthorized', { httpStatus: 401 })
       return
     }
@@ -506,6 +546,7 @@ async function consumeQueue() {
           },
           autoRun: false,
           autoRunManuallyPaused: true,
+          localPauseReason: { accountId, code: 'facebook_not_ready' },
         })
         await recordConsumerDecision(accountId, 'facebook_not_ready', { jobId: currentJobId })
         // Keep the Facebook tab for the human to log in or complete a challenge.
@@ -552,6 +593,7 @@ async function consumeQueue() {
         await chrome.storage.local.set({
           autoRun: false,
           autoRunManuallyPaused: true,
+          localPauseReason: { accountId, code: 'dispatch_failed' },
           lastManualLaunchError: {
             jobId: job.jobId,
             message: error instanceof Error ? error.message : String(error),
@@ -741,7 +783,8 @@ async function quarantineResult(entry, error) {
   const sameExecution = state.pendingJob?.jobId === entry.jobId && state.pendingJob.leaseToken === entry.leaseToken
   if (sameExecution) await clearPendingExecution(state.pendingJob)
   if (sameExecution || (entry.accountId && entry.accountId === state.activeAccountId)) {
-    await chrome.storage.local.set({autoRun:false,autoRunManuallyPaused:true})
+    await chrome.storage.local.set({autoRun:false,autoRunManuallyPaused:true,
+      localPauseReason:{accountId:entry.accountId || state.activeAccountId,code:'result_conflict'}})
   }
   // Retain pendingPublishes and all evidence; do not retry the rejected lease.
 }
