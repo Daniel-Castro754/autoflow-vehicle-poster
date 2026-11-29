@@ -725,6 +725,10 @@ for(const code of ['operator_pause','maintenance_pause','result_conflict','legac
   assert.equal(result.stored.pendingJob.jobId,22)
   assert.equal(result.stored.autoRun,false)
   assert.equal(result.stored.autoRunManuallyPaused,true)
+  const missing=await runConsumer(managedQueue(),{missingManagedReservation:true},managedSettings)
+  assert.equal(missing.stored.pendingJob.jobId,22)
+  assert.equal(missing.stored.autoRun,false)
+  assert.equal(missing.stored.autoRunManuallyPaused,true)
 }
 {
   const result=await runConsumer(managedQueue(),{onPrepare:stored=>{stored.autoRunManuallyPaused=true}},managedSettings)
