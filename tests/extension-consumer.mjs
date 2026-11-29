@@ -140,7 +140,8 @@ async function runConsumer(queue, network = {}, settings = {}) {
           tabId: 1,
           document: '/marketplace/create/vehicle',
           documentId: 'document-22',
-          ...(body.centralAuthorization ? {automation:{autoPublish:network.unsafeManagedResponse===true}} : {}),
+          ...(body.centralAuthorization ? {automation:{autoPublish:network.unsafeManagedResponse===true},
+            ...(network.missingManagedReservation ? {} : {centralReservation:{protocol:2,revision:body.centralAuthorization.revision,mode:'supervised'}})} : {}),
         }),
       }
     }
