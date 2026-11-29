@@ -11,9 +11,10 @@ export const commanderActionCatalog=[
   {name:'pausar_trabalho_real',description:'Pausar trabalho pendente ainda não iniciado.',mode:'execute_once'},
   {name:'adiar_trabalho',description:'Definir horário futuro ou adiar trabalho pendente ainda não iniciado, sem antecipar.',mode:'execute_once'},
   {name:'cancelar_trabalho_pendente',description:'Cancelar somente trabalho pendente nunca executado. Não retira anúncio do Facebook.',mode:'execute_once'},
+  {name:'pausar_autonomia_central',description:'Interromper novas reservas do controle central, com confirmação individual.',mode:'execute_once'},
 ] as const
 type Action=typeof commanderActionCatalog[number]['name']
-type LiveAction=Exclude<Action,'pausar_trabalho'>
+type LiveAction=Exclude<Action,'pausar_trabalho'|'pausar_autonomia_central'>
 type Grant={userId:string;action:Action}
 type Credentials={telegramBotToken:string;telegramChatId:string}
 type CredentialReader=(db:DatabaseSync,org:number)=>Credentials
@@ -130,7 +131,7 @@ export function proposeCommanderPause(db:DatabaseSync,org:number,actor:Commander
   return proposeCommanderAction(db,org,actor,'pausar_trabalho',jobId,null,c,now)
 }
 export function proposeCommanderAction(db:DatabaseSync,org:number,actor:CommanderActor,action:Action,jobId:number,scheduledAt:string|null,c:Credentials,now=Date.now()){
-  if(!validAction(action)||!Number.isSafeInteger(jobId)||jobId<1)return 'ID de trabalho inválido.'
+  if(!validAction(action)||action==='pausar_autonomia_central'||!Number.isSafeInteger(jobId)||jobId<1)return 'ID de trabalho inválido.'
   db.exec('BEGIN IMMEDIATE')
   try{
     const p=permitted(db,org,actor,action,c)
@@ -169,7 +170,7 @@ export function decideCommanderAction(db:DatabaseSync,org:number,actor:Commander
       else if(!approve)status='rejected'
       else if(row.mode==='preview_only'){
         status=row.action==='pausar_trabalho'&&pauseSnapshot(db,org,row.job_id)?.digest===row.snapshot_hash?'validated_only':'stale'
-      }else if(row.mode==='execute_once'&&validAction(row.action)&&row.action!=='pausar_trabalho'&&liveSnapshot(db,org,row.job_id,row.action,row.scheduled_at,now)?.digest===row.snapshot_hash){
+      }else if(row.mode==='execute_once'&&validAction(row.action)&&row.action!=='pausar_trabalho'&&row.action!=='pausar_autonomia_central'&&liveSnapshot(db,org,row.job_id,row.action,row.scheduled_at,now)?.digest===row.snapshot_hash){
         // Transaction and snapshot recheck bind the decision to this exact job.
         // No asynchronous operation, model output or raw command is executed.
         const changed=row.action==='pausar_trabalho_real'
@@ -195,4 +196,64 @@ export function pruneCommanderPermissions(db:DatabaseSync,now=Date.now()){
   db.prepare("UPDATE commander_action_requests SET status='expired',decided_at=? WHERE status='pending' AND expires_at<=?").run(now,now)
   db.prepare('DELETE FROM commander_action_requests WHERE id IN (SELECT id FROM commander_action_requests WHERE created_at<? LIMIT 5000)').run(now-retention)
   db.prepare('DELETE FROM commander_permission_audit WHERE id IN (SELECT id FROM commander_permission_audit WHERE created_at<? LIMIT 5000)').run(now-retention)
+}
+
+
+// Separate bounded, ephemeral proposal store: organization commands are not
+// publication jobs. Only disabling the managed policy is available remotely.
+type CentralPauseProposal={org:number;userId:string;destinationHash:string;receiverRevision:number;permissionRevision:number;autonomyRevision:number;adminId:number;expiresAt:number}
+const centralPauses=new WeakMap<DatabaseSync,Map<string,CentralPauseProposal>>()
+function grantAdministrator(db:DatabaseSync,org:number){
+  const row=db.prepare(`SELECT a.admin_user_id id FROM commander_permission_audit a JOIN users u ON u.id=a.admin_user_id
+    AND u.organization_id=a.organization_id AND u.active=1 AND u.role='admin'
+    WHERE a.organization_id=? AND a.id=(SELECT MAX(id) FROM commander_permission_audit WHERE organization_id=?) AND a.enabled=1`).get(org,org)
+  return typeof row?.id==='number'?row.id:null
+}
+function centralPausePolicy(db:DatabaseSync,org:number){
+  return db.prepare('SELECT central_managed managed,enabled,revision FROM autonomy_policies WHERE organization_id=?').get(org) as {managed:number;enabled:number;revision:number}|undefined
+}
+export function proposeCentralPause(db:DatabaseSync,org:number,actor:CommanderActor,c:Credentials,now=Date.now()){
+  const grant=permitted(db,org,actor,'pausar_autonomia_central',c)
+  const current=centralPausePolicy(db,org)
+  const adminId=grantAdministrator(db,org)
+  if(!grant||adminId===null)return 'Permissão de pausa central não habilitada para este usuário.'
+  if(!current||current.managed!==1||current.enabled!==1)return 'Controle central não está ativo para consumo. Nenhuma alteração realizada.'
+  let entries=centralPauses.get(db)
+  if(!entries){entries=new Map();centralPauses.set(db,entries)}
+  for(const [key,row] of entries)if(row.expiresAt<=now)entries.delete(key)
+  if(entries.size>=1000||[...entries.values()].some(row=>row.org===org&&row.userId===actor.userId))
+    return 'Existe uma proposta de pausa central pendente ou o limite foi atingido. Aguarde o vencimento ou recuse a proposta.'
+  const token=randomBytes(12).toString('hex')
+  entries.set(hash(token),{org,userId:actor.userId,destinationHash:actor.destinationHash,receiverRevision:actor.receiverRevision,
+    permissionRevision:grant.revision,autonomyRevision:current.revision,adminId,expiresAt:now+ttl})
+  return ['🔐 Proposta de PAUSA CENTRAL — revisão '+current.revision,
+    'Bloqueia novas reservas de todos os perfis gerenciados. Não cancela execução, não apaga fila nem retira anúncios.',
+    'Somente o solicitante pode decidir; validade de 5 minutos.',
+    '/confirmar_pausa_central '+token,'/recusar_pausa_central '+token].join('\n')
+}
+export function decideCentralPause(db:DatabaseSync,org:number,actor:CommanderActor,token:string,approve:boolean,c:Credentials,now=Date.now()){
+  if(!/^[a-f0-9]{24}$/.test(token))return 'Proposta indisponível.'
+  const entries=centralPauses.get(db),key=hash(token),row=entries?.get(key)
+  if(!row||row.org!==org||row.userId!==actor.userId)return 'Proposta indisponível.'
+  entries?.delete(key)
+  if(row.expiresAt<=now)return 'Proposta vencida.'
+  if(!approve)return 'Proposta recusada. Nenhuma alteração realizada.'
+  db.exec('BEGIN IMMEDIATE')
+  try{
+    const grant=permitted(db,org,actor,'pausar_autonomia_central',c)
+    const current=centralPausePolicy(db,org)
+    let result='Proposta desatualizada ou revogada. Consulte /autonomia.'
+    if(grant&&grant.revision===row.permissionRevision&&actor.destinationHash===row.destinationHash&&
+      actor.receiverRevision===row.receiverRevision&&grantAdministrator(db,org)===row.adminId&&
+      current?.managed===1&&current.enabled===1&&current.revision===row.autonomyRevision){
+      const changed=db.prepare('UPDATE autonomy_policies SET enabled=0,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE organization_id=? AND central_managed=1 AND enabled=1 AND revision=?').run(org,row.autonomyRevision)
+      if(changed.changes===1){
+        db.prepare(`INSERT INTO autonomy_policy_audit(organization_id,actor_user_id,revision,before_enabled,after_enabled,changes)
+          VALUES(?,?,?,?,?,?)`).run(org,row.adminId,row.autonomyRevision+1,1,0,
+            JSON.stringify([{kind:'telegram_central_pause',telegramUserId:actor.userId,grantRevision:grant.revision}]))
+        result='✅ Pausa central aplicada no servidor. Novas reservas bloqueadas; trabalhos ativos e evidências preservados. Retomada somente pelo painel.'
+      }
+    }
+    db.exec('COMMIT');return result
+  }catch(error){db.exec('ROLLBACK');throw error}
 }
