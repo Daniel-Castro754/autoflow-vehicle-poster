@@ -281,6 +281,68 @@ login ou janela individual. Não recupera perfil isolado com Brave aberto.
 A validação do plano e sintaxe não prova recuperação real no Windows.
 Sem migration; a nova consulta do host exige schema 40.
 
+## Pacote 3 — Telegram e homologação
+
+O comando /autonomia consulta apenas dados locais e exige o mesmo
+receptor autorizado, destino, remetente e validações de mensagem do
+Commander. /supervisao e resumo diário incluem estado global, revisão,
+consumo desejado e aplicação reportada, sem DeepSeek ou dados de sessão.
+
+A permissão específica pausar_autonomia_central é desativada por padrão
+e selecionável por usuário no painel de Permissões e autorizações.
+A mudança de grants exige confirmação novamente. /pausar_autonomia
+cria proposta de pausa de todos os consumidores gerenciados; somente o
+solicitante pode usar /confirmar_pausa_central CÓDIGO ou
+/recusar_pausa_central CÓDIGO durante cinco minutos. O código é aleatório
+e guardado por hash em memória limitada; restart perde a proposta.
+Não é uma solicitação de trabalho e não usa job_id fictício. Revisão
+da política, receptor, destino, permissão e administrador que concedeu
+a permissão são revalidados antes da alteração transacional. A última
+concessão deve pertencer a administrador ativo e constar no audit de
+permissões (retido por 90 dias; depois, revise e reautorize). A confirmação
+válida grava enabled=0, incrementa revisão e registra telegram_central_pause
+no audit de autonomia com administrador concedente e ID do solicitante.
+Nenhum trabalho, pausa local, anúncio ou regra de capacidade é alterado.
+Não existe reativação, migração, liberação de pausa ou publicação pelo Telegram.
+Não há proposta ou execução via texto livre, IA ou callback de consulta.
+
+### Checklist de implantação e aceite real
+
+- Antes de implantar, suíte completa, lint, typecheck, build e teste
+  PowerShell em worktree limpo. Revise PR e confira merge na main.
+- Na instalação principal, valide backup online e manifesto (incluindo
+  SQLite, uploads e vault), espaço disponível, Git limpo e commit
+  instalado. Registre a versão anterior. Não restaure automaticamente.
+- Pare o piloto recorrente e autoPublish legados pelo painel, e aguarde
+  trabalhos ativos; não exclua revisões ou evidências. Coloque recuperação
+  do host em manutenção. Verifique cada instalação Brave e identifique
+  extensões e conta associada antes de recarregar. Não limpe storage.
+- Atualize código/containers em janela controlada. Verifique health ready,
+  schema 40 e backup. A migração não ativa central_managed automaticamente.
+  Gere o pacote da extensão e recarregue somente perfis sem trabalho ativo.
+  Confira login e compatibilidade protocolo 2 de cada perfil; nenhum
+  indicador de presença garante sessão Facebook.
+- Abra Saúde e autonomia, confira pré-requisitos e faça o cutover parado
+  somente após autorização do operador. Não há retorno para modo legado
+  por botão. Primeiro confirme que nenhuma reserva nova ocorre; selecione
+  um perfil saudável e autorize apenas o consumo supervisionado. Valide
+  aplicação da revisão, preenchimento supervisionado, pausa global e
+  preservação de trabalhos. Não clique publicar durante homologação.
+- Valide desconexão/reconexão controlada sem trabalho ativo e recuperação
+  do worker. Amplie gradualmente aos demais perfis após conferir associação
+  e pausas. O opt-in local de startup permanece independente. Valide
+  -PlanOnly -Recovery antes de optar pela nova tarefa; ela não recupera
+  perfil individual com outro Brave aberto.
+- Verifique /autonomia e /supervisao no grupo autorizado. Se desejado,
+  conceda a permissão de pausa central explicitamente a um usuário, valide
+  proposta, recusa e confirmação com fila parada ou ambiente controlado.
+  Retome somente pelo painel. Confirme auditoria e ausência de novos jobs.
+- Em caso de falha, mantenha autorização central desligada, preserve logs,
+  leases, evidências e backup. Não faça downgrade de schema nem limpe storage.
+  Revisão visual, navegador real e testes de recuperação/Telegram real
+  continuam sendo etapas humanas. Nenhuma instalação, autorização ou
+  publicação foi realizada por este PR.
+
 ## Próximas fases (não implementadas aqui)
 
 B: separar pausa voluntária, emergência e bloqueios de segurança; protocolo

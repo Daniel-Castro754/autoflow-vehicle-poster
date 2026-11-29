@@ -1,3 +1,4 @@
+import { saveCommanderPermissionSettings } from '../server/services/commander-permissions.ts'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { initializeBaseSchema } from '../server/database/schema.ts'
@@ -180,6 +181,71 @@ assert.equal(messages.length,supervisorBefore+1)
 assert(messages.at(-1).text.includes('supervisão operacional'))
 assert.equal(natural.length,3)
 messages.pop()
+// Central pause is a separate capability, never a job mutation.
+db.exec("UPDATE users SET role='admin',active=1 WHERE id=1; UPDATE autonomy_policies SET central_managed=1,enabled=1 WHERE organization_id=1")
+const controlBefore=messages.length
+updates=[update(41,'/autonomia',101),update(42,'/autonomia',100,-999),update(43,'/autonomia@OtherBot'),update(44,'/autonomia'),update(45,'/pausar_autonomia')]
+await naturalSweep()
+assert.equal(messages.length,controlBefore+2)
+assert(messages.at(-2).text.includes('Controle central: autorizado'))
+assert(!messages.at(-2).text.includes('Foreign'))
+assert(messages.at(-1).text.includes('não habilitada'))
+messages.splice(controlBefore)
+const grant={userId:'100',action:'pausar_autonomia_central'}
+const saveControl=(grants=[grant])=>saveCommanderPermissionSettings(db,1,1,{enabled:true,grants,acknowledge:true,acknowledgeLive:true},credentials,now)
+assert.throws(()=>saveCommanderPermissionSettings(db,1,1,{enabled:true,grants:[grant],acknowledge:true},credentials,now))
+saveControl()
+let nextId=46
+const control=()=>db.prepare('SELECT enabled,revision FROM autonomy_policies WHERE organization_id=1').get()
+const requestPause=async()=>{
+  updates=[update(nextId++,'/pausar_autonomia')]
+  await naturalSweep()
+  const match=messages.at(-1).text.match(/confirmar_pausa_central ([a-f0-9]{24})/)
+  assert(match,messages.at(-1).text)
+  messages.splice(controlBefore)
+  return match[1]
+}
+const decide=async(token,verb='confirmar_pausa_central',user=100,chat=-123)=>{
+  updates=[update(nextId++,'/'+verb+' '+token,user,chat)]
+  await naturalSweep()
+  const reply=messages.at(-1)?.text
+  messages.splice(controlBefore)
+  return reply
+}
+const before=control()
+let token=await requestPause()
+assert.deepEqual(control(),before)
+assert.equal(await decide(token,'confirmar_pausa_central',100,-999),messages.at(-1)?.text)
+assert.deepEqual(control(),before)
+await decide(token,'recusar_pausa_central')
+assert.deepEqual(control(),before)
+token=await requestPause()
+db.exec('UPDATE autonomy_policies SET revision=revision+1 WHERE organization_id=1')
+assert((await decide(token)).includes('desatualizada'))
+assert.equal(control().enabled,1)
+token=await requestPause()
+now+=301000
+assert((await decide(token)).includes('vencida'))
+assert.equal(control().enabled,1)
+token=await requestPause()
+db.exec("UPDATE users SET active=0 WHERE id=1")
+assert((await decide(token)).includes('revogada'))
+db.exec("UPDATE users SET active=1 WHERE id=1")
+token=await requestPause()
+const snapshot=control()
+assert((await decide(token)).includes('Pausa central aplicada'))
+assert.equal(control().enabled,0)
+assert.equal(control().revision,snapshot.revision+1)
+assert((await decide(token)).includes('indisponível'))
+assert.deepEqual(db.prepare('SELECT id,status,paused,attempt_count FROM publication_jobs ORDER BY id').all(),jobsBefore)
+assert.equal(db.prepare('SELECT central_managed FROM autonomy_policies WHERE organization_id=2').get().central_managed,0)
+const audit=db.prepare('SELECT actor_user_id,before_enabled,after_enabled,changes FROM autonomy_policy_audit WHERE organization_id=1 ORDER BY revision DESC LIMIT 1').get()
+assert.equal(audit.actor_user_id,1)
+assert.equal(audit.before_enabled,1)
+assert.equal(audit.after_enabled,0)
+assert.equal(JSON.parse(audit.changes)[0].kind,'telegram_central_pause')
+assert.equal(natural.length,3)
+console.log('✓ Telegram central control: separate grant, read-only scope, explicit pause, revision/expiry/revocation, replay and preserved work.')
 dest={...c,telegramChatId:'-456'}
 updates=[update(11,'/status',100,-456)]
 await sweep()

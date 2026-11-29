@@ -2,12 +2,12 @@ import type { DatabaseSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import { getAlertCredentials } from './credential-vault.ts'
 import { sendCommanderReply } from './commander-telegram-reply.ts'
-import { supervisorReport } from './supervisor-report.ts'
+import { supervisorReport, centralAutonomyLines } from './supervisor-report.ts'
 import { buildCommanderMenu, verifyCommanderMenu, type MenuScope } from './commander-inline-menu.ts'
 import { parseSqliteTimestamp } from './profile-capacity.ts'
 import { logger } from '../lib/logger.ts'
 import { answerCommanderQuestion, commanderUsage } from './commander-conversation.ts'
-import { proposeCommanderPause, proposeCommanderAction, parseCommanderSchedule, decideCommanderAction, commanderAvailableActions } from './commander-permissions.ts'
+import { proposeCommanderPause, proposeCommanderAction, parseCommanderSchedule, decideCommanderAction, commanderAvailableActions, proposeCentralPause, decideCentralPause } from './commander-permissions.ts'
 import { clearCommanderMemory, commanderMemoryCount, rememberCommanderQueries, type MemoryScope } from './commander-memory.ts'
 
 type Credentials = { telegramBotToken: string; telegramChatId: string }
@@ -112,7 +112,7 @@ function menuScope(row:Row,c:Credentials,userId:string):MenuScope {
   return {organizationId:row.organization_id,chatId:c.telegramChatId,userId,revision:row.revision,token:c.telegramBotToken}
 }
 function helpText(username:string){
-  return 'AutoFlow AI Commander — consulta somente leitura\n/status — situação do sistema\n/supervisao — diagnóstico e orientações locais, sem DeepSeek\n/meu_id — seu identificador\n/ajuda — comandos\n/menu — atalhos de consulta\n/ia pergunta — consulta DeepSeek, se ativada no painel.\nResponda diretamente a uma mensagem do bot para conversar. Menções simples @'+username+' dependem da entrega pelo Telegram.\n/limpar_memoria — limpa suas referências locais. /solicitar_pausa ID — demonstração de autorização, se permitida.\n/acoes ID — consultar ações reais elegíveis.\n/autorizar CÓDIGO ou /recusar CÓDIGO — decidir proposta. /pausar ID, /adiar ID AAAA-MM-DDTHH:MM-03:00, /cancelar_trabalho ID — propostas reais se autorizadas. Não publica nem retira anúncios.'
+  return 'AutoFlow AI Commander — consulta somente leitura\n/status — situação do sistema\n/supervisao — diagnóstico e orientações locais, sem DeepSeek\n/autonomia — estado do controle central\n/pausar_autonomia — proposta de pausa global, se autorizada. Retomada pelo painel.\n/meu_id — seu identificador\n/ajuda — comandos\n/menu — atalhos de consulta\n/ia pergunta — consulta DeepSeek, se ativada no painel.\nResponda diretamente a uma mensagem do bot para conversar. Menções simples @'+username+' dependem da entrega pelo Telegram.\n/limpar_memoria — limpa suas referências locais. /solicitar_pausa ID — demonstração de autorização, se permitida.\n/acoes ID — consultar ações reais elegíveis.\n/autorizar CÓDIGO ou /recusar CÓDIGO — decidir proposta. /pausar ID, /adiar ID AAAA-MM-DDTHH:MM-03:00, /cancelar_trabalho ID — propostas reais se autorizadas. Não publica nem retira anúncios.'
 }
 function callbackReply(db:DatabaseSync,row:Row,c:Credentials,username:string,botId:number|undefined,callback:Callback,now:number):Reply{
   const m=callback.message, user=String(callback.from?.id)
@@ -140,6 +140,15 @@ function replyFor(db:DatabaseSync,row:Row,c:Credentials,username:string,botId:nu
     !Number.isSafeInteger(m.date)||Number(m.date)*1000<Math.floor(row.activated_at/1000)*1000||
     now-Number(m.date)*1000>120000||Number(m.date)*1000>now+30000||
     typeof m.text!=='string'||m.text.length>1100||m.forward_origin)return null
+  const central=m.text.trim().match(/^\/(pausar_autonomia|confirmar_pausa_central|recusar_pausa_central)(?:@([A-Za-z0-9_]+))?(?:\s+([a-f0-9]{24}))?$/i)
+  if(central){
+    if((central[2]&&central[2].toLowerCase()!==username.toLowerCase())||!ids(row).includes(String(m.from.id)))return null
+    const actor={userId:String(m.from.id),destinationHash:row.destination_hash,receiverRevision:row.revision}
+    const verb=central[1].toLowerCase()
+    if(verb==='pausar_autonomia')return central[3]?'Use /pausar_autonomia sem argumentos.':proposeCentralPause(db,row.organization_id,actor,c,now)
+    if(!central[3])return 'Informe o código recebido na proposta de pausa central.'
+    return decideCentralPause(db,row.organization_id,actor,central[3],verb==='confirmar_pausa_central',c,now)
+  }
   const check=m.text.trim().match(/^\/acoes(?:@([A-Za-z0-9_]+))?\s+([1-9]\d{0,15})$/i)
   if(check){
     if((check[1]&&check[1].toLowerCase()!==username.toLowerCase())||!ids(row).includes(String(m.from.id)))return null
@@ -170,7 +179,7 @@ function replyFor(db:DatabaseSync,row:Row,c:Credentials,username:string,botId:nu
     if(!row.ai_enabled)return 'Perguntas com DeepSeek desativadas. Ative no painel.'
     return {question:ai[2].trim(),userId:String(m.from.id)}
   }
-  const match=m.text.trim().match(/^\/(meu_id|ajuda|status|limpar_memoria|menu|supervisao)(?:@([A-Za-z0-9_]+))?$/i)
+  const match=m.text.trim().match(/^\/(meu_id|ajuda|status|limpar_memoria|menu|supervisao|autonomia)(?:@([A-Za-z0-9_]+))?$/i)
   if(!match){
     // Only a leading mention or a reply to this bot is a natural query.
     // Slash commands never fall through into the conversational path.
@@ -199,6 +208,7 @@ function replyFor(db:DatabaseSync,row:Row,c:Credentials,username:string,botId:nu
   if(command==='menu')return {menu:true,userId:user,text:'🤖 AutoFlow — central de operações\nSelecione uma consulta abaixo. Menu válido por 5 minutos e reservado a quem o solicitou. Respostas aparecem no grupo.\n'+(row.ai_enabled?'Consultas de IA usam o limite diário.':'DeepSeek desativado. Consultas básicas disponíveis.')+'\nOperações reais exigem comandos explícitos e confirmação individual.'}
   if(command==='ajuda')return helpText(username)
   if(command==='supervisao')return supervisorReport(db,row.organization_id,false,now)
+  if(command==='autonomia')return ['AutoFlow — autonomia central',...centralAutonomyLines(db,row.organization_id,false,now),'Consulta somente leitura.'].join('\n')
   return statusText(db,row.organization_id,now)
 }
 
