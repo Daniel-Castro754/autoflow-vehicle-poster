@@ -386,3 +386,14 @@ Teste offline: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\docke
 Nenhum teste offline inicia Docker ou altera anuncios. A recuperacao
 real, a tarefa Windows e o comportamento apos reinicio ainda precisam
 ser homologados; este mecanismo nao garante operacao 24/7.
+
+### Compatibilidade de persistencia com Windows PowerShell 5.1
+
+Os arquivos docker-monitor-state.json e docker-recovery-attempts.json
+usam substituicao atomica com caminho de backup explicito no mesmo
+volume. Cada substituicao conserva somente a versao anterior em
+um arquivo com sufixo .previous. Essa copia e diagnostica; nunca e
+restaurada automaticamente nem usada para reiniciar o orcamento de
+recuperacao. Falha na reserva continua impedindo o inicio do Desktop.
+Os testes offline exercitam criacao e duas substituicoes consecutivas
+com a mesma rotina usada em producao.
