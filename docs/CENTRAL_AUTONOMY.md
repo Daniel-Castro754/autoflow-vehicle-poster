@@ -74,6 +74,45 @@ O relatório representa o último sinal válido, não comprova exclusividade
 da instância, autenticação Facebook ou aplicação da política. IDs de
 instância não são expostos ao painel. Sem nova migration.
 
+## Fase B.2.1 — barreira transacional no servidor
+
+Migration 40 adiciona central_managed (default 0) em autonomy_policies.
+O estado staged_only mantém o comportamento legado, inclusive os clientes
+antigos. Uma futura ativação explícita do modo gerenciado incrementará a
+revisão; o banco impede voltar silenciosamente ao modo legado. O botão
+enabled continua sendo a autorização desejada e, no modo gerenciado,
+desligá-lo bloqueia novas reservas sem remover as escolhas individuais.
+
+Nesta entrega **não existe endpoint de ativação de central_managed**.
+Não altere esse campo manualmente na instalação real. Os testes usam SQL
+somente no banco temporário para simular o modo. O contrato managed_guard
+é intermediário, ainda não compatível com a extensão B.1.
+
+No modo gerenciado a reserva exige centralAuthorization com exatamente
+protocol:2 e revision atual, e valida a política antes de preparar e
+novamente dentro da transação de reserva existente. Exige perfil Facebook
+associado, responsável ativo na mesma organização, status conectado,
+sem pausa no servidor, modo supervised/full, trabalho pending, sem outros
+trabalhos filling ou awaiting_confirmation no perfil. Revisão do cliente
+é uma barreira contra comandos antigos, não autenticação ou comprovação
+de sessão Facebook, exclusividade de instância ou confirmação de aplicação.
+Continuam obrigatórias as demais validações da fila e autorização da conta.
+
+Nesta subetapa, full também é limitado ao preenchimento supervisionado.
+A fila e o payload da reserva retornam autoPublish:false, o modo legado
+autonomousMode fica false, e publish-check/publish-started rejeitam
+publicação automatizada em toda organização gerenciada. A pausa central
+não apaga o trabalho, lease ou evidência, nem impede entrega de resultados.
+A ação humana direta no Facebook não é controlada pelo servidor. Abertura
+manual via extensão não tem protocolo distinto ainda e permanece bloqueada
+no modo gerenciado sem autorização. Não há alteração no scheduler nesta entrega.
+
+A próxima subetapa precisa implementar cliente protocolo 2, confirmação
+de aplicação vinculada à instância/sessão, tratamento de pausas locais,
+modo manual e ativação administrativa segura; nenhum deployment deve
+ativar central_managed antes da integração e homologação. O teste de
+autonomy-policy usa reserva real em servidor temporário, sem Facebook.
+
 ## Próximas fases (não implementadas aqui)
 
 B: separar pausa voluntária, emergência e bloqueios de segurança; protocolo
