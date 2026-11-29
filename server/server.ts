@@ -14,6 +14,7 @@ import { startGroupCurationWorker } from './services/group-curation-worker.ts'
 import { startHealthMonitor, stopHealthMonitor } from './services/health-monitor.ts'
 import { createPublicationQueueModule } from './modules/publication-queue.ts'
 import { handleOperationsRoute } from './routes/operations.ts'
+import { handleAutonomyPolicyRoute } from './routes/autonomy-policy.ts'
 import { handleBackupVerificationRoute } from './routes/backup-verification.ts'
 import { handleInterventionsRoute } from './routes/interventions.ts'
 import { recordOperationalSignal } from './services/operational-incidents.ts'
@@ -551,6 +552,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       })
     )
       return
+    if (await handleAutonomyPolicyRoute(req, res, url, auth, {
+      db, send, jsonBody, isAdmin, activeSession: () => activeSession(auth), allowedExtensionAccount,
+    })) return
     if (handleOperationsRoute(req, res, url, auth, db, send, isAdmin(auth))) return
     if (vehicleModule.read(req, res, url, auth)) return
     if (await vehicleModule.photos(req, res, url, auth)) return

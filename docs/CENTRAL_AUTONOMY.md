@@ -1,0 +1,67 @@
+# Central de Autonomia — Fase A
+
+Base de configuração, **sem enforcement**. A migration 39 acrescenta três tabelas e
+triggers de revisão de inventário; não migra escolhas locais, não modifica
+autopilot, auto_advance, auto_publish, require_confirmation, pausas, trabalhos ou
+sessões. A extensão antiga continua operando pelo contrato legado. Nunca trate
+enabled ou desiredAutomaticConsumption como uma autorização de execução nesta fase.
+
+## Contrato administrativo
+
+- GET /api/operations/autonomy: revisão, autorização global desejada, modos
+  individuais, configurações legadas e supervisão atual (até 250 perfis;
+  truncated indica inventário incompleto).
+- PATCH /api/operations/autonomy: somente administrador ativo da organização.
+  Corpo limitado a 32 KiB, expectedRevision obrigatório, enabled opcional e
+  profiles opcional (até 250 entradas com accountId e mode; sem duplicados).
+  Pelo menos uma alteração deve ser solicitada. Exemplo ilustrativo:
+
+```json
+{"expectedRevision":0,"enabled":true,"profiles":[{"accountId":12,"mode":"supervised"}]}
+```
+
+Use a revisão real do GET; não presuma zero. Modos: disabled, manual,
+supervised, full. Todos começam disabled; global começa false. Desabilitar
+global preserva modos individuais. Configurar full não ativa autoPublish.
+Conta inexistente, estrangeira ou plataforma incompatível rejeita o lote
+inteiro. Associação Brave vazia não permite modo diferente de disabled.
+Revisão divergente retorna 409. Lote sem alteração real mantém revisão e
+não cria evento. Mudanças de identidade, criação e remoção de perfis também
+avançam a revisão; alteração de responsável, pasta/nome Brave cadastrado,
+organização ou plataforma invalida política daquele perfil. O histórico de
+alterações explícitas da política pode portanto apresentar saltos de revisão.
+
+- GET /api/operations/autonomy/audit: últimos 50 eventos de alteração explícita
+  por organização, com ator, revisão, estado anterior/posterior e mudanças de
+  modo. Não inclui corpo bruto, credenciais, URLs ou conteúdo de anúncios.
+- GET /api/extension/autonomy-policy?accountId=12: somente conta acessível
+  pela sessão autenticada; leitura do modo desejado daquele perfil e revisão.
+  Não retorna outras contas, não aplica nenhuma configuração.
+
+Todos os endpoints retornam Cache-Control: no-store. O contrato de política
+retorna enforcement: staged_only e acknowledgedRevision: null. Estado
+observado vem do supervisor existente, não comprova login Facebook nem
+confirma aplicação da nova política.
+
+## Próximas fases (não implementadas aqui)
+
+B: separar pausa voluntária, emergência e bloqueios de segurança; protocolo
+de versão/ack por conta e instância; negar novas reservas automáticas sem
+política atual e verificar nas etapas críticas, preservar operações em revisão.
+Definir ativação/migração em duas fases com capacidade por extensão e
+comportamento fail-closed; nenhum cliente legado pode contornar uma pausa
+central após a ativação. Confirmar permissões de publicação independentes.
+C: painel, controles coletivos e individuais. D: inicializador host e
+recuperação. E: Telegram autorizado. F: homologação integrada.
+
+## Testes
+
+npm run test:autonomy-policy (banco temporário, servidor de teste, offline).
+Também executar test:extension-consumer, test:presence, test:brave-profiles,
+test:profile-supervision, test:publish-safety, test:autonomous, npm test,
+lint, typecheck e build antes de implantar.
+
+Migration aditiva com checksum: faça backup antes de atualizar o banco real.
+Não faça downgrade do código com banco migrado (o runner existente rejeita
+versões desconhecidas). Nenhuma migração de produção ou publicação real é
+necessária para testar a Fase A.
