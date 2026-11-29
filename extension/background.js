@@ -6,6 +6,7 @@ let manualLaunchRunning = false
 let refreshInFlight = null
 let recoveryInFlight = null
 let stagedPolicyReceipt = null
+let managedApplication = null
 let stagedPresenceSequence = 0
 
 // Only the extension process uses the refresh secret; content scripts never receive it.
@@ -326,7 +327,8 @@ function classifiedLocalPause(state) {
 }
 function stagedObservation(state) {
   if (typeof state.instanceId !== 'string' || !/^[a-zA-Z0-9_-]{1,120}$/.test(state.instanceId)) return undefined
-  const receipt = stagedPolicyReceipt
+  const receipt = managedApplication?.accountId===state.activeAccountId && managedApplication?.instanceId===state.instanceId
+    ? managedApplication : stagedPolicyReceipt
   return { protocol:/^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId) ? 2 : 1, instanceId:state.instanceId,
     receivedRevision:receipt?.accountId === state.activeAccountId && receipt?.instanceId === state.instanceId ? receipt.revision : null,
     localPause:classifiedLocalPause(state) }
@@ -349,7 +351,13 @@ async function reportExtensionPresence(previousReport) {
     : undefined
   // Compare only operational metadata, never credentials.
   const autonomySync = stagedObservation(state)
-  const reportKey = JSON.stringify([state.activeAccountId, Boolean(state.autoRun), diagnostic, autonomySync])
+  const application=managedApplication
+  const autonomyApplication=application && application.accountId===state.activeAccountId &&
+    application.instanceId===state.instanceId && application.revision===autonomySync?.receivedRevision &&
+    application.running===Boolean(state.autoRun) && (!application.running || classifiedLocalPause(state)==='none') &&
+    Date.now()>=application.checkedAt && Date.now()-application.checkedAt<=60000
+      ? {instanceId:application.instanceId,revision:application.revision,running:application.running} : undefined
+  const reportKey = JSON.stringify([state.activeAccountId, Boolean(state.autoRun), diagnostic, autonomySync,autonomyApplication])
   if (reportKey === previousReport) return reportKey
   const sequence = ++stagedPresenceSequence
   try {
@@ -360,6 +368,7 @@ async function reportExtensionPresence(previousReport) {
         accountId: state.activeAccountId,
         autoRun: Boolean(state.autoRun),
         autonomySync,
+        autonomyApplication,
         diagnostic,
         // Re-send the bounded local buffer on heartbeat; the server deduplicates.
         diagnosticHistory:Array.isArray(state.consumerDiagnostics)
@@ -378,6 +387,8 @@ async function reportExtensionPresence(previousReport) {
           // Sticky installation-wide fence: a missing or downgraded response cannot restore legacy consumption.
           await chrome.storage.local.set({ centralManagedSeen: true })
         }
+        if (managedApplication && (!isKnownPolicy(data?.autonomyPolicy,state.activeAccountId) ||
+          data.autonomyPolicy.enforcement!=='managed_guard' || data.autonomyPolicy.revision!==managedApplication.revision)) managedApplication=null
         stagedPolicyReceipt = isKnownPolicy(data?.autonomyPolicy,state.activeAccountId)
           ? {accountId:state.activeAccountId,instanceId:state.instanceId,revision:data.autonomyPolicy.revision} : null
       }
@@ -400,6 +411,7 @@ function scheduleConsumer(nextAt) {
 // A transient central communication failure stops consumption but does not
 // create a permanent local pause. The next alarm must obtain fresh policy.
 async function markManagedUnavailable(original) {
+  managedApplication=null
   if (!original) return false
   try {
     const current = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen'])
@@ -418,6 +430,7 @@ async function applyManagedQueue(queue, original) {
     'autoRunManuallyPaused','authNeeded','token','refreshToken','pendingJob','pendingResults','pendingPublishes','pendingPublish'])
   if (state.activeAccountId !== original.activeAccountId || state.instanceId !== original.instanceId)
     return { managed: true, authorization: null }
+  managedApplication=null
   const advertised = queue && Object.hasOwn(queue, 'centralPolicy')
   if (!advertised && !state.centralManagedSeen) return { managed: false }
   if (advertised && !state.centralManagedSeen) await chrome.storage.local.set({ centralManagedSeen: true })
@@ -434,6 +447,9 @@ async function applyManagedQueue(queue, original) {
     typeof state.instanceId === 'string' && /^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId)
   // autoRun is an observed consumer setting, not a source of authorization.
   await chrome.storage.local.set({ autoRun: Boolean(allowed), autoRunManaged: true })
+  if (isKnownPolicy(policy,original.activeAccountId) && policy.enforcement==='managed_guard' &&
+    typeof state.instanceId==='string' && /^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId))
+    managedApplication={accountId:state.activeAccountId,instanceId:state.instanceId,revision:policy.revision,running:Boolean(allowed),checkedAt:Date.now()}
   return { managed: true, authorization: allowed ? {protocol:2,revision:policy.revision} : null }
 }
 // After a one-time administrator opt-in (autopilot + auto-advance +
@@ -742,6 +758,7 @@ async function recoverConsumer() {
   recoveryInFlight = (async () => {
     const { activeAccountId } = await chrome.storage.local.get('activeAccountId')
     try {
+      managedApplication=null
       await validatePendingTab()
       await flushPendingResults()
       await synchronizeConflictResolutions()
