@@ -1,3 +1,4 @@
+import { CentralAutonomyPanel } from './CentralAutonomyPanel'
 import { useCallback, useEffect, useState } from 'react'
 import {
   Activity,
@@ -274,6 +275,7 @@ export function ReadinessDashboard({
           {refreshing ? 'Atualizando...' : 'Atualizar diagnóstico'}
         </button>
       </div>
+      <CentralAutonomyPanel api={api} />
       {error && (
         <p role="status" className="health-error">
           {error}

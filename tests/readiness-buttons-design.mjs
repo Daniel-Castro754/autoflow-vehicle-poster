@@ -44,3 +44,13 @@ assert(css.includes('@media (max-width: 700px)'), 'Include small-screen layouts'
 console.log(
   '✓ Readiness buttons: actions preserved, backup confirmation retained, focus and dark theme styled',
 )
+
+const autonomy = readFileSync('src/CentralAutonomyPanel.tsx','utf8')
+assert(ui.includes('<CentralAutonomyPanel api={api} />'))
+for(const fragment of ['expectedRevision:report.revision',"confirm:'activate_managed_stopped'",
+  "onClick={()=>void apply('pause')}",'Confirmar alteração','Selecionar todos os associados',
+  'Autorização global desligada','Recebido, aplicação não confirmada','Sem sinal recente',
+  'report.activationReadiness.ready','window.setInterval','mutation.current','report.truncated'])
+  assert(autonomy.includes(fragment),'Central autonomy panel missing: '+fragment)
+assert(!autonomy.includes('/extension/jobs/'),'Panel must not dispatch jobs or publish')
+console.log('✓ Central autonomy panel: revision-bound actions, confirmation, batch selection and status wiring.')

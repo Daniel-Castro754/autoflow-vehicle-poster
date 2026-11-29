@@ -756,4 +756,29 @@ for(const code of ['operator_pause','maintenance_pause','result_conflict','legac
   assert.equal(result.stored.autoRunManuallyPaused,true)
   assert.equal(result.createdTabs.length,0)
 }
+{
+  const queue=managedQueue(true,{jobs:[]})
+  const network={stagedPolicy:queue.centralPolicy}
+  const result=await runConsumer(queue,network,managedSettings)
+  const reports=()=>result.requests.filter(r=>r.url.includes('/extension/presence')).map(r=>JSON.parse(r.options.body))
+  const tick=async()=>{result.listeners.alarm({name:'autoflow-heartbeat'});for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))}
+  await tick()
+  assert(reports().some(r=>r.autonomyApplication?.revision===12&&r.autonomyApplication.running===true))
+  Object.assign(queue,managedQueue(false,{jobs:[]}))
+  queue.centralPolicy.revision=13
+  network.stagedPolicy=queue.centralPolicy
+  await tick()
+  assert.equal(result.stored.autoRun,false)
+  assert.equal(reports().at(-1).autonomyApplication.revision,13)
+  assert.equal(reports().at(-1).autonomyApplication.running,false)
+  network.queueOffline=true
+  await tick()
+  assert.equal(reports().at(-1).autonomyApplication,undefined)
+  assert.equal(result.stored.autoRunManuallyPaused,false)
+  network.queueOffline=false
+  await tick()
+  assert.equal(reports().at(-1).autonomyApplication.revision,13)
+  assert.equal(result.createdTabs.length,0)
+  console.log('✓ Application reports reflect current policy, stop, offline invalidation and reconnection.')
+}
 console.log('✓ Managed consumer: central enable, disable, stale rejection, no fallback, pause preservation, supervised response and recovery.')

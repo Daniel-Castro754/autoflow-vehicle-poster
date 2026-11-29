@@ -179,6 +179,40 @@ try {
   // The publication fence must remain effective even if legacy settings are later enabled.
   db.prepare('UPDATE organization_settings SET auto_publish=1 WHERE organization_id=?').run(owner.org)
   assert.throws(()=>db.prepare('UPDATE autonomy_policies SET central_managed=0 WHERE organization_id=?').run(owner.org),/cannot fall back/)
+  // Application is an authenticated, recent client report, distinct from receipt.
+  const instanceId='managed_fixture_01'
+  const reportApplication=(client=api,overrides={})=>client('/extension/presence',{method:'POST',body:JSON.stringify({
+    accountId:c.id,autoRun:true,
+    autonomySync:{protocol:2,instanceId,receivedRevision:managed.revision,localPause:'none'},
+    autonomyApplication:{instanceId,revision:managed.revision,running:true},...overrides
+  })})
+  const currentProfile=async()=> (await api(base)).profiles.find(p=>p.accountId===c.id)
+  await reportApplication()
+  assert.equal((await currentProfile()).acknowledgedRevision,managed.revision)
+  assert.equal((await currentProfile()).application.running,true)
+  assert.equal((await currentProfile()).synchronization.applied,true)
+  assert(!Object.hasOwn((await currentProfile()).application,'sessionId'))
+  assert(!Object.hasOwn((await currentProfile()).application,'instanceId'))
+  await reportApplication(api,{autonomyApplication:{instanceId:'different_instance_01',revision:managed.revision,running:true}})
+  assert.equal((await currentProfile()).application,null)
+  await reportApplication(api,{autoRun:false})
+  assert.equal((await currentProfile()).application,null)
+  await reportApplication(api,{autonomySync:{protocol:2,instanceId,receivedRevision:managed.revision-1,localPause:'none'}})
+  assert.equal((await currentProfile()).application,null)
+  await expectStatus(reportApplication(seller),403)
+  const secondLogin=await anon('/auth/login',{method:'POST',body:JSON.stringify({email:server.email,password:server.password})})
+  const secondClient=createApiClient(server.base,secondLogin.token)
+  await reportApplication(secondClient)
+  assert.equal((await currentProfile()).application.running,true)
+  await secondClient('/auth/logout',{method:'POST'})
+  assert.equal((await currentProfile()).application,null)
+  await reportApplication()
+  db.prepare('UPDATE social_accounts SET automation_paused=1 WHERE id=?').run(c.id)
+  assert.equal((await currentProfile()).application,null)
+  db.prepare('UPDATE social_accounts SET automation_paused=0 WHERE id=?').run(c.id)
+  await reportApplication(api,{autonomyApplication:undefined})
+  assert.equal((await currentProfile()).application,null)
+  console.log('OK: scoped application report, stale/foreign instance rejection, revoked session, server pause and legacy invalidation.')
   const proof={protocol:2,revision:managed.revision}
   const prepare=(centralAuthorization)=>api('/extension/jobs/'+job+'/prepare',{method:'POST',body:JSON.stringify({
     accountId:c.id,instanceId:'managed_fixture_01',tabId:101,document:'/marketplace/create/vehicle',centralAuthorization
@@ -208,6 +242,7 @@ try {
   }
   const paused=await patch({expectedRevision:managed.revision,enabled:false})
   assert.equal(paused.enforcement,'managed_guard')
+  assert.equal((await currentProfile()).acknowledgedRevision,null)
   await blocked(prepare(proof),'central_disabled')
   assert.equal(db.prepare('SELECT publish_attempt_at FROM publication_jobs WHERE id=?').get(job).publish_attempt_at,null)
   assert.equal(db.prepare('SELECT status FROM publication_jobs WHERE id=?').get(job).status,'filling')
