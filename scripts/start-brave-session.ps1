@@ -84,7 +84,7 @@ try {
         (Join-Path $env:ProgramFiles 'BraveSoftware\Brave-Browser\Application\brave.exe')
         (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\Application\brave.exe')
     )
-    if ($env:ProgramFiles -ne $env:ProgramFilesX86 -and [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) {
+    if ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) {
         $candidates+=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'BraveSoftware\Brave-Browser\Application\brave.exe'
     }
     $exe=$candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
