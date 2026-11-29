@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { consumerState, latestConsumerDecision } from './execution-diagnostics.ts'
+import { consumerState, latestConsumerDecision, sanitizeConsumerDiagnostic } from './execution-diagnostics.ts'
 
 type Account={id:number;status:string;lastSeenAt:string|null;paused:number}
 const recentMs=300000
@@ -19,10 +19,11 @@ export function profileSupervision(db:DatabaseSync,org:number,account:Account,no
   const received=timestamp(decision?.receivedAt)
   // A cached diagnostic can be retransmitted on each heartbeat. Do not
   // treat a diagnostic with an old client timestamp as fresh evidence.
-  const observed=decision?.at
+  const diagnostic=sanitizeConsumerDiagnostic(decision)
+  const observed=diagnostic?.at
   const fresh=recent&&Number.isFinite(received)&&received<=now&&now-received<=recentMs&&
     typeof observed==='number'&&observed<=now&&now-observed<=recentMs
-  const code=fresh&&typeof decision?.code==='string'?decision.code:null
+  const code=fresh&&typeof diagnostic?.code==='string'?diagnostic.code:null
   const work=db.prepare(`SELECT COALESCE(SUM(status='filling'),0) active,
     COALESCE(SUM(status='awaiting_confirmation'),0) review
     FROM publication_jobs WHERE organization_id=? AND social_account_id=?`).get(org,id) as {active:number;review:number}
