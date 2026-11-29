@@ -1,4 +1,5 @@
 #requires -version 5.1
+. (Join-Path $PSScriptRoot 'docker-state-file.ps1')
 # No container restart, stop, remove or create is authorized by this policy.
 function Get-AutoFlowEngineRecoveryDecision {
     param($Record,$Attempts,[DateTime]$Now,[bool]$Enabled,[bool]$Maintenance,[bool]$DesktopRunning,[bool]$DesktopAvailable,[bool]$JournalValid)
@@ -45,8 +46,5 @@ function Save-AutoFlowRecoveryAttempt {
     if ($times.Count -ge 3) { throw 'Orcamento de recuperacao esgotado.' }
     $times+= $Now.ToUniversalTime().ToString('o')
     $json=([pscustomobject]@{version=1;attempts=$times} | ConvertTo-Json -Compress)
-    $temp=$Path+'.tmp'
-    [System.IO.File]::WriteAllText($temp,$json,[System.Text.UTF8Encoding]::new($false))
-    if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($temp,$Path,$null) }
-    else { [System.IO.File]::Move($temp,$Path) }
+    Save-AutoFlowJsonAtomic $Path $json
 }
