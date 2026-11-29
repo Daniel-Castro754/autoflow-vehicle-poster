@@ -35,7 +35,7 @@ abertura, a rodada toda é ignorada, inclusive processos em segundo plano.
 Não identifica janelas por perfil, não desativa restauração nativa do navegador
 e não garante ausência de corridas com abertura manual ou mudança de fila.
 
-Não existe recuperação periódica nesta versão. A pausa local da extensão é
+A recuperação periódica é opcional: após homologação do gerenciamento central, confira `start-brave-session.ps1 -PlanOnly -Recovery` e instale `install-brave-recovery-task.ps1 -Enable` somente se aprovado. A tarefa consulta a política, tenta apenas quando Brave está completamente fechado, respeita cooldown de 20 minutos e não fecha processos. A pausa local da extensão é
 preservada mas não pode ser inferida por SQLite; mantenha esses perfis
 desabilitados no arquivo de configuração até homologação explícita.
 O marcador `%LOCALAPPDATA%\AutoFlow\brave-maintenance.flag` impede abertura;
