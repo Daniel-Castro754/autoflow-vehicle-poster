@@ -417,8 +417,17 @@ function showManualLaunchError() {
     notice.textContent = `Trabalho #${Number(lastManualLaunchError.jobId)}: ${String(lastManualLaunchError.message || 'Falha ao abrir o formulário.')}`
   })
 }
+function effectiveLocalPause(state) {
+  const reason=state.localPauseReason,release=state.releasedVoluntaryPause
+  return Boolean(state.autoRunManuallyPaused && !(state.centralManagedSeen &&
+    reason?.code==='operator_pause' && reason.accountId===state.activeAccountId &&
+    typeof reason.pauseId==='string' && /^[a-zA-Z0-9_-]{12,100}$/.test(reason.pauseId) &&
+    release?.accountId===state.activeAccountId && release?.instanceId===state.instanceId && release?.pauseId===reason.pauseId))
+}
 function updateAutoRunButton() {
-  chrome.storage.local.get(['autoRun','centralManagedSeen','autoRunManuallyPaused'], ({ autoRun, centralManagedSeen, autoRunManuallyPaused }) => {
+  chrome.storage.local.get(['autoRun','centralManagedSeen','autoRunManuallyPaused','activeAccountId','instanceId','localPauseReason','releasedVoluntaryPause'], (state) => {
+    const {autoRun,centralManagedSeen}=state
+    const autoRunManuallyPaused=effectiveLocalPause(state)
     $('autoRun').textContent = centralManagedSeen
       ? (autoRunManuallyPaused ? 'Pausa local — gerencie no AutoFlow' : 'Pausar localmente (emergência)')
       : (autoRun ? 'Pausar consumo automático' : 'Iniciar consumo automático')
@@ -484,6 +493,7 @@ $('logout').onclick = async () => {
       'autoRunManaged',
       'autoRunManuallyPaused',
       'localPauseReason',
+      'releasedVoluntaryPause',
       'facebookSession',
       'consumerDiagnostics',
     ],
@@ -497,12 +507,15 @@ $('logout').onclick = async () => {
 }
 $('refresh').onclick = loadQueue
 $('autoRun').onclick = () =>
-  chrome.storage.local.get(['autoRun','centralManagedSeen','autoRunManuallyPaused'], ({ autoRun,centralManagedSeen,autoRunManuallyPaused }) => {
+  chrome.storage.local.get(['autoRun','centralManagedSeen','autoRunManuallyPaused','activeAccountId','instanceId','localPauseReason','releasedVoluntaryPause'], (state) => {
+    const {autoRun,centralManagedSeen}=state
+    const autoRunManuallyPaused=effectiveLocalPause(state)
     if (centralManagedSeen && autoRunManuallyPaused) { updateAutoRunButton(); return }
     const next = centralManagedSeen ? false : !autoRun
     chrome.storage.local.set(
       { autoRun: next, autoRunManuallyPaused: !next, autoRunManaged: false,
-        localPauseReason: next ? null : { accountId: activeAccountId, code: 'operator_pause' } },
+        localPauseReason: next ? null : { accountId: state.activeAccountId, code: centralManagedSeen?'emergency_pause':'operator_pause',
+          pauseId:globalThis.crypto.randomUUID() } },
       () => {
         updateAutoRunButton()
         if (next) chrome.runtime.sendMessage({ type: 'AUTOFLOW_RUN_QUEUE' })
@@ -530,6 +543,7 @@ $('accountSelect').onchange = async () => {
       autoRunManaged: false,
       autoRunManuallyPaused: false,
       localPauseReason: null,
+      releasedVoluntaryPause:null,
     },
     () => {
       updateAutoRunButton()
