@@ -57,7 +57,7 @@ try {
  d.exec('BEGIN');
  const o=d.prepare('SELECT id FROM organizations ORDER BY id LIMIT 2').all();
  const policy=o.length===1?d.prepare('SELECT central_managed managed,enabled,revision FROM autonomy_policies WHERE organization_id=?').get(o[0].id):null;
- const accounts=o.length===1?d.prepare("SELECT a.id,a.browser_profile browserProfile,a.platform,a.status,COALESCE(a.automation_paused,0) paused,COALESCE(u.active,0) ownerActive,COALESCE(p.mode,'disabled') mode,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND j.status='filling') active,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND j.status='awaiting_confirmation') review FROM social_accounts a LEFT JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id LEFT JOIN autonomy_profile_policies p ON p.account_id=a.id AND p.organization_id=a.organization_id AND p.owner_user_id=a.user_id AND p.browser_profile=a.browser_profile WHERE a.organization_id=? ORDER BY a.id LIMIT 251").all(o[0].id):[];
+ const accounts=o.length===1?d.prepare("SELECT a.id,a.browser_profile browserProfile,a.platform,a.status,COALESCE(a.automation_paused,0) paused,COALESCE(u.active,0) ownerActive,COALESCE(p.mode,'disabled') mode,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND (j.status='filling' OR (j.lease_expires_at IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP))) active,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND j.status='awaiting_confirmation') review FROM social_accounts a LEFT JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id LEFT JOIN autonomy_profile_policies p ON p.account_id=a.id AND p.organization_id=a.organization_id AND p.owner_user_id=a.user_id AND p.browser_profile=a.browser_profile WHERE a.organization_id=? ORDER BY a.id LIMIT 251").all(o[0].id):[];
  d.exec('COMMIT');
  console.log(JSON.stringify({organizationCount:o.length,organizationId:o.length===1?o[0].id:null,policy,accounts}));
 } finally {d.close()}
@@ -81,6 +81,7 @@ try {
     if (-not $PlanOnly -and (Test-BraveRunning)) { Write-BraveResult 'browser_already_running'; return }
     if ($Recovery -and -not $PlanOnly -and (Test-Path -LiteralPath $attemptPath)) {
         $previous=Read-BraveJson $attemptPath 4096
+        if ($null -eq $previous) { Write-BraveResult 'recovery_state_invalid'; return }
         $recoveryState=Get-AutoFlowBraveRecoveryState $previous ([DateTime]::UtcNow)
         if ($recoveryState -cne 'eligible') { Write-BraveResult $recoveryState; return }
     }
