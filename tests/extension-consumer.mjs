@@ -16,6 +16,8 @@ async function runConsumer(queue, network = {}, settings = {}) {
     ...(settings.centralManagedSeen ? {centralManagedSeen:true} : {}),
     ...(settings.pendingResults ? {pendingResults:settings.pendingResults} : {}),
     ...(settings.localPauseReason ? { localPauseReason: settings.localPauseReason } : {}),
+    ...(settings.releasedVoluntaryPause ? {releasedVoluntaryPause:settings.releasedVoluntaryPause}:{}),
+    ...(settings.releasedEmergencyPause ? {releasedEmergencyPause:settings.releasedEmergencyPause}:{}),
   }
   const requests = []
   const createdTabs = []
@@ -125,7 +127,10 @@ async function runConsumer(queue, network = {}, settings = {}) {
       return { ok: true, status: 200, json: async () => queue }
     }
     if (String(url).includes('/extension/presence')) {
-      return { ok: true, status: 200, json: async () => ({ ok: true, autonomyPolicy: network.stagedPolicy }) }
+      const body=JSON.parse(options.body)
+      network.onPresence?.(stored,body)
+      return { ok: true, status: 200, json: async () => ({ ok: true, autonomyPolicy: network.stagedPolicy,
+        ...(body.autonomyPause&&network.autonomyRelease?{autonomyRelease:network.autonomyRelease}:{}) }) }
     }
     if (String(url).includes('/prepare')) {
       const body=JSON.parse(options.body)
@@ -780,5 +785,51 @@ for(const code of ['operator_pause','maintenance_pause','result_conflict','legac
   assert.equal(reports().at(-1).autonomyApplication.revision,13)
   assert.equal(result.createdTabs.length,0)
   console.log('✓ Application reports reflect current policy, stop, offline invalidation and reconnection.')
+}
+// An administrative release is a generation-specific marker. It must not
+// clear safety flags, override a later emergency, or act as a queue grant.
+{
+  const pauseId='voluntary_pause_001',instanceId=managedSettings.instanceId
+  const settings={...managedSettings,centralManagedSeen:true,autoRunManuallyPaused:true,
+    localPauseReason:{accountId:4,code:'operator_pause',pauseId}}
+  const queue=managedQueue(true,{jobs:[]})
+  const command={accountId:4,instanceId,pauseId,revision:12,expiresAt:Date.now()+120000}
+  const tick=async result=>{result.listeners.alarm({name:'autoflow-heartbeat'});for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))}
+  const network={stagedPolicy:queue.centralPolicy,autonomyRelease:command}
+  const result=await runConsumer(queue,network,settings)
+  await tick(result);await tick(result)
+  assert.equal(result.stored.releasedVoluntaryPause.pauseId,pauseId)
+  assert.equal(result.stored.autoRunManuallyPaused,true,'Never overwrite the original pause flag')
+  assert.equal(result.stored.autoRun,true)
+  assert.equal(result.createdTabs.length,0)
+  result.stored.localPauseReason={accountId:4,code:'emergency_pause',pauseId:'new_emergency_pause_001'}
+  result.stored.autoRun=false
+  await tick(result)
+  assert.equal(result.stored.autoRun,false)
+  assert.equal(result.stored.localPauseReason.code,'emergency_pause')
+  for(const invalid of [{...command,pauseId:'different_pause_001'},{...command,revision:11},{...command,expiresAt:Date.now()-1},{...command,accountId:99}]){
+    const blocked=await runConsumer(queue,{stagedPolicy:queue.centralPolicy,autonomyRelease:invalid},settings)
+    await tick(blocked);await tick(blocked)
+    assert.equal(blocked.stored.releasedVoluntaryPause,undefined)
+    assert.equal(blocked.stored.autoRun,false)
+  }
+  const unresolved=await runConsumer(queue,network,{...settings,pendingResults:{'21:old':{jobId:21,rejectedAt:1}}})
+  await tick(unresolved);await tick(unresolved)
+  assert.equal(unresolved.stored.releasedVoluntaryPause,undefined)
+  const emergency=await runConsumer(queue,network,{...settings,localPauseReason:{accountId:4,code:'emergency_pause',pauseId}})
+  await tick(emergency)
+  assert.equal(emergency.stored.releasedVoluntaryPause,undefined)
+  assert.equal(emergency.stored.autoRun,false)
+  const changed=await runConsumer(queue,{...network,onPresence:(stored,body)=>{
+    if(body.autonomyPause)stored.localPauseReason={accountId:4,code:'emergency_pause',pauseId:'new_emergency_pause_001'}
+  }},settings)
+  await tick(changed);await tick(changed)
+  assert.equal(changed.stored.releasedVoluntaryPause,undefined)
+  const restored=await runConsumer(queue,{stagedPolicy:queue.centralPolicy},{...settings,releasedVoluntaryPause:{accountId:4,instanceId,pauseId}})
+  assert.equal(restored.stored.autoRun,true,'Exact release persists after worker restart')
+  const stopped=await runConsumer(managedQueue(false,{jobs:[]}),network,settings)
+  await tick(stopped);await tick(stopped)
+  assert.equal(stopped.stored.autoRun,false,'Release is not a fresh queue grant')
+  console.log('✓ Voluntary release: exact generation, persisted marker, safety and evidence preservation, fresh policy required.')
 }
 console.log('✓ Managed consumer: central enable, disable, stale rejection, no fallback, pause preservation, supervised response and recovery.')
