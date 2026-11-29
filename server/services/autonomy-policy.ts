@@ -97,7 +97,7 @@ export function autonomyPolicyReport(db: DatabaseSync, org: number) {
     profiles: rows.slice(0,250).map(row => {
       const application=reportedApplication(db,org,row.id,p.revision)
       return { ...viewProfile(row,Boolean(p.enabled)), observed: observed.get(row.id) ?? null,
-        synchronization: stagedSynchronization(db,org,row.id,p.revision), application,
+        synchronization: { ...stagedSynchronization(db,org,row.id,p.revision), applied:application!==null }, application,
         acknowledgedRevision:application?.revision ?? null }
     }),
   }
