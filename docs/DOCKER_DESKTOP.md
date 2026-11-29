@@ -331,3 +331,58 @@ O monitor depende de sessao Windows ativa, Docker CLI e disco local.
 Nao monitora a partir de outra maquina, nao acorda o PC e nao envia
 alertas pelo Telegram nesta etapa. A tarefa e os probes reais ainda
 precisam de homologacao Windows; testes offline nao comprovam disponibilidade.
+
+
+## Etapa 5.3 — Recuperacao limitada da infraestrutura
+
+O monitor continua somente observacao por padrao. O parametro opcional
+-RecoverEngine autoriza solicitar a inicializacao do Docker Desktop
+quando o engine local esta indisponivel, o Desktop nao esta em execucao
+e o executavel padrao existe. Sao exigidas pelo menos tres observacoes
+consecutivas, abrangendo ao menos quatro minutos, com observacao atual
+de ate 30 segundos. Lacunas maiores que duas vezes o intervalo mais
+um minuto reiniciam a contagem. A cada tentativa, engine, processo e
+marcador de manutencao sao conferidos novamente.
+
+O journal local docker-recovery-attempts.json registra a reserva antes
+do Start-Process. Intervalo minimo de uma hora e no maximo tres reservas
+nas ultimas 24 horas. Um journal corrompido ou com horario futuro impede
+a recuperacao. Uma tentativa consumida nao significa Desktop saudavel;
+o monitor precisa comprovar recuperacao nas observacoes seguintes.
+Nao apagar o journal para contornar o limite.
+
+A recuperacao nao reinicia, cria, para ou remove containers. API
+indisponivel, container unhealthy, ausente ou inesperado exigem revisao
+manual, pois nao e possivel provar ausencia de uma publicacao em curso
+somente a partir do healthcheck. Containers parados permanecem parados.
+A politica restart unless-stopped do Docker continua responsavel pela
+retomada do container. O monitor e o inicializador de login agora usam
+o mesmo mutex de sessao.
+
+Para suspender a inicializacao automatica do Desktop pelos scripts
+AutoFlow durante manutencao, crie o marcador:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\AutoFlow" | Out-Null
+New-Item -ItemType File -Force "$env:LOCALAPPDATA\AutoFlow\docker-maintenance.flag" | Out-Null
+```
+
+Para voltar a permitir a politica previamente autorizada:
+
+```powershell
+Remove-Item -LiteralPath "$env:LOCALAPPDATA\AutoFlow\docker-maintenance.flag"
+```
+
+O marcador nao para o Desktop ou o container, nem interfere na opcao
+nativa de inicio automatico do Docker Desktop. Antes de fechar o Desktop
+deliberadamente, use o marcador ou desabilite a tarefa de recuperacao.
+A inicializacao de login e separada do orcamento das tentativas periodicas.
+A tarefa de monitoramento pode ser planejada com -PlanOnly -RecoverEngine;
+somente instalar com -RecoverEngine apos autorizacao e homologacao.
+O instalador nao sobrescreve uma tarefa anterior; revise-a antes de
+mudar o modo. O limite de execucao passa a dois minutos.
+
+Teste offline: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\docker-recovery.ps1
+Nenhum teste offline inicia Docker ou altera anuncios. A recuperacao
+real, a tarefa Windows e o comportamento apos reinicio ainda precisam
+ser homologados; este mecanismo nao garante operacao 24/7.
