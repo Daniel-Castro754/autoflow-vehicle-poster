@@ -1470,16 +1470,16 @@
       // before the transition; the preview alone never establishes success.
       resultMap.set('Câmbio', ['Câmbio', false, true])
       const locationReady = Boolean(resultMap.get('Localização')?.[1])
-      // If the location preflight prevents navigation, still inspect the
-      // transmission control without changing it. Do not invent a missing
-      // selector just because the beforeAdvance callback was never invoked.
-      if (!locationReady) await recheckTransmission()
       advanced = locationReady &&
         await advanceToGroups(repairFields, async () => {
           if (!verifyLocation()) return false
           await recheckTransmission()
           return true
         })
+      // Navigation may have been skipped or no Next button found. Inspect
+      // the current control without changing it; do not invent a missing
+      // selector merely because beforeAdvance was never invoked.
+      if (!advanced) await recheckTransmission()
       const locationBlocked = !advanced && !verifyLocation()
       if (locationBlocked &&
           !flowIssues.some(issue => issue.startsWith('Localização não confirmada')))
