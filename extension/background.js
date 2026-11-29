@@ -402,7 +402,7 @@ function scheduleConsumer(nextAt) {
 // any local pause, including ambiguous legacy pauses.
 async function applyManagedQueue(queue, original) {
   const state = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen',
-    'autoRunManuallyPaused','authNeeded','pendingJob','pendingResults','pendingPublishes','pendingPublish'])
+    'autoRunManuallyPaused','authNeeded','token','refreshToken','pendingJob','pendingResults','pendingPublishes','pendingPublish'])
   if (state.activeAccountId !== original.activeAccountId || state.instanceId !== original.instanceId)
     return { managed: true, authorization: null }
   const advertised = queue && Object.hasOwn(queue, 'centralPolicy')
@@ -417,7 +417,7 @@ async function applyManagedQueue(queue, original) {
   const allowed = isKnownPolicy(policy,original.activeAccountId) &&
     policy.enforcement === 'managed_guard' && policy.profile.desiredAutomaticConsumption === true &&
     queue.automation?.autoPublish === false && queue.automation?.autonomousMode === false &&
-    Array.isArray(queue.jobs) && !state.autoRunManuallyPaused && !state.authNeeded && !unresolved &&
+    Array.isArray(queue.jobs) && !state.autoRunManuallyPaused && !state.authNeeded && (state.token || state.refreshToken) && !unresolved &&
     typeof state.instanceId === 'string' && /^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId)
   // autoRun is an observed consumer setting, not a source of authorization.
   await chrome.storage.local.set({ autoRun: Boolean(allowed), autoRunManaged: true })
@@ -454,8 +454,8 @@ async function synchronizeAutonomousConsumption() {
   const central = await applyManagedQueue(queue,state)
   if (central.managed) return Boolean(central.authorization)
   // Re-read the user's choice after network I/O, including a changed profile.
-  const current = await chrome.storage.local.get(['activeAccountId','autoRun','autoRunManaged','autoRunManuallyPaused','authNeeded'])
-  if (current.activeAccountId !== state.activeAccountId || current.authNeeded || current.autoRunManuallyPaused) return false
+  const current = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen','autoRun','autoRunManaged','autoRunManuallyPaused','authNeeded'])
+  if (current.activeAccountId !== state.activeAccountId || current.instanceId !== state.instanceId || current.centralManagedSeen || current.authNeeded || current.autoRunManuallyPaused) return false
   if (queue?.automation?.autonomousMode === true) {
     if (!current.autoRun) {
       await chrome.storage.local.set({ autoRun: true, autoRunManaged: true })
@@ -625,8 +625,14 @@ async function consumeQueue() {
       }
       await chrome.storage.local.set({ pendingJob: prepared })
       reserved = true
-      if (central.managed && prepared.automation?.autoPublish !== false)
-        throw new Error('Resposta de reserva central sem garantia de preenchimento supervisionado.')
+      if (central.managed) {
+        if (prepared.automation?.autoPublish !== false)
+          throw new Error('Resposta de reserva central sem garantia de preenchimento supervisionado.')
+        const after = await chrome.storage.local.get(['activeAccountId','instanceId','autoRun','autoRunManuallyPaused','authNeeded','token','refreshToken'])
+        if (after.activeAccountId !== state.activeAccountId || after.instanceId !== state.instanceId || !after.autoRun ||
+            after.autoRunManuallyPaused || after.authNeeded || (!after.token && !after.refreshToken))
+          throw new Error('Autorização local mudou após a reserva; preserve o trabalho para revisão.')
+      }
       // The automatic consumer must also wait for an acknowledged dispatch.
       await sendManualFill(tab.id, prepared)
       await recordConsumerDecision(accountId, 'dispatch_confirmed', { jobId: currentJobId })
