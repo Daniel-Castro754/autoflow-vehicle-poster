@@ -2,7 +2,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $root=Join-Path $PSScriptRoot '..'
-foreach ($file in @('brave-startup-policy.ps1','start-brave-session.ps1','install-brave-startup-task.ps1')) {
+foreach ($file in @('brave-startup-policy.ps1','start-brave-session.ps1','install-brave-startup-task.ps1','install-brave-recovery-task.ps1')) {
     $tokens=$null; $errors=$null
     [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Join-Path $root 'scripts') $file),[ref]$tokens,[ref]$errors)
     if ($errors.Count -ne 0) { throw ('Sintaxe invalida: '+$file+' '+($errors -join '; ')) }
@@ -10,12 +10,38 @@ foreach ($file in @('brave-startup-policy.ps1','start-brave-session.ps1','instal
 . (Join-Path (Join-Path $root 'scripts') 'brave-startup-policy.ps1')
 $config='{"version":1,"organizationId":1,"profiles":[{"id":1,"name":"Alpha","directory":"Default","enabled":true},{"id":2,"name":"Beta","directory":"Profile 1","enabled":true},{"id":3,"name":"Gamma","directory":"Profile 2","enabled":false}]}' | ConvertFrom-Json
 $local='{"profile":{"info_cache":{"Default":{"name":"Alpha"},"Profile 1":{"name":"Beta"},"Profile 2":{"name":"Gamma"}}}}' | ConvertFrom-Json
-$snapshot='{"organizationCount":1,"organizationId":1,"accounts":[{"id":1,"browserProfile":"Alpha","platform":"facebook","status":"connected","paused":0,"active":0,"review":0},{"id":2,"browserProfile":"Beta","platform":"facebook","status":"connected","paused":0,"active":0,"review":2},{"id":3,"browserProfile":"Gamma","platform":"facebook","status":"connected","paused":0,"active":0,"review":0}]}' | ConvertFrom-Json
+$snapshot='{"organizationCount":1,"organizationId":1,"policy":{"managed":0,"enabled":0,"revision":1},"accounts":[{"id":1,"browserProfile":"Alpha","platform":"facebook","status":"connected","paused":0,"ownerActive":1,"mode":"supervised","active":0,"review":0},{"id":2,"browserProfile":"Beta","platform":"facebook","status":"connected","paused":0,"ownerActive":1,"mode":"supervised","active":0,"review":2},{"id":3,"browserProfile":"Gamma","platform":"facebook","status":"connected","paused":0,"ownerActive":1,"mode":"supervised","active":0,"review":0}]}' | ConvertFrom-Json
 function Assert-States($expected) {
     $actual=@(Get-AutoFlowBravePlan $config $local $snapshot | ForEach-Object {$_.state}) -join ','
     if ($actual -cne $expected) { throw ('Plano inesperado: '+$actual) }
 }
 Assert-States 'eligible,execution_or_review,disabled'
+$snapshot.policy.managed=1
+Assert-States 'central_disabled,execution_or_review,disabled'
+$snapshot.policy.enabled=1
+Assert-States 'eligible,execution_or_review,disabled'
+$snapshot.accounts[0].mode='disabled'
+Assert-States 'central_profile_disabled,execution_or_review,disabled'
+$snapshot.accounts[0].mode='supervised'
+$snapshot.accounts[0].ownerActive=0
+Assert-States 'central_profile_disabled,execution_or_review,disabled'
+$snapshot.accounts[0].ownerActive=1
+$snapshot.policy.managed=0
+$recovery=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery | ForEach-Object {$_.state}) -join ','
+if ($recovery -cne 'central_management_required,execution_or_review,disabled') { throw 'Recuperacao em modo legado aceita.' }
+$snapshot.policy.managed=1
+$recovery=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery | ForEach-Object {$_.state}) -join ','
+if ($recovery -cne 'eligible,execution_or_review,disabled') { throw 'Plano gerenciado incorreto.' }
+$snapshot.policy.managed=0
+$now=[DateTime]::UtcNow
+if ((Get-AutoFlowBraveRecoveryState $null $now) -cne 'eligible') { throw 'Primeira tentativa bloqueada.' }
+$prior=[pscustomobject]@{version=1;attemptAt=$now.AddMinutes(-3).ToString('o')}
+if ((Get-AutoFlowBraveRecoveryState $prior $now) -cne 'recovery_cooldown') { throw 'Cooldown ignorado.' }
+$prior.attemptAt=$now.AddMinutes(-21).ToString('o')
+if ((Get-AutoFlowBraveRecoveryState $prior $now) -cne 'eligible') { throw 'Cooldown nao expirou.' }
+$prior.attemptAt=$now.AddMinutes(1).ToString('o')
+if ((Get-AutoFlowBraveRecoveryState $prior $now) -cne 'recovery_state_invalid') { throw 'Timestamp futuro aceito.' }
+
 $snapshot.accounts[0].paused=1
 Assert-States 'server_paused,execution_or_review,disabled'
 $snapshot.accounts[0].paused=0; $snapshot.accounts[0].active=1
