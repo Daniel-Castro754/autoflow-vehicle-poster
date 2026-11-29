@@ -11,6 +11,21 @@ import { initializeBaseSchema } from '../server/database/schema.ts'
 import { applyMigrations } from '../server/database/migrations.ts'
 import assert from 'node:assert/strict'
 
+// Test-only rollback of migration 39 to construct genuine older fixtures.
+// Drop triggers before their referenced tables. Never use this on live data.
+function removeAutonomySchema(db) {
+  db.exec(`
+    DROP TRIGGER invalidate_autonomy_profile_identity;
+    DROP TRIGGER autonomy_profile_added;
+    DROP TRIGGER autonomy_profile_removed;
+    DROP TRIGGER autonomy_organization_added;
+    DROP TABLE autonomy_policy_audit;
+    DROP TABLE autonomy_profile_policies;
+    DROP TABLE autonomy_policies;
+    DELETE FROM schema_migrations WHERE version=39;
+  `)
+}
+
 // Upgrading main must preserve its checkpoint. Upgrading PR schema v5 must keep
 // the checksums of migrations already applied and add only the new migration.
 for (const legacy of [true, false]) {
@@ -24,6 +39,7 @@ for (const legacy of [true, false]) {
       INSERT INTO publication_jobs(id,organization_id,vehicle_id,publish_attempt_at) VALUES(1,1,1,'2026-09-20 12:00:00');`)
   } else {
     applyMigrations(migrationDb)
+    removeAutonomySchema(migrationDb)
     migrationDb.exec(
       'DELETE FROM schema_migrations WHERE version>=6; ALTER TABLE publication_jobs DROP COLUMN publish_attempt_at;',
     )
@@ -35,7 +51,7 @@ for (const legacy of [true, false]) {
   applyMigrations(migrationDb)
   // Keep the expected schema explicit: missing or unexpected migrations must fail.
   const versions = migrationDb.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-  assert.deepEqual(versions.map(row => row.version), Array.from({ length: 38 }, (_, i) => i + 1))
+  assert.deepEqual(versions.map(row => row.version), Array.from({ length: 39 }, (_, i) => i + 1))
   const consumerColumn = migrationDb.prepare('PRAGMA table_info(social_accounts)').all()
     .find(column => column.name === 'last_consumer_auto_run')
   assert.equal(consumerColumn?.type, 'INTEGER')
@@ -64,6 +80,7 @@ for (const legacy of [true, false]) {
   try {
     initializeBaseSchema(db)
     applyMigrations(db)
+    removeAutonomySchema(db)
     db.exec(`
       DELETE FROM schema_migrations WHERE version>=29;
       DROP TABLE commander_action_requests;
@@ -93,7 +110,7 @@ for (const legacy of [true, false]) {
     db.exec('UPDATE social_accounts SET last_consumer_auto_run=0 WHERE id=1')
     applyMigrations(db)
     assert.equal(db.prepare('SELECT last_consumer_auto_run value FROM social_accounts WHERE id=1').get().value,0)
-    assert.equal(db.prepare('SELECT COUNT(*) count FROM schema_migrations').get().count,38)
+    assert.equal(db.prepare('SELECT COUNT(*) count FROM schema_migrations').get().count,39)
   } finally {
     db.close()
   }
@@ -104,6 +121,7 @@ for (const legacy of [true, false]) {
   const db=new DatabaseSync(':memory:')
   try{
     initializeBaseSchema(db);applyMigrations(db)
+    removeAutonomySchema(db)
     db.exec("DELETE FROM schema_migrations WHERE version>=30; DROP TABLE commander_action_requests; DROP TABLE commander_permission_audit; DROP TABLE commander_permission_policy; DROP TABLE commander_memory; DROP TABLE commander_diagnostic_history; DROP TABLE commander_diagnostic_settings; DROP TABLE commander_ai_usage; DROP TABLE telegram_commander; ALTER TABLE organization_settings DROP COLUMN deepseek_api_key; DROP TABLE telegram_monitor_delivery; DROP TABLE telegram_monitor_profiles; DROP TABLE telegram_monitor_settings; DROP TABLE consumer_history; DROP TABLE consumer_presence_checkpoint; INSERT INTO organizations(id,name) VALUES(1,'Keep me')")
     const prior=db.prepare('SELECT version,checksum FROM schema_migrations ORDER BY version').all()
     applyMigrations(db);applyMigrations(db)
@@ -111,6 +129,43 @@ for (const legacy of [true, false]) {
     assert.equal(db.prepare('SELECT name FROM organizations WHERE id=1').get().name,'Keep me')
     assert.equal(db.prepare('SELECT COUNT(*) n FROM consumer_history').get().n,0)
   }finally{db.close()}
+}
+
+// Upgrade 38 -> 39: pre-existing profiles, pause, publication evidence and
+// settings must survive. The new policy starts disabled and remains staged.
+{
+  const db = new DatabaseSync(':memory:')
+  try {
+    initializeBaseSchema(db)
+    applyMigrations(db)
+    removeAutonomySchema(db)
+    db.exec(`
+      INSERT INTO organizations(id,name) VALUES(1,'Existing');
+      INSERT INTO users(id,organization_id,name,email,password_hash)
+        VALUES(1,1,'Owner','owner@example.local','fixture');
+      INSERT INTO organization_settings(organization_id,auto_advance,auto_publish,autopilot_enabled)
+        VALUES(1,1,1,1);
+      INSERT INTO social_accounts(id,organization_id,user_id,label,browser_profile,automation_paused,last_consumer_auto_run)
+        VALUES(1,1,1,'Existing','Default',1,0);
+      INSERT INTO vehicles(id,organization_id,year,make,model) VALUES(1,1,2023,'Toyota','Corolla');
+      INSERT INTO publication_jobs(id,organization_id,vehicle_id,social_account_id,status,publish_attempt_at)
+        VALUES(1,1,1,1,'awaiting_confirmation','2026-09-20 12:00:00');
+    `)
+    const prior = db.prepare('SELECT version,checksum FROM schema_migrations ORDER BY version').all()
+    assert.equal(prior.length,38)
+    const snapshot = () => ['organization_settings','social_accounts','publication_jobs'].map(table =>
+      db.prepare('SELECT * FROM '+table+' WHERE organization_id=1 ORDER BY rowid').all())
+    const before = snapshot()
+    applyMigrations(db)
+    applyMigrations(db)
+    assert.deepEqual(snapshot(),before)
+    assert.deepEqual(db.prepare('SELECT version,checksum FROM schema_migrations WHERE version<=38 ORDER BY version').all(),prior)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM schema_migrations').get().n,39)
+    assert.equal(db.prepare('SELECT enabled FROM autonomy_policies WHERE organization_id=1').get().enabled,0)
+    assert.equal(db.prepare('SELECT revision FROM autonomy_policies WHERE organization_id=1').get().revision,0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_profile_policies').get().n,0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_policy_audit').get().n,0)
+  } finally { db.close() }
 }
 
 const port = await pickFreePort()
