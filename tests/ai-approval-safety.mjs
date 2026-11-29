@@ -39,28 +39,72 @@ try {
       }),
     })
 
-  await assert.rejects(anon('/ai/query-tools'),e=>e.status===401)
-  const catalog=await api('/ai/query-tools')
+  await assert.rejects(anon('/ai/query-tools'), (e) => e.status === 401)
+  const catalog = await api('/ai/query-tools')
   // Explicit public read-only allowlist, including the four supervision
   // tools added since the original 13-tool contract. Do not derive the
   // expected names from the implementation under test.
-  const expectedTools=[
-    'resumo_operacional','diagnosticar_operacao','identificar_gargalos','recomendar_acoes',
-    'listar_veiculos','consultar_veiculo','listar_publicacoes','diagnosticar_trabalho',
-    'listar_perfis','historico_operacional','historico_consumidor','consultar_configuracoes',
-    'listar_grupos','listar_anuncios','historico_diagnosticos','historico_decisoes','historico_ia',
+  const expectedTools = [
+    'resumo_operacional',
+    'diagnosticar_operacao',
+    'identificar_gargalos',
+    'recomendar_acoes',
+    'listar_veiculos',
+    'consultar_veiculo',
+    'listar_publicacoes',
+    'diagnosticar_trabalho',
+    'listar_perfis',
+    'historico_operacional',
+    'historico_consumidor',
+    'consultar_configuracoes',
+    'listar_grupos',
+    'listar_anuncios',
+    'historico_diagnosticos',
+    'historico_decisoes',
+    'historico_ia',
   ]
-  assert.deepEqual(catalog.tools.map(t=>t.name).sort(),expectedTools.sort())
-  assert(catalog.tools.every(t=>t.readOnly===true&&t.parameters.additionalProperties===false))
-  for(const tool of ['diagnosticar_operacao','identificar_gargalos','recomendar_acoes','historico_decisoes']){
-    const query=await api('/ai/query-tools/run',{method:'POST',body:JSON.stringify({tool,arguments:{}})})
-    assert.equal(query.readOnly,true)
-    await assert.rejects(api('/ai/query-tools/run',{method:'POST',body:JSON.stringify({tool,arguments:{execute:true}})}),e=>e.status===400)
+  assert.deepEqual(catalog.tools.map((t) => t.name).sort(), expectedTools.sort())
+  assert(
+    catalog.tools.every((t) => t.readOnly === true && t.parameters.additionalProperties === false),
+  )
+  for (const tool of [
+    'diagnosticar_operacao',
+    'identificar_gargalos',
+    'recomendar_acoes',
+    'historico_decisoes',
+  ]) {
+    const query = await api('/ai/query-tools/run', {
+      method: 'POST',
+      body: JSON.stringify({ tool, arguments: {} }),
+    })
+    assert.equal(query.readOnly, true)
+    await assert.rejects(
+      api('/ai/query-tools/run', {
+        method: 'POST',
+        body: JSON.stringify({ tool, arguments: { execute: true } }),
+      }),
+      (e) => e.status === 400,
+    )
   }
-  await assert.rejects(api('/ai/query-tools/run',{method:'POST',body:JSON.stringify({tool:'executar_sql',arguments:{}})}),e=>e.status===400)
-  const summary=await api('/ai/query-tools/run',{method:'POST',body:JSON.stringify({tool:'resumo_operacional',arguments:{}})})
-  assert.equal(summary.readOnly,true)
-  await assert.rejects(api('/ai/query-tools/run',{method:'POST',body:JSON.stringify({tool:'resumo_operacional',arguments:{organizationId:2}})}),e=>e.status===400)
+  await assert.rejects(
+    api('/ai/query-tools/run', {
+      method: 'POST',
+      body: JSON.stringify({ tool: 'executar_sql', arguments: {} }),
+    }),
+    (e) => e.status === 400,
+  )
+  const summary = await api('/ai/query-tools/run', {
+    method: 'POST',
+    body: JSON.stringify({ tool: 'resumo_operacional', arguments: {} }),
+  })
+  assert.equal(summary.readOnly, true)
+  await assert.rejects(
+    api('/ai/query-tools/run', {
+      method: 'POST',
+      body: JSON.stringify({ tool: 'resumo_operacional', arguments: { organizationId: 2 } }),
+    }),
+    (e) => e.status === 400,
+  )
   const first = await createVehicle('Corolla')
   const second = await createVehicle('Yaris')
   const current = (id) =>

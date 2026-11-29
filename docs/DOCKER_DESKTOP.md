@@ -215,7 +215,6 @@ em um gerenciador de senhas, fora do GitHub.
   verificação de integridade consulta `/api/health/ready`. O Docker não
   reinicia um processo apenas porque o healthcheck ficou unhealthy.
 
-
 ## Etapa 5.1 — Inicializacao opcional no login do Windows
 
 O Compose ja utiliza restart: unless-stopped. A tarefa opcional de login
@@ -277,7 +276,6 @@ executavel exigem ajuste ou o inicio nativo do Docker Desktop. O teste
 offline valida sintaxe e classificacao de estados, nao comprova a
 execucao real da tarefa, reinicio do Windows ou disponibilidade 24/7.
 
-
 ## Etapa 5.2 — Monitor externo de infraestrutura
 
 O monitor consulta o contexto local desktop-linux, a identidade e o healthcheck
@@ -331,7 +329,6 @@ O monitor depende de sessao Windows ativa, Docker CLI e disco local.
 Nao monitora a partir de outra maquina, nao acorda o PC e nao envia
 alertas pelo Telegram nesta etapa. A tarefa e os probes reais ainda
 precisam de homologacao Windows; testes offline nao comprovam disponibilidade.
-
 
 ## Etapa 5.3 — Recuperacao limitada da infraestrutura
 
@@ -398,7 +395,6 @@ recuperacao. Falha na reserva continua impedindo o inicio do Desktop.
 Os testes offline exercitam criacao e duas substituicoes consecutivas
 com a mesma rotina usada em producao.
 
-
 ## Etapa 5.4 — Supervisao e reconexao dos perfis Brave
 
 A extensao ja possui alarmes periodicos, recuperacao ao iniciar o Brave,
@@ -433,7 +429,6 @@ revisao e falha simulada de recuperacao. A homologacao com os perfis reais
 exige atualizar a instalacao principal, recarregar a extensao em cada
 perfil sem trabalho ativo e verificar a comunicacao; nao foi realizada.
 
-
 ## Etapa 5.5 — Relatorio operacional pelo Telegram
 
 O comando existente /supervisao e o resumo diario opcional das 21:30
@@ -454,6 +449,7 @@ mais antiga que duas vezes o intervalo mais um minuto e indicada como
 vencida. A observacao nao e prova de disponibilidade continua.
 
 Para habilitar na instalacao principal, apos a homologacao:
+
 1. Confirme o ID da organizacao autorizada e configure
    AUTOFLOW_INFRA_REPORT_ORG_ID no .env com esse ID (nao assumir 1).
    Recrie o container para carregar a configuracao em janela segura.
@@ -482,7 +478,6 @@ nao deduz a causa da falha. Testes offline nao enviam Telegram real.
 
 Testes: npm run test:infrastructure-report, npm run test:telegram-commander,
 npm run test:telegram-monitor e os testes PowerShell da etapa 5.
-
 
 ## Etapa 5.6 — Backup online verificado
 

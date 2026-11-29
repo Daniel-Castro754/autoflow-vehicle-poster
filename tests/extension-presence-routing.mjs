@@ -75,13 +75,15 @@ try {
   assert.equal(findBestAccountForVehicle(db, owner.org, 12345)?.id, accountId)
 
   // Persist the last explicit consumer signal without treating it as fresh.
-  for (const autoRun of [true,false,undefined]) {
+  for (const autoRun of [true, false, undefined]) {
     await api('/extension/presence', {
       method: 'POST',
       body: JSON.stringify({ accountId, autoRun }),
     })
-    const persisted = db.prepare('SELECT last_consumer_auto_run value FROM social_accounts WHERE id=?').get(accountId)
-    assert.equal(persisted.value, autoRun===undefined?null:Number(autoRun))
+    const persisted = db
+      .prepare('SELECT last_consumer_auto_run value FROM social_accounts WHERE id=?')
+      .get(accountId)
+    assert.equal(persisted.value, autoRun === undefined ? null : Number(autoRun))
   }
 
   // A paused profile may report liveness but must remain unavailable for scheduling.
@@ -100,41 +102,63 @@ try {
 
   // New extensions negotiate a staged policy through the existing heartbeat,
   // including while paused. Old clients retain the exact response contract.
-  const policy=await api('/operations/autonomy')
-  const observation=(receivedRevision,localPause='operator_pause')=>({
-    protocol:1,instanceId:'test-instance',receivedRevision,localPause,
+  const policy = await api('/operations/autonomy')
+  const observation = (receivedRevision, localPause = 'operator_pause') => ({
+    protocol: 1,
+    instanceId: 'test-instance',
+    receivedRevision,
+    localPause,
   })
-  const heartbeat=(autonomySync,id=accountId)=>api('/extension/presence',{
-    method:'POST',body:JSON.stringify({accountId:id,autoRun:false,autonomySync}),
-  })
-  const readSync=async()=> (await api('/operations/autonomy')).profiles.find(p=>p.accountId===accountId).synchronization
-  const first=await heartbeat(observation(null))
-  assert.equal(first.autonomyPolicy.enforcement,'staged_only')
-  assert.equal(first.autonomyPolicy.revision,policy.revision)
-  assert.equal(first.autonomyPolicy.profile.accountId,accountId)
-  assert.equal((await readSync()).state,'awaiting_revision')
+  const heartbeat = (autonomySync, id = accountId) =>
+    api('/extension/presence', {
+      method: 'POST',
+      body: JSON.stringify({ accountId: id, autoRun: false, autonomySync }),
+    })
+  const readSync = async () =>
+    (await api('/operations/autonomy')).profiles.find((p) => p.accountId === accountId)
+      .synchronization
+  const first = await heartbeat(observation(null))
+  assert.equal(first.autonomyPolicy.enforcement, 'staged_only')
+  assert.equal(first.autonomyPolicy.revision, policy.revision)
+  assert.equal(first.autonomyPolicy.profile.accountId, accountId)
+  assert.equal((await readSync()).state, 'awaiting_revision')
   await heartbeat(observation(policy.revision))
-  const received=await readSync()
-  assert.equal(received.state,'received')
-  assert.equal(received.localPause,'operator_pause')
-  assert.equal(received.applied,false)
-  assert(!Object.hasOwn(received,'instanceId'))
-  assert.equal((await api('/operations/autonomy')).profiles.find(p=>p.accountId===accountId).acknowledgedRevision,null)
-  await fail(()=>heartbeat(observation(policy.revision),foreignAccount),403)
-  const updated=await api('/operations/autonomy',{method:'PATCH',body:JSON.stringify({
-    expectedRevision:policy.revision,enabled:true,profiles:[{accountId,mode:'supervised'}],
-  })})
-  assert.equal((await readSync()).state,'awaiting_revision')
-  await heartbeat(observation(updated.revision,'result_conflict'))
-  assert.equal((await readSync()).localPause,'result_conflict')
-  assert.equal(db.prepare('SELECT automation_paused FROM social_accounts WHERE id=?').get(accountId).automation_paused,1)
-  assert.deepEqual(await heartbeat(observation(updated.revision+1)),{ok:true})
-  assert.equal((await readSync()).state,'not_reported')
-  assert.deepEqual(await heartbeat({...observation(updated.revision),secret:'never-store'}),{ok:true})
-  assert.equal((await readSync()).state,'not_reported')
+  const received = await readSync()
+  assert.equal(received.state, 'received')
+  assert.equal(received.localPause, 'operator_pause')
+  assert.equal(received.applied, false)
+  assert(!Object.hasOwn(received, 'instanceId'))
+  assert.equal(
+    (await api('/operations/autonomy')).profiles.find((p) => p.accountId === accountId)
+      .acknowledgedRevision,
+    null,
+  )
+  await fail(() => heartbeat(observation(policy.revision), foreignAccount), 403)
+  const updated = await api('/operations/autonomy', {
+    method: 'PATCH',
+    body: JSON.stringify({
+      expectedRevision: policy.revision,
+      enabled: true,
+      profiles: [{ accountId, mode: 'supervised' }],
+    }),
+  })
+  assert.equal((await readSync()).state, 'awaiting_revision')
+  await heartbeat(observation(updated.revision, 'result_conflict'))
+  assert.equal((await readSync()).localPause, 'result_conflict')
+  assert.equal(
+    db.prepare('SELECT automation_paused FROM social_accounts WHERE id=?').get(accountId)
+      .automation_paused,
+    1,
+  )
+  assert.deepEqual(await heartbeat(observation(updated.revision + 1)), { ok: true })
+  assert.equal((await readSync()).state, 'not_reported')
+  assert.deepEqual(await heartbeat({ ...observation(updated.revision), secret: 'never-store' }), {
+    ok: true,
+  })
+  assert.equal((await readSync()).state, 'not_reported')
   await heartbeat(observation(updated.revision))
-  assert.deepEqual(await presence(accountId),{ok:true})
-  assert.equal((await readSync()).state,'not_reported')
+  assert.deepEqual(await presence(accountId), { ok: true })
+  assert.equal((await readSync()).state, 'not_reported')
 
   const background = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8')
   assert.match(background, /async function reportExtensionPresence\([^)]*\)/)

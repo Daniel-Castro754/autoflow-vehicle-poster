@@ -13,11 +13,15 @@ async function runConsumer(queue, network = {}, settings = {}) {
     activeAccountId: 4,
     token: 'extension-token',
     instanceId: settings.instanceId ?? 'worker-1',
-    ...(settings.centralManagedSeen ? {centralManagedSeen:true} : {}),
-    ...(settings.pendingResults ? {pendingResults:settings.pendingResults} : {}),
+    ...(settings.centralManagedSeen ? { centralManagedSeen: true } : {}),
+    ...(settings.pendingResults ? { pendingResults: settings.pendingResults } : {}),
     ...(settings.localPauseReason ? { localPauseReason: settings.localPauseReason } : {}),
-    ...(settings.releasedVoluntaryPause ? {releasedVoluntaryPause:settings.releasedVoluntaryPause}:{}),
-    ...(settings.releasedEmergencyPause ? {releasedEmergencyPause:settings.releasedEmergencyPause}:{}),
+    ...(settings.releasedVoluntaryPause
+      ? { releasedVoluntaryPause: settings.releasedVoluntaryPause }
+      : {}),
+    ...(settings.releasedEmergencyPause
+      ? { releasedEmergencyPause: settings.releasedEmergencyPause }
+      : {}),
   }
   const requests = []
   const createdTabs = []
@@ -122,20 +126,38 @@ async function runConsumer(queue, network = {}, settings = {}) {
       network.onQueue?.(stored)
       if (network.queueOffline) throw new Error('offline')
       if (network.queueStatus && network.queueStatus !== 200) {
-        return { ok: false, status: network.queueStatus, json: async () => ({ error: 'unavailable' }) }
+        return {
+          ok: false,
+          status: network.queueStatus,
+          json: async () => ({ error: 'unavailable' }),
+        }
       }
       return { ok: true, status: 200, json: async () => queue }
     }
     if (String(url).includes('/extension/presence')) {
-      const body=JSON.parse(options.body)
-      network.onPresence?.(stored,body)
-      return { ok: true, status: 200, json: async () => ({ ok: true, autonomyPolicy: network.stagedPolicy,
-        ...(body.autonomyPause&&network.autonomyRelease?{autonomyRelease:network.autonomyRelease}:{}) }) }
+      const body = JSON.parse(options.body)
+      network.onPresence?.(stored, body)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          autonomyPolicy: network.stagedPolicy,
+          ...(body.autonomyPause && network.autonomyRelease
+            ? { autonomyRelease: network.autonomyRelease }
+            : {}),
+        }),
+      }
     }
     if (String(url).includes('/prepare')) {
-      const body=JSON.parse(options.body)
+      const body = JSON.parse(options.body)
       network.onPrepare?.(stored)
-      if(network.prepareStatus===409) return {ok:false,status:409,json:async()=>({error:'Política alterada',centralBlock:'revision_required'})}
+      if (network.prepareStatus === 409)
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ error: 'Política alterada', centralBlock: 'revision_required' }),
+        }
       return {
         ok: true,
         status: 200,
@@ -145,8 +167,20 @@ async function runConsumer(queue, network = {}, settings = {}) {
           tabId: 1,
           document: '/marketplace/create/vehicle',
           documentId: 'document-22',
-          ...(body.centralAuthorization ? {automation:{autoPublish:network.unsafeManagedResponse===true},
-            ...(network.missingManagedReservation ? {} : {centralReservation:{protocol:2,revision:body.centralAuthorization.revision,mode:'supervised'}})} : {}),
+          ...(body.centralAuthorization
+            ? {
+                automation: { autoPublish: network.unsafeManagedResponse === true },
+                ...(network.missingManagedReservation
+                  ? {}
+                  : {
+                      centralReservation: {
+                        protocol: 2,
+                        revision: body.centralAuthorization.revision,
+                        mode: 'supervised',
+                      },
+                    }),
+              }
+            : {}),
         }),
       }
     }
@@ -156,12 +190,26 @@ async function runConsumer(queue, network = {}, settings = {}) {
     if (String(url).includes('/fill-result')) {
       const outcome = network.fillResults?.shift()
       if (outcome instanceof Error) throw outcome
-      if(outcome===409)return {ok:false,status:409,json:async()=>({error:'Conflito',conflictCode:'lease_expired',conflictId:71})}
+      if (outcome === 409)
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ error: 'Conflito', conflictCode: 'lease_expired', conflictId: 71 }),
+        }
       return { ok: true, status: 200, json: async () => ({ ok: true, status: 'completed' }) }
     }
-    if(String(url).includes('/extension/conflicts/status')){
-      const body=JSON.parse(options.body)
-      return {ok:true,status:200,json:async()=>({conflictId:body.conflictId,jobId:body.jobId,resolved:network.conflictResolved===true,outcome:network.conflictResolved?'published':null})}
+    if (String(url).includes('/extension/conflicts/status')) {
+      const body = JSON.parse(options.body)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          conflictId: body.conflictId,
+          jobId: body.jobId,
+          resolved: network.conflictResolved === true,
+          outcome: network.conflictResolved ? 'published' : null,
+        }),
+      }
     }
     if (String(url).includes('/publish-check')) {
       const status = network.publishStatus || 200
@@ -249,7 +297,11 @@ async function runConsumer(queue, network = {}, settings = {}) {
   )
   assert.equal(failed.stored.autoRun, false, 'The consumer must pause after a rejected dispatch')
   assert.equal(failed.stored.pendingJob?.jobId, 22, 'A reserved job must not be discarded')
-  assert.equal(failed.stored.autoRunManuallyPaused, true, 'Dispatch failure requires explicit resume')
+  assert.equal(
+    failed.stored.autoRunManuallyPaused,
+    true,
+    'Dispatch failure requires explicit resume',
+  )
   assert.match(failed.stored.lastManualLaunchError?.message || '', /Content script unavailable/)
 }
 
@@ -332,27 +384,34 @@ async function runConsumer(queue, network = {}, settings = {}) {
   assert.equal(blocked.stored.autoRunManuallyPaused, true)
 }
 {
-  const queue = { automation: { autonomousMode: true }, jobs: [{jobId:22,jobStatus:'pending'}] }
-  const blocked = await runConsumer(queue, { marketplaceReady:false, marketplaceBlocked:true })
+  const queue = {
+    automation: { autonomousMode: true },
+    jobs: [{ jobId: 22, jobStatus: 'pending' }],
+  }
+  const blocked = await runConsumer(queue, { marketplaceReady: false, marketplaceBlocked: true })
   blocked.listeners.startup()
-  blocked.listeners.alarm({ name:'autoflow-heartbeat' })
-  for(let i=0;i<30;i++) await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(blocked.stored.autoRun,false,'Startup and alarm cannot override login/challenge pause')
-  assert.equal(blocked.createdTabs.length,1)
-  assert.equal(blocked.requests.filter(r=>r.url.includes('/prepare')).length,0)
+  blocked.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(
+    blocked.stored.autoRun,
+    false,
+    'Startup and alarm cannot override login/challenge pause',
+  )
+  assert.equal(blocked.createdTabs.length, 1)
+  assert.equal(blocked.requests.filter((r) => r.url.includes('/prepare')).length, 0)
 }
 {
-  const network = {queueOffline:true}
-  const result = await runConsumer({ jobs:[{jobId:22,jobStatus:'pending'}] }, network)
-  assert.equal(result.stored.autoRun,true,'Network outage must not set a permanent pause')
-  assert.equal(result.createdTabs.length,0)
-  network.queueOffline=false
+  const network = { queueOffline: true }
+  const result = await runConsumer({ jobs: [{ jobId: 22, jobStatus: 'pending' }] }, network)
+  assert.equal(result.stored.autoRun, true, 'Network outage must not set a permanent pause')
+  assert.equal(result.createdTabs.length, 0)
+  network.queueOffline = false
   result.listeners.startup()
-  result.listeners.alarm({ name:'autoflow-heartbeat' })
-  for(let i=0;i<40;i++) await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(result.createdTabs.length,1,'Overlapping startup/alarm recover only once')
-  assert.equal(result.requests.filter(r=>r.url.includes('/prepare')).length,1)
-  assert.equal(result.requests.filter(r=>r.url.includes('/heartbeat')).length,0)
+  result.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 40; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(result.createdTabs.length, 1, 'Overlapping startup/alarm recover only once')
+  assert.equal(result.requests.filter((r) => r.url.includes('/prepare')).length, 1)
+  assert.equal(result.requests.filter((r) => r.url.includes('/heartbeat')).length, 0)
 }
 
 {
@@ -370,10 +429,15 @@ async function runConsumer(queue, network = {}, settings = {}) {
   network.queueOffline = false
   recovered.listeners.alarm({ name: 'autoflow-heartbeat' })
   for (let i = 0; i < 40; i++) await new Promise((resolve) => setImmediate(resolve))
-  const reports = () => recovered.requests
-    .filter((request) => request.url.includes('/extension/presence'))
-    .map((request) => JSON.parse(request.options.body))
-  assert.equal(reports().at(-1).diagnostic.code, 'queue_empty', 'Recovery reports its current decision in the same alarm')
+  const reports = () =>
+    recovered.requests
+      .filter((request) => request.url.includes('/extension/presence'))
+      .map((request) => JSON.parse(request.options.body))
+  assert.equal(
+    reports().at(-1).diagnostic.code,
+    'queue_empty',
+    'Recovery reports its current decision in the same alarm',
+  )
   assert.equal(recovered.stored.autoRun, true)
   assert.equal(recovered.createdTabs.length, 0)
   const before = reports().length
@@ -386,7 +450,11 @@ async function runConsumer(queue, network = {}, settings = {}) {
   const unavailable = await runConsumer({ jobs: [] }, network)
   const diagnostic = unavailable.stored.consumerDiagnostics.at(-1)
   assert.equal(diagnostic.code, 'queue_http_error')
-  assert.equal(diagnostic.httpStatus, 503, 'Specific HTTP errors are not overwritten by a generic error')
+  assert.equal(
+    diagnostic.httpStatus,
+    503,
+    'Specific HTTP errors are not overwritten by a generic error',
+  )
   assert.equal(unavailable.stored.autoRun, true)
   assert.equal(unavailable.createdTabs.length, 0)
 }
@@ -412,7 +480,11 @@ async function runConsumer(queue, network = {}, settings = {}) {
 {
   const queue = { jobs: [{ jobId: 22, jobStatus: 'pending' }] }
   const incomplete = await runConsumer(queue, {}, { autoRunManaged: true })
-  assert.equal(incomplete.stored.autoRun, true, 'Incomplete data cannot permanently pause the consumer')
+  assert.equal(
+    incomplete.stored.autoRun,
+    true,
+    'Incomplete data cannot permanently pause the consumer',
+  )
   assert.equal(incomplete.stored.autoRunManaged, true)
   assert.equal(incomplete.createdTabs.length, 0, 'Missing authorization cannot dispatch')
   queue.automation = { autonomousMode: true }
@@ -424,13 +496,22 @@ async function runConsumer(queue, network = {}, settings = {}) {
 {
   const changed = await runConsumer(
     { jobs: [{ jobId: 22, jobStatus: 'pending' }] },
-    { onQueue: (stored) => { stored.activeAccountId = 9 } },
+    {
+      onQueue: (stored) => {
+        stored.activeAccountId = 9
+      },
+    },
   )
   assert.equal(changed.createdTabs.length, 0, 'Profile changed during queue read')
   assert.equal(changed.requests.filter((r) => r.url.includes('/prepare')).length, 0)
   const paused = await runConsumer(
     { jobs: [{ jobId: 22, jobStatus: 'pending' }] },
-    { onQueue: (stored) => { stored.autoRun = false; stored.autoRunManuallyPaused = true } },
+    {
+      onQueue: (stored) => {
+        stored.autoRun = false
+        stored.autoRunManuallyPaused = true
+      },
+    },
   )
   assert.equal(paused.createdTabs.length, 0, 'Manual pause during queue read')
   assert.equal(paused.requests.filter((r) => r.url.includes('/prepare')).length, 0)
@@ -568,268 +649,456 @@ console.log('✓ Fechamento de aba preserva evidências e resultados; alarme ún
 }
 
 {
-  const queue={automation:{autonomousMode:true},jobs:[{jobId:22,jobStatus:'pending'}]}
-  const network={fillResults:[409],conflictResolved:false}
-  const result=await runConsumer(queue,network)
-  const job=result.stored.pendingJob
-  result.stored.pendingPublishes={22:{...job,report:{publishAttempted:true}}}
-  const response=await new Promise(resolve=>result.listeners.message({
-    type:'AUTOFLOW_FILL_RESULT',jobId:22,document:job.document,report:{published:true,publishAttempted:true},
-  },{tab:{id:job.tabId},frameId:0,url:'https://www.facebook.com'+job.document,documentId:job.documentId},resolve))
-  assert.equal(response.ok,false)
-  const conflict=result.stored.pendingResults['22:lease-22']
+  const queue = {
+    automation: { autonomousMode: true },
+    jobs: [{ jobId: 22, jobStatus: 'pending' }],
+  }
+  const network = { fillResults: [409], conflictResolved: false }
+  const result = await runConsumer(queue, network)
+  const job = result.stored.pendingJob
+  result.stored.pendingPublishes = { 22: { ...job, report: { publishAttempted: true } } }
+  const response = await new Promise((resolve) =>
+    result.listeners.message(
+      {
+        type: 'AUTOFLOW_FILL_RESULT',
+        jobId: 22,
+        document: job.document,
+        report: { published: true, publishAttempted: true },
+      },
+      {
+        tab: { id: job.tabId },
+        frameId: 0,
+        url: 'https://www.facebook.com' + job.document,
+        documentId: job.documentId,
+      },
+      resolve,
+    ),
+  )
+  assert.equal(response.ok, false)
+  const conflict = result.stored.pendingResults['22:lease-22']
   assert(conflict.rejectedAt)
-  assert.equal(conflict.conflictCode,'lease_expired')
-  assert.equal(conflict.payload.published,true)
+  assert.equal(conflict.conflictCode, 'lease_expired')
+  assert.equal(conflict.payload.published, true)
   assert(result.stored.pendingPublishes[22])
-  assert.equal(result.stored.autoRun,false)
-  assert.equal(result.stored.autoRunManuallyPaused,true)
-  conflict.lastAttemptAt=0
+  assert.equal(result.stored.autoRun, false)
+  assert.equal(result.stored.autoRunManuallyPaused, true)
+  conflict.lastAttemptAt = 0
   result.listeners.startup()
-  result.listeners.alarm({name:'autoflow-heartbeat'})
-  for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(result.requests.filter(r=>r.url.includes('/fill-result')).length,1)
-  assert.equal(result.createdTabs.length,1)
-  result.stored.autoRun=true
-  result.stored.autoRunManuallyPaused=false
-  await new Promise(resolve=>result.listeners.message({type:'AUTOFLOW_RUN_QUEUE'},{},resolve))
-  assert.equal(result.createdTabs.length,1,'Explicit consumer resume cannot replay quarantined job')
+  result.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 40; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(result.requests.filter((r) => r.url.includes('/fill-result')).length, 1)
+  assert.equal(result.createdTabs.length, 1)
+  result.stored.autoRun = true
+  result.stored.autoRunManuallyPaused = false
+  await new Promise((resolve) =>
+    result.listeners.message({ type: 'AUTOFLOW_RUN_QUEUE' }, {}, resolve),
+  )
+  assert.equal(
+    result.createdTabs.length,
+    1,
+    'Explicit consumer resume cannot replay quarantined job',
+  )
   assert(result.stored.pendingResults['22:lease-22'])
-  result.stored.autoRun=false
-  result.stored.autoRunManuallyPaused=true
-  network.conflictResolved=true
-  result.listeners.alarm({name:'autoflow-heartbeat'})
-  for(let i=0;i<50;i++)await new Promise(resolve=>setImmediate(resolve))
-  const archived=result.stored.pendingResults['22:lease-22']
+  result.stored.autoRun = false
+  result.stored.autoRunManuallyPaused = true
+  network.conflictResolved = true
+  result.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve))
+  const archived = result.stored.pendingResults['22:lease-22']
   assert(archived.resolvedAt)
-  assert.equal(archived.resolution,'published')
-  assert.equal(archived.payload.published,true)
-  assert.equal(result.stored.autoRun,false)
-  assert.equal(result.requests.filter(r=>r.url.includes('/fill-result')).length,1)
+  assert.equal(archived.resolution, 'published')
+  assert.equal(archived.payload.published, true)
+  assert.equal(result.stored.autoRun, false)
+  assert.equal(result.requests.filter((r) => r.url.includes('/fill-result')).length, 1)
   console.log('✓ HTTP 409 preserves local evidence and excludes the quarantined job.')
 }
 
 {
-  const network={}
-  const result=await runConsumer({jobs:[]},network,{autoRun:false,autoRunManuallyPaused:true})
-  network.failRecoveryProbe=true
-  result.listeners.alarm({name:'autoflow-heartbeat'})
-  for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve))
-  const reports=result.requests.filter(r=>r.url.includes('/extension/presence')).map(r=>JSON.parse(r.options.body))
-  assert(reports.some(r=>r.accountId===4&&r.diagnostic?.code==='consumer_check_failed'))
-  assert.equal(result.createdTabs.length,0)
-  assert.equal(result.stored.autoRun,false)
-  assert.equal(result.stored.autoRunManuallyPaused,true)
-  assert(!result.requests.some(r=>r.url.includes('/prepare')||r.url.includes('/heartbeat')))
-  result.listeners.alarm({name:'autoflow-heartbeat'})
-  for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve))
-  assert(result.requests.filter(r=>r.url.includes('/extension/presence')).length>reports.length)
-  assert.equal(result.stored.autoRunManuallyPaused,true)
-  console.log('✓ Recovery precheck failure reports scoped liveness without dispatch, lease renewal or unpause.')
+  const network = {}
+  const result = await runConsumer({ jobs: [] }, network, {
+    autoRun: false,
+    autoRunManuallyPaused: true,
+  })
+  network.failRecoveryProbe = true
+  result.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 40; i++) await new Promise((resolve) => setImmediate(resolve))
+  const reports = result.requests
+    .filter((r) => r.url.includes('/extension/presence'))
+    .map((r) => JSON.parse(r.options.body))
+  assert(reports.some((r) => r.accountId === 4 && r.diagnostic?.code === 'consumer_check_failed'))
+  assert.equal(result.createdTabs.length, 0)
+  assert.equal(result.stored.autoRun, false)
+  assert.equal(result.stored.autoRunManuallyPaused, true)
+  assert(!result.requests.some((r) => r.url.includes('/prepare') || r.url.includes('/heartbeat')))
+  result.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 40; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert(
+    result.requests.filter((r) => r.url.includes('/extension/presence')).length > reports.length,
+  )
+  assert.equal(result.stored.autoRunManuallyPaused, true)
+  console.log(
+    '✓ Recovery precheck failure reports scoped liveness without dispatch, lease renewal or unpause.',
+  )
 }
 
- 
 // The staged protocol observes policy and pause reasons even while stopped.
 // It must never use a desired policy as operational authorization.
 {
-  const network={stagedPolicy:{schemaVersion:1,enforcement:'staged_only',revision:8,enabled:true,
-    profile:{accountId:4,desiredMode:'full',desiredAutomaticConsumption:true}}}
-  const result=await runConsumer({jobs:[{jobId:22,jobStatus:'pending'}]},network,
-    {autoRun:false,autoRunManuallyPaused:true,localPauseReason:{accountId:4,code:'operator_pause'}})
-  const reports=()=>result.requests.filter(r=>r.url.includes('/extension/presence')).map(r=>JSON.parse(r.options.body).autonomySync)
+  const network = {
+    stagedPolicy: {
+      schemaVersion: 1,
+      enforcement: 'staged_only',
+      revision: 8,
+      enabled: true,
+      profile: { accountId: 4, desiredMode: 'full', desiredAutomaticConsumption: true },
+    },
+  }
+  const result = await runConsumer({ jobs: [{ jobId: 22, jobStatus: 'pending' }] }, network, {
+    autoRun: false,
+    autoRunManuallyPaused: true,
+    localPauseReason: { accountId: 4, code: 'operator_pause' },
+  })
+  const reports = () =>
+    result.requests
+      .filter((r) => r.url.includes('/extension/presence'))
+      .map((r) => JSON.parse(r.options.body).autonomySync)
   result.listeners.startup()
-  for(let i=0;i<50;i++)await new Promise(resolve=>setImmediate(resolve))
-  assert(reports().some(r=>r?.receivedRevision===8&&r.localPause==='operator_pause'))
-  assert.equal(result.stored.autoRun,false)
-  assert.equal(result.createdTabs.length,0)
-  assert(!result.requests.some(r=>r.url.includes('/prepare')))
-  network.stagedPolicy={...network.stagedPolicy,revision:9}
-  result.listeners.alarm({name:'autoflow-heartbeat'})
-  for(let i=0;i<50;i++)await new Promise(resolve=>setImmediate(resolve))
-  assert(reports().some(r=>r?.receivedRevision===9))
-  result.stored.localPauseReason={accountId:99,code:'operator_pause'}
-  result.listeners.alarm({name:'autoflow-heartbeat'})
-  for(let i=0;i<50;i++)await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(reports().at(-1).localPause,'legacy_unknown')
-  assert.equal(result.stored.autoRunManuallyPaused,true)
-  assert.equal(result.createdTabs.length,0)
-  network.stagedPolicy={...network.stagedPolicy,profile:{...network.stagedPolicy.profile,accountId:99}}
-  result.listeners.alarm({name:'autoflow-heartbeat'})
-  for(let i=0;i<50;i++)await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(reports().at(-1).receivedRevision,null)
-  console.log('✓ Staged autonomy receipt: paused synchronization, revision changes, foreign response rejection and no dispatch.')
+  for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert(reports().some((r) => r?.receivedRevision === 8 && r.localPause === 'operator_pause'))
+  assert.equal(result.stored.autoRun, false)
+  assert.equal(result.createdTabs.length, 0)
+  assert(!result.requests.some((r) => r.url.includes('/prepare')))
+  network.stagedPolicy = { ...network.stagedPolicy, revision: 9 }
+  result.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert(reports().some((r) => r?.receivedRevision === 9))
+  result.stored.localPauseReason = { accountId: 99, code: 'operator_pause' }
+  result.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(reports().at(-1).localPause, 'legacy_unknown')
+  assert.equal(result.stored.autoRunManuallyPaused, true)
+  assert.equal(result.createdTabs.length, 0)
+  network.stagedPolicy = {
+    ...network.stagedPolicy,
+    profile: { ...network.stagedPolicy.profile, accountId: 99 },
+  }
+  result.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(reports().at(-1).receivedRevision, null)
+  console.log(
+    '✓ Staged autonomy receipt: paused synchronization, revision changes, foreign response rejection and no dispatch.',
+  )
 }
 {
-  const result=await runConsumer({jobs:[{jobId:22,jobStatus:'pending',locked:false,publishUncertain:false}]},
-    {marketplaceReady:false})
-  assert.equal(result.stored.localPauseReason.code,'facebook_not_ready')
-  assert.equal(result.stored.localPauseReason.accountId,4)
-  assert.equal(result.stored.autoRunManuallyPaused,true)
+  const result = await runConsumer(
+    { jobs: [{ jobId: 22, jobStatus: 'pending', locked: false, publishUncertain: false }] },
+    { marketplaceReady: false },
+  )
+  assert.equal(result.stored.localPauseReason.code, 'facebook_not_ready')
+  assert.equal(result.stored.localPauseReason.accountId, 4)
+  assert.equal(result.stored.autoRunManuallyPaused, true)
 }
-
 
 // Managed mode never derives execution consent from the legacy local toggle.
-const managedQueue=(enabled=true,overrides={})=>({
-  centralPolicy:{schemaVersion:1,enforcement:'managed_guard',revision:12,enabled,
-    profile:{accountId:4,desiredMode:'supervised',desiredAutomaticConsumption:enabled}},
-  automation:{autoPublish:false,autonomousMode:false},
-  jobs:[{jobId:22,jobStatus:'pending',locked:false,publishUncertain:false}],
+const managedQueue = (enabled = true, overrides = {}) => ({
+  centralPolicy: {
+    schemaVersion: 1,
+    enforcement: 'managed_guard',
+    revision: 12,
+    enabled,
+    profile: { accountId: 4, desiredMode: 'supervised', desiredAutomaticConsumption: enabled },
+  },
+  automation: { autoPublish: false, autonomousMode: false },
+  jobs: [{ jobId: 22, jobStatus: 'pending', locked: false, publishUncertain: false }],
   ...overrides,
 })
-const managedSettings={autoRun:false,instanceId:'managed_worker_01',sync:true}
-const prepareRequests=result=>result.requests.filter(r=>r.url.includes('/prepare'))
+const managedSettings = { autoRun: false, instanceId: 'managed_worker_01', sync: true }
+const prepareRequests = (result) => result.requests.filter((r) => r.url.includes('/prepare'))
 {
-  const result=await runConsumer(managedQueue(),{},managedSettings)
-  assert.equal(result.stored.centralManagedSeen,true)
-  assert.equal(result.stored.autoRun,true)
-  assert.equal(result.createdTabs.length,1)
-  assert.deepEqual(JSON.parse(prepareRequests(result)[0].options.body).centralAuthorization,{protocol:2,revision:12})
-  assert.equal(result.stored.pendingJob.automation.autoPublish,false)
+  const result = await runConsumer(managedQueue(), {}, managedSettings)
+  assert.equal(result.stored.centralManagedSeen, true)
+  assert.equal(result.stored.autoRun, true)
+  assert.equal(result.createdTabs.length, 1)
+  assert.deepEqual(JSON.parse(prepareRequests(result)[0].options.body).centralAuthorization, {
+    protocol: 2,
+    revision: 12,
+  })
+  assert.equal(result.stored.pendingJob.automation.autoPublish, false)
 }
 {
-  const queue=managedQueue(false)
-  const result=await runConsumer(queue,{},managedSettings)
-  assert.equal(result.stored.autoRun,false)
-  assert.equal(result.createdTabs.length,0)
-  Object.assign(queue,managedQueue())
-  result.listeners.alarm({name:'autoflow-heartbeat'})
-  for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(prepareRequests(result).length,1,'Central enable should resume without local click')
+  const queue = managedQueue(false)
+  const result = await runConsumer(queue, {}, managedSettings)
+  assert.equal(result.stored.autoRun, false)
+  assert.equal(result.createdTabs.length, 0)
+  Object.assign(queue, managedQueue())
+  result.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(
+    prepareRequests(result).length,
+    1,
+    'Central enable should resume without local click',
+  )
 }
-for(const queue of [
+for (const queue of [
   managedQueue(false),
-  managedQueue(true,{automation:{autoPublish:true,autonomousMode:false}}),
-  managedQueue(true,{centralPolicy:{...managedQueue().centralPolicy,profile:{accountId:99,desiredMode:'supervised',desiredAutomaticConsumption:true}}}),
-  managedQueue(true,{jobs:[{jobId:21,jobStatus:'awaiting_confirmation'},...managedQueue().jobs]}),
-  managedQueue(true,{jobs:[{jobId:21,jobStatus:'pending',publishUncertain:true},...managedQueue().jobs]}),
-  {automation:{autonomousMode:true},jobs:managedQueue().jobs},
-]){
-  const result=await runConsumer(queue,{}, {...managedSettings,centralManagedSeen:true,autoRun:true})
-  assert.equal(result.createdTabs.length,0)
-  assert.equal(prepareRequests(result).length,0)
-  assert.equal(result.stored.autoRun,false)
+  managedQueue(true, { automation: { autoPublish: true, autonomousMode: false } }),
+  managedQueue(true, {
+    centralPolicy: {
+      ...managedQueue().centralPolicy,
+      profile: { accountId: 99, desiredMode: 'supervised', desiredAutomaticConsumption: true },
+    },
+  }),
+  managedQueue(true, {
+    jobs: [{ jobId: 21, jobStatus: 'awaiting_confirmation' }, ...managedQueue().jobs],
+  }),
+  managedQueue(true, {
+    jobs: [{ jobId: 21, jobStatus: 'pending', publishUncertain: true }, ...managedQueue().jobs],
+  }),
+  { automation: { autonomousMode: true }, jobs: managedQueue().jobs },
+]) {
+  const result = await runConsumer(
+    queue,
+    {},
+    { ...managedSettings, centralManagedSeen: true, autoRun: true },
+  )
+  assert.equal(result.createdTabs.length, 0)
+  assert.equal(prepareRequests(result).length, 0)
+  assert.equal(result.stored.autoRun, false)
 }
-for(const code of ['operator_pause','maintenance_pause','result_conflict','legacy_unknown','authentication_required','facebook_not_ready','dispatch_failed']){
-  const result=await runConsumer(managedQueue(),{stagedPolicy:managedQueue().centralPolicy},
-    {...managedSettings,centralManagedSeen:true,autoRunManuallyPaused:true,localPauseReason:{accountId:4,code}})
-  assert.equal(result.createdTabs.length,0)
-  assert.equal(result.stored.autoRunManuallyPaused,true)
-}
-{
-  const result=await runConsumer(managedQueue(),{}, {...managedSettings,centralManagedSeen:true,
-    pendingResults:{'21:old':{jobId:21,rejectedAt:1}}})
-  assert.equal(prepareRequests(result).length,0)
-}
-{
-  const result=await runConsumer(managedQueue(),{prepareStatus:409},managedSettings)
-  assert.equal(prepareRequests(result).length,1)
-  assert.equal(result.stored.pendingJob,undefined)
-}
-{
-  const result=await runConsumer(managedQueue(),{unsafeManagedResponse:true},managedSettings)
-  assert.equal(result.stored.pendingJob.jobId,22)
-  assert.equal(result.stored.autoRun,false)
-  assert.equal(result.stored.autoRunManuallyPaused,true)
-  const missing=await runConsumer(managedQueue(),{missingManagedReservation:true},managedSettings)
-  assert.equal(missing.stored.pendingJob.jobId,22)
-  assert.equal(missing.stored.autoRun,false)
-  assert.equal(missing.stored.autoRunManuallyPaused,true)
-}
-{
-  const result=await runConsumer(managedQueue(),{onPrepare:stored=>{stored.autoRunManuallyPaused=true}},managedSettings)
-  assert.equal(result.stored.pendingJob.jobId,22)
-  assert.equal(result.stored.autoRun,false)
-  assert.equal(result.stored.autoRunManuallyPaused,true)
-}
-{
-  const network={queueOffline:true}
-  const result=await runConsumer(managedQueue(),network,{...managedSettings,centralManagedSeen:true})
-  assert.equal(prepareRequests(result).length,0)
-  network.queueOffline=false
-  result.listeners.alarm({name:'autoflow-heartbeat'})
-  for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(prepareRequests(result).length,1,'Reconnect must fetch fresh authorization')
+for (const code of [
+  'operator_pause',
+  'maintenance_pause',
+  'result_conflict',
+  'legacy_unknown',
+  'authentication_required',
+  'facebook_not_ready',
+  'dispatch_failed',
+]) {
+  const result = await runConsumer(
+    managedQueue(),
+    { stagedPolicy: managedQueue().centralPolicy },
+    {
+      ...managedSettings,
+      centralManagedSeen: true,
+      autoRunManuallyPaused: true,
+      localPauseReason: { accountId: 4, code },
+    },
+  )
+  assert.equal(result.createdTabs.length, 0)
+  assert.equal(result.stored.autoRunManuallyPaused, true)
 }
 {
-  const policy={...managedQueue(false).centralPolicy,enforcement:'staged_only'}
-  const result=await runConsumer({jobs:[]},{stagedPolicy:policy},
-    {...managedSettings,autoRunManuallyPaused:true})
+  const result = await runConsumer(
+    managedQueue(),
+    {},
+    {
+      ...managedSettings,
+      centralManagedSeen: true,
+      pendingResults: { '21:old': { jobId: 21, rejectedAt: 1 } },
+    },
+  )
+  assert.equal(prepareRequests(result).length, 0)
+}
+{
+  const result = await runConsumer(managedQueue(), { prepareStatus: 409 }, managedSettings)
+  assert.equal(prepareRequests(result).length, 1)
+  assert.equal(result.stored.pendingJob, undefined)
+}
+{
+  const result = await runConsumer(managedQueue(), { unsafeManagedResponse: true }, managedSettings)
+  assert.equal(result.stored.pendingJob.jobId, 22)
+  assert.equal(result.stored.autoRun, false)
+  assert.equal(result.stored.autoRunManuallyPaused, true)
+  const missing = await runConsumer(
+    managedQueue(),
+    { missingManagedReservation: true },
+    managedSettings,
+  )
+  assert.equal(missing.stored.pendingJob.jobId, 22)
+  assert.equal(missing.stored.autoRun, false)
+  assert.equal(missing.stored.autoRunManuallyPaused, true)
+}
+{
+  const result = await runConsumer(
+    managedQueue(),
+    {
+      onPrepare: (stored) => {
+        stored.autoRunManuallyPaused = true
+      },
+    },
+    managedSettings,
+  )
+  assert.equal(result.stored.pendingJob.jobId, 22)
+  assert.equal(result.stored.autoRun, false)
+  assert.equal(result.stored.autoRunManuallyPaused, true)
+}
+{
+  const network = { queueOffline: true }
+  const result = await runConsumer(managedQueue(), network, {
+    ...managedSettings,
+    centralManagedSeen: true,
+  })
+  assert.equal(prepareRequests(result).length, 0)
+  network.queueOffline = false
+  result.listeners.alarm({ name: 'autoflow-heartbeat' })
+  for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(prepareRequests(result).length, 1, 'Reconnect must fetch fresh authorization')
+}
+{
+  const policy = { ...managedQueue(false).centralPolicy, enforcement: 'staged_only' }
+  const result = await runConsumer(
+    { jobs: [] },
+    { stagedPolicy: policy },
+    { ...managedSettings, autoRunManuallyPaused: true },
+  )
   result.listeners.startup()
-  for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))
-  const receipts=result.requests.filter(r=>r.url.includes('/extension/presence')).map(r=>JSON.parse(r.options.body).autonomySync)
-  assert(receipts.some(r=>r?.protocol===2&&r.receivedRevision===12))
-  assert.equal(result.stored.autoRunManuallyPaused,true)
-  assert.equal(result.createdTabs.length,0)
+  for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve))
+  const receipts = result.requests
+    .filter((r) => r.url.includes('/extension/presence'))
+    .map((r) => JSON.parse(r.options.body).autonomySync)
+  assert(receipts.some((r) => r?.protocol === 2 && r.receivedRevision === 12))
+  assert.equal(result.stored.autoRunManuallyPaused, true)
+  assert.equal(result.createdTabs.length, 0)
 }
 {
-  const queue=managedQueue(true,{jobs:[]})
-  const network={stagedPolicy:queue.centralPolicy}
-  const result=await runConsumer(queue,network,managedSettings)
-  const reports=()=>result.requests.filter(r=>r.url.includes('/extension/presence')).map(r=>JSON.parse(r.options.body))
-  const tick=async()=>{result.listeners.alarm({name:'autoflow-heartbeat'});for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))}
+  const queue = managedQueue(true, { jobs: [] })
+  const network = { stagedPolicy: queue.centralPolicy }
+  const result = await runConsumer(queue, network, managedSettings)
+  const reports = () =>
+    result.requests
+      .filter((r) => r.url.includes('/extension/presence'))
+      .map((r) => JSON.parse(r.options.body))
+  const tick = async () => {
+    result.listeners.alarm({ name: 'autoflow-heartbeat' })
+    for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve))
+  }
   await tick()
-  assert(reports().some(r=>r.autonomyApplication?.revision===12&&r.autonomyApplication.running===true))
-  Object.assign(queue,managedQueue(false,{jobs:[]}))
-  queue.centralPolicy.revision=13
-  network.stagedPolicy=queue.centralPolicy
+  assert(
+    reports().some(
+      (r) => r.autonomyApplication?.revision === 12 && r.autonomyApplication.running === true,
+    ),
+  )
+  Object.assign(queue, managedQueue(false, { jobs: [] }))
+  queue.centralPolicy.revision = 13
+  network.stagedPolicy = queue.centralPolicy
   await tick()
-  assert.equal(result.stored.autoRun,false)
-  assert.equal(reports().at(-1).autonomyApplication.revision,13)
-  assert.equal(reports().at(-1).autonomyApplication.running,false)
-  network.queueOffline=true
+  assert.equal(result.stored.autoRun, false)
+  assert.equal(reports().at(-1).autonomyApplication.revision, 13)
+  assert.equal(reports().at(-1).autonomyApplication.running, false)
+  network.queueOffline = true
   await tick()
-  assert.equal(reports().at(-1).autonomyApplication,undefined)
-  assert.equal(result.stored.autoRunManuallyPaused,false)
-  network.queueOffline=false
+  assert.equal(reports().at(-1).autonomyApplication, undefined)
+  assert.equal(result.stored.autoRunManuallyPaused, false)
+  network.queueOffline = false
   await tick()
-  assert.equal(reports().at(-1).autonomyApplication.revision,13)
-  assert.equal(result.createdTabs.length,0)
-  console.log('✓ Application reports reflect current policy, stop, offline invalidation and reconnection.')
+  assert.equal(reports().at(-1).autonomyApplication.revision, 13)
+  assert.equal(result.createdTabs.length, 0)
+  console.log(
+    '✓ Application reports reflect current policy, stop, offline invalidation and reconnection.',
+  )
 }
 // An administrative release is a generation-specific marker. It must not
 // clear safety flags, override a later emergency, or act as a queue grant.
 {
-  const pauseId='voluntary_pause_001',instanceId=managedSettings.instanceId
-  const settings={...managedSettings,centralManagedSeen:true,autoRunManuallyPaused:true,
-    localPauseReason:{accountId:4,code:'operator_pause',pauseId}}
-  const queue=managedQueue(true,{jobs:[]})
-  const command={accountId:4,instanceId,pauseId,revision:12,expiresAt:Date.now()+120000}
-  const tick=async result=>{result.listeners.alarm({name:'autoflow-heartbeat'});for(let i=0;i<60;i++)await new Promise(resolve=>setImmediate(resolve))}
-  const network={stagedPolicy:queue.centralPolicy,autonomyRelease:command}
-  const result=await runConsumer(queue,network,settings)
-  await tick(result);await tick(result)
-  assert.equal(result.stored.releasedVoluntaryPause.pauseId,pauseId)
-  assert.equal(result.stored.autoRunManuallyPaused,true,'Never overwrite the original pause flag')
-  assert.equal(result.stored.autoRun,true)
-  assert.equal(result.createdTabs.length,0)
-  result.stored.localPauseReason={accountId:4,code:'emergency_pause',pauseId:'new_emergency_pause_001'}
-  result.stored.autoRun=false
-  await tick(result)
-  assert.equal(result.stored.autoRun,false)
-  assert.equal(result.stored.localPauseReason.code,'emergency_pause')
-  for(const invalid of [{...command,pauseId:'different_pause_001'},{...command,revision:11},{...command,expiresAt:Date.now()-1},{...command,accountId:99}]){
-    const blocked=await runConsumer(queue,{stagedPolicy:queue.centralPolicy,autonomyRelease:invalid},settings)
-    await tick(blocked);await tick(blocked)
-    assert.equal(blocked.stored.releasedVoluntaryPause,undefined)
-    assert.equal(blocked.stored.autoRun,false)
+  const pauseId = 'voluntary_pause_001',
+    instanceId = managedSettings.instanceId
+  const settings = {
+    ...managedSettings,
+    centralManagedSeen: true,
+    autoRunManuallyPaused: true,
+    localPauseReason: { accountId: 4, code: 'operator_pause', pauseId },
   }
-  const unresolved=await runConsumer(queue,network,{...settings,pendingResults:{'21:old':{jobId:21,rejectedAt:1}}})
-  await tick(unresolved);await tick(unresolved)
-  assert.equal(unresolved.stored.releasedVoluntaryPause,undefined)
-  const emergency=await runConsumer(queue,network,{...settings,localPauseReason:{accountId:4,code:'emergency_pause',pauseId}})
+  const queue = managedQueue(true, { jobs: [] })
+  const command = {
+    accountId: 4,
+    instanceId,
+    pauseId,
+    revision: 12,
+    expiresAt: Date.now() + 120000,
+  }
+  const tick = async (result) => {
+    result.listeners.alarm({ name: 'autoflow-heartbeat' })
+    for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve))
+  }
+  const network = { stagedPolicy: queue.centralPolicy, autonomyRelease: command }
+  const result = await runConsumer(queue, network, settings)
+  await tick(result)
+  await tick(result)
+  assert.equal(result.stored.releasedVoluntaryPause.pauseId, pauseId)
+  assert.equal(result.stored.autoRunManuallyPaused, true, 'Never overwrite the original pause flag')
+  assert.equal(result.stored.autoRun, true)
+  assert.equal(result.createdTabs.length, 0)
+  result.stored.localPauseReason = {
+    accountId: 4,
+    code: 'emergency_pause',
+    pauseId: 'new_emergency_pause_001',
+  }
+  result.stored.autoRun = false
+  await tick(result)
+  assert.equal(result.stored.autoRun, false)
+  assert.equal(result.stored.localPauseReason.code, 'emergency_pause')
+  for (const invalid of [
+    { ...command, pauseId: 'different_pause_001' },
+    { ...command, revision: 11 },
+    { ...command, expiresAt: Date.now() - 1 },
+    { ...command, accountId: 99 },
+  ]) {
+    const blocked = await runConsumer(
+      queue,
+      { stagedPolicy: queue.centralPolicy, autonomyRelease: invalid },
+      settings,
+    )
+    await tick(blocked)
+    await tick(blocked)
+    assert.equal(blocked.stored.releasedVoluntaryPause, undefined)
+    assert.equal(blocked.stored.autoRun, false)
+  }
+  const unresolved = await runConsumer(queue, network, {
+    ...settings,
+    pendingResults: { '21:old': { jobId: 21, rejectedAt: 1 } },
+  })
+  await tick(unresolved)
+  await tick(unresolved)
+  assert.equal(unresolved.stored.releasedVoluntaryPause, undefined)
+  const emergency = await runConsumer(queue, network, {
+    ...settings,
+    localPauseReason: { accountId: 4, code: 'emergency_pause', pauseId },
+  })
   await tick(emergency)
-  assert.equal(emergency.stored.releasedVoluntaryPause,undefined)
-  assert.equal(emergency.stored.autoRun,false)
-  const changed=await runConsumer(queue,{...network,onPresence:(stored,body)=>{
-    if(body.autonomyPause)stored.localPauseReason={accountId:4,code:'emergency_pause',pauseId:'new_emergency_pause_001'}
-  }},settings)
-  await tick(changed);await tick(changed)
-  assert.equal(changed.stored.releasedVoluntaryPause,undefined)
-  const restored=await runConsumer(queue,{stagedPolicy:queue.centralPolicy},{...settings,releasedVoluntaryPause:{accountId:4,instanceId,pauseId}})
-  assert.equal(restored.stored.autoRun,true,'Exact release persists after worker restart')
-  const stopped=await runConsumer(managedQueue(false,{jobs:[]}),network,settings)
-  await tick(stopped);await tick(stopped)
-  assert.equal(stopped.stored.autoRun,false,'Release is not a fresh queue grant')
-  console.log('✓ Voluntary release: exact generation, persisted marker, safety and evidence preservation, fresh policy required.')
+  assert.equal(emergency.stored.releasedVoluntaryPause, undefined)
+  assert.equal(emergency.stored.autoRun, false)
+  const changed = await runConsumer(
+    queue,
+    {
+      ...network,
+      onPresence: (stored, body) => {
+        if (body.autonomyPause)
+          stored.localPauseReason = {
+            accountId: 4,
+            code: 'emergency_pause',
+            pauseId: 'new_emergency_pause_001',
+          }
+      },
+    },
+    settings,
+  )
+  await tick(changed)
+  await tick(changed)
+  assert.equal(changed.stored.releasedVoluntaryPause, undefined)
+  const restored = await runConsumer(
+    queue,
+    { stagedPolicy: queue.centralPolicy },
+    { ...settings, releasedVoluntaryPause: { accountId: 4, instanceId, pauseId } },
+  )
+  assert.equal(restored.stored.autoRun, true, 'Exact release persists after worker restart')
+  const stopped = await runConsumer(managedQueue(false, { jobs: [] }), network, settings)
+  await tick(stopped)
+  await tick(stopped)
+  assert.equal(stopped.stored.autoRun, false, 'Release is not a fresh queue grant')
+  console.log(
+    '✓ Voluntary release: exact generation, persisted marker, safety and evidence preservation, fresh policy required.',
+  )
 }
-console.log('✓ Managed consumer: central enable, disable, stale rejection, no fallback, pause preservation, supervised response and recovery.')
+console.log(
+  '✓ Managed consumer: central enable, disable, stale rejection, no fallback, pause preservation, supervised response and recovery.',
+)

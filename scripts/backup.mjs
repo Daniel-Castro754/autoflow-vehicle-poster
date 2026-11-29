@@ -131,7 +131,8 @@ export async function createBackup(dataDirectory, backupRoot) {
       copyFileSync(vaultPath, join(staging, VAULT_FILE))
       if (sha256(join(staging, VAULT_FILE)) !== vault.sha256 || sha256(vaultPath) !== vault.sha256)
         throw new Error('O cofre mudou durante o backup. Tente novamente.')
-    } else if (existsSync(vaultPath)) throw new Error('O cofre mudou durante o backup. Tente novamente.')
+    } else if (existsSync(vaultPath))
+      throw new Error('O cofre mudou durante o backup. Tente novamente.')
     if (JSON.stringify(uploads) !== JSON.stringify(listUploads(uploadDirectory)))
       throw new Error('Os uploads mudaram durante o backup. Tente novamente.')
     validateDatabase(
@@ -245,9 +246,17 @@ async function main(args) {
   if (command === 'create-json' && values.length === 1) {
     const output = await createBackup(resolve(process.env.DATA_DIR || 'data'), values[0])
     const manifest = verifyBackup(output)
-    log(JSON.stringify({ ok: true, backupId: output.split(sep).at(-1), createdAt: manifest.createdAt,
-      databaseBytes: manifest.database.bytes, imageCount: manifest.uploads.length,
-      vaultIncluded: Boolean(manifest.vault), integrity: 'verified' }))
+    log(
+      JSON.stringify({
+        ok: true,
+        backupId: output.split(sep).at(-1),
+        createdAt: manifest.createdAt,
+        databaseBytes: manifest.database.bytes,
+        imageCount: manifest.uploads.length,
+        vaultIncluded: Boolean(manifest.vault),
+        integrity: 'verified',
+      }),
+    )
     return
   }
   if (command === 'create' && values.length === 1) {

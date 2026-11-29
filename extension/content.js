@@ -365,37 +365,44 @@
 
   function transmissionLabel(value) {
     const text = normalize(value).replace(/(?: obrigatorio| required| opcional| optional)$/, '')
-    return text === 'transmissiontype' ||
+    return (
+      text === 'transmissiontype' ||
       (transmissionLabelPrefix.test(text) &&
         (!text.replace(transmissionLabelPrefix, '') || Boolean(transmissionKind(text))))
+    )
   }
 
   function transmissionLabelReferences(control) {
     return String(control.getAttribute?.('aria-labelledby') || '')
-      .split(/\s+/).filter(Boolean)
-      .map(id => document.getElementById(id)?.textContent || '')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => document.getElementById(id)?.textContent || '')
   }
 
   function findTransmissionControl() {
     const root = rootScope()
     const controls = [...root.querySelectorAll(transmissionSelector)].filter(visible)
-    const directlyLabeled = controls.filter(control => [
-      control.getAttribute('aria-label'),
-      control.getAttribute('name'),
-      ...(control.labels ? [...control.labels].map(label => label.textContent) : []),
-      ...transmissionLabelReferences(control),
-    ].some(transmissionLabel))
+    const directlyLabeled = controls.filter((control) =>
+      [
+        control.getAttribute('aria-label'),
+        control.getAttribute('name'),
+        ...(control.labels ? [...control.labels].map((label) => label.textContent) : []),
+        ...transmissionLabelReferences(control),
+      ].some(transmissionLabel),
+    )
     if (directlyLabeled.length) return directlyLabeled.length === 1 ? directlyLabeled[0] : null
     // A compact field wrapper with one control and an exact label is evidence.
     // Do not use a label from a distant preview or nearest-control geometry.
-    const candidates = controls.filter(control => {
+    const candidates = controls.filter((control) => {
       let node = control
       for (let depth = 0; node && node !== root && depth < 4; depth++, node = node.parentElement) {
-        const contained = controls.filter(item => node.contains(item))
+        const contained = controls.filter((item) => node.contains(item))
         if (contained.length !== 1) break
-        const labels = [...node.querySelectorAll('label,span,div')].filter(label =>
-          visible(label) && !label.closest('[role="option"],[role="listbox"],[aria-hidden="true"]') &&
-          transmissionLabel(label.textContent),
+        const labels = [...node.querySelectorAll('label,span,div')].filter(
+          (label) =>
+            visible(label) &&
+            !label.closest('[role="option"],[role="listbox"],[aria-hidden="true"]') &&
+            transmissionLabel(label.textContent),
         )
         if (labels.length) return true
       }
@@ -445,10 +452,12 @@
   }
 
   async function confirmTransmission(_labels, value) {
-    return Boolean(await waitForDom(() => {
-      const control = findTransmissionControl()
-      return control && transmissionConfirmed(control, value)
-    }, 2200))
+    return Boolean(
+      await waitForDom(() => {
+        const control = findTransmissionControl()
+        return control && transmissionConfirmed(control, value)
+      }, 2200),
+    )
   }
 
   async function waitTransmissionControl() {
@@ -464,7 +473,9 @@
         ? [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(visible)
         : []
     if (roots.length !== 1) return []
-    return [...roots[0].querySelectorAll('[role="option"],[role="menuitemradio"],[role="menuitem"]')].filter(visible)
+    return [
+      ...roots[0].querySelectorAll('[role="option"],[role="menuitemradio"],[role="menuitem"]'),
+    ].filter(visible)
   }
 
   async function selectCustom(labels, value, { strictTransmission = false } = {}) {
@@ -482,7 +493,10 @@
     if (trigger instanceof HTMLSelectElement) {
       const option = [...trigger.options].find((item) =>
         strictTransmission
-          ? Boolean(transmissionKind(value) && transmissionKind(item.textContent) === transmissionKind(value))
+          ? Boolean(
+              transmissionKind(value) &&
+              transmissionKind(item.textContent) === transmissionKind(value),
+            )
           : wanted.some((candidate) => fuzzyMatch(item.textContent, candidate)),
       )
       if (!option) return false
@@ -504,13 +518,19 @@
       const options = strictTransmission ? transmissionOptions(trigger) : optionCandidates(trigger)
       const exact = options.find((option) =>
         strictTransmission
-          ? Boolean(transmissionKind(value) && transmissionKind(option.innerText) === transmissionKind(value))
+          ? Boolean(
+              transmissionKind(value) &&
+              transmissionKind(option.innerText) === transmissionKind(value),
+            )
           : wanted.some((candidate) => normalize(option.textContent) === normalize(candidate)),
       )
-      const match = exact || (!strictTransmission
-        ? options.find((option) =>
-          wanted.some((candidate) => fuzzyMatch(option.textContent, candidate)))
-        : null)
+      const match =
+        exact ||
+        (!strictTransmission
+          ? options.find((option) =>
+              wanted.some((candidate) => fuzzyMatch(option.textContent, candidate)),
+            )
+          : null)
       if (match) {
         match.scrollIntoView({ block: 'nearest', behavior: 'auto' })
         firePointerClick(match)
@@ -582,21 +602,46 @@
 
   // Geographic autocomplete requires a selected city/state, not just typed text.
   const brazilStates = {
-    ac: 'acre', al: 'alagoas', ap: 'amapa', am: 'amazonas', ba: 'bahia',
-    ce: 'ceara', df: 'distrito federal', es: 'espirito santo', go: 'goias',
-    ma: 'maranhao', mt: 'mato grosso', ms: 'mato grosso do sul', mg: 'minas gerais',
-    pa: 'para', pb: 'paraiba', pr: 'parana', pe: 'pernambuco', pi: 'piaui',
-    rj: 'rio de janeiro', rn: 'rio grande do norte', rs: 'rio grande do sul',
-    ro: 'rondonia', rr: 'roraima', sc: 'santa catarina', sp: 'sao paulo',
-    se: 'sergipe', to: 'tocantins',
+    ac: 'acre',
+    al: 'alagoas',
+    ap: 'amapa',
+    am: 'amazonas',
+    ba: 'bahia',
+    ce: 'ceara',
+    df: 'distrito federal',
+    es: 'espirito santo',
+    go: 'goias',
+    ma: 'maranhao',
+    mt: 'mato grosso',
+    ms: 'mato grosso do sul',
+    mg: 'minas gerais',
+    pa: 'para',
+    pb: 'paraiba',
+    pr: 'parana',
+    pe: 'pernambuco',
+    pi: 'piaui',
+    rj: 'rio de janeiro',
+    rn: 'rio grande do norte',
+    rs: 'rio grande do sul',
+    ro: 'rondonia',
+    rr: 'roraima',
+    sc: 'santa catarina',
+    sp: 'sao paulo',
+    se: 'sergipe',
+    to: 'tocantins',
   }
   function locationTarget(value) {
-    const parts = String(value || '').trim().split(/\s*,\s*|\s+[-–—]\s+/).filter(Boolean)
+    const parts = String(value || '')
+      .trim()
+      .split(/\s*,\s*|\s+[-–—]\s+/)
+      .filter(Boolean)
     if (['brasil', 'brazil'].includes(normalize(parts.at(-1)))) parts.pop()
     if (parts.length !== 2) return null
     const city = normalize(parts[0])
     const state = normalize(parts[1])
-    const code = Object.keys(brazilStates).find(key => key === state || brazilStates[key] === state)
+    const code = Object.keys(brazilStates).find(
+      (key) => key === state || brazilStates[key] === state,
+    )
     return city && code ? { query: parts[0], city, code, state: brazilStates[code] } : null
   }
 
@@ -609,23 +654,37 @@
   function findLocationInput(labels) {
     const root = rootScope()
     const keys = labels.map(normalize)
-    const exact = value => keys.includes(normalize(value).replace(/ (?:obrigatorio|required)$/, ''))
-    const inputs = [...root.querySelectorAll('input:not([type="file"]):not([type="hidden"])')].filter(visible)
-    const direct = inputs.filter(input => [
-      input.getAttribute('aria-label'), input.getAttribute('placeholder'), input.getAttribute('name'),
-      ...(input.labels ? [...input.labels].map(label => label.textContent) : []),
-      ...String(input.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
-        .map(id => document.getElementById(id)?.textContent),
-    ].some(exact))
+    const exact = (value) =>
+      keys.includes(normalize(value).replace(/ (?:obrigatorio|required)$/, ''))
+    const inputs = [
+      ...root.querySelectorAll('input:not([type="file"]):not([type="hidden"])'),
+    ].filter(visible)
+    const direct = inputs.filter((input) =>
+      [
+        input.getAttribute('aria-label'),
+        input.getAttribute('placeholder'),
+        input.getAttribute('name'),
+        ...(input.labels ? [...input.labels].map((label) => label.textContent) : []),
+        ...String(input.getAttribute('aria-labelledby') || '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((id) => document.getElementById(id)?.textContent),
+      ].some(exact),
+    )
     if (direct.length) return direct.length === 1 ? direct[0] : null
-    const wrapped = inputs.filter(input => {
+    const wrapped = inputs.filter((input) => {
       let node = input.parentElement
       for (let depth = 0; node && node !== root && depth < 4; depth++, node = node.parentElement) {
-        if (inputs.filter(item => node.contains(item)).length !== 1) break
-        if ([...node.querySelectorAll('label,span,div')].some(label =>
-          visible(label) && !label.closest('[role="option"],[role="listbox"],[aria-hidden="true"]') &&
-          exact(label.textContent),
-        )) return true
+        if (inputs.filter((item) => node.contains(item)).length !== 1) break
+        if (
+          [...node.querySelectorAll('label,span,div')].some(
+            (label) =>
+              visible(label) &&
+              !label.closest('[role="option"],[role="listbox"],[aria-hidden="true"]') &&
+              exact(label.textContent),
+          )
+        )
+          return true
       }
       return false
     })
@@ -633,9 +692,12 @@
   }
 
   function locationInvalid(input) {
-    if (!input || input.validity?.valid === false || input.closest('[aria-invalid="true"]')) return true
+    if (!input || input.validity?.valid === false || input.closest('[aria-invalid="true"]'))
+      return true
     const message = normalize(rootScope().innerText)
-    return /(?:insira|digite|selecione) uma localizacao valida|enter a valid location|select a valid location|introduce una ubicacion valida|selecciona una ubicacion valida/.test(message)
+    return /(?:insira|digite|selecione) uma localizacao valida|enter a valid location|select a valid location|introduce una ubicacion valida|selecciona una ubicacion valida/.test(
+      message,
+    )
   }
 
   function locationList(input, previous) {
@@ -644,19 +706,25 @@
       const controlled = document.getElementById(id)
       return controlled && visible(controlled) ? controlled : null
     }
-    if (document.activeElement !== input && input.getAttribute('aria-expanded') !== 'true') return null
+    if (document.activeElement !== input && input.getAttribute('aria-expanded') !== 'true')
+      return null
     const lists = [...document.querySelectorAll('[role="listbox"]')].filter(visible)
     return lists.length === 1 &&
       (input.getAttribute('aria-expanded') === 'true' || !previous.includes(lists[0]))
-      ? lists[0] : null
+      ? lists[0]
+      : null
   }
 
   function locationConfirmed(labels, target, selected) {
     const input = findLocationInput(labels)
-    return Boolean(selected && input && !locationInvalid(input) &&
+    return Boolean(
+      selected &&
+      input &&
+      !locationInvalid(input) &&
       input.getAttribute('aria-expanded') !== 'true' &&
       !locationList(input, [...document.querySelectorAll('[role="listbox"]')].filter(visible)) &&
-      locationMatches(input.value, target))
+      locationMatches(input.value, target),
+    )
   }
 
   async function selectLocation(labels, target) {
@@ -677,9 +745,14 @@
     const matching = () => {
       const current = findLocationInput(labels)
       const list = current && locationList(current, previous)
-      return list ? [...list.querySelectorAll('[role="option"]')].filter(option =>
-        visible(option) && option.getAttribute('aria-disabled') !== 'true' &&
-        locationMatches(option.innerText, target)) : []
+      return list
+        ? [...list.querySelectorAll('[role="option"]')].filter(
+            (option) =>
+              visible(option) &&
+              option.getAttribute('aria-disabled') !== 'true' &&
+              locationMatches(option.innerText, target),
+          )
+        : []
     }
     // Suggestions can arrive in batches or be replaced as the UI settles.
     // Wait for one stable exact city/state option; never select an ambiguous
@@ -702,7 +775,13 @@
     stable.click()
     // Allow the selection acknowledgement to arrive after a delayed render.
     // Observe only: a timeout must not trigger another click or text write.
-    if (!await waitForDom(() => !hasHumanChallenge() && locationConfirmed(labels, target, true), 6000)) return false
+    if (
+      !(await waitForDom(
+        () => !hasHumanChallenge() && locationConfirmed(labels, target, true),
+        6000,
+      ))
+    )
+      return false
     await sleep(350)
     return !hasHumanChallenge() && locationConfirmed(labels, target, true)
   }
@@ -851,10 +930,15 @@
       } catch (error) {
         if (error.code === 'CONTEXT_INVALIDATED') throw error
         const http = /^HTTP (\d{3})$/.exec(String(error.message || ''))
-        trace(error.message === 'Endereço de imagem inválido.' ? 'photo_address_rejected' : 'photo_download_failed', {
-          index: index + 1,
-          ...(http ? { httpStatus: Number(http[1]) } : {}),
-        })
+        trace(
+          error.message === 'Endereço de imagem inválido.'
+            ? 'photo_address_rejected'
+            : 'photo_download_failed',
+          {
+            index: index + 1,
+            ...(http ? { httpStatus: Number(http[1]) } : {}),
+          },
+        )
         return photoCount() || 0
       }
       trace('photo_downloaded', { index: index + 1 })
@@ -933,7 +1017,16 @@
       bestScore = -Infinity
     for (const button of candidates) {
       const text = controlText(button) || normalize(button.value)
-      const exact = keys.some((key) => [text, button.innerText, button.textContent, button.value, button.getAttribute?.('aria-label'), button.getAttribute?.('title')].some((value) => normalize(value) === key))
+      const exact = keys.some((key) =>
+        [
+          text,
+          button.innerText,
+          button.textContent,
+          button.value,
+          button.getAttribute?.('aria-label'),
+          button.getAttribute?.('title'),
+        ].some((value) => normalize(value) === key),
+      )
       const contained = keys.some((key) => exactOrPrefix(text, key) || text.includes(key))
       if (!exact && (exactOnly || !contained)) continue
       const box = button.getBoundingClientRect()
@@ -1085,17 +1178,17 @@
         attempt === 0 ? 8000 : 5000,
       )
       if (!button && repair) {
-        if (await repair(attempt) === false) return false
+        if ((await repair(attempt)) === false) return false
         button = await waitForDom(() => actionButton(['Avançar', 'Next']), 6000)
       }
       if (!button) continue
       button.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' })
       await sleep(350)
-      if (beforeAdvance && await beforeAdvance() === false) return false
+      if (beforeAdvance && (await beforeAdvance()) === false) return false
       firePointerClick(button)
       const advanced = await waitForDom(() => marketplaceStage() === 'groups', 9000)
       if (advanced) return true
-      if (repair && await repair(attempt) === false) return false
+      if (repair && (await repair(attempt)) === false) return false
       await sleep(700)
     }
     return false
@@ -1224,7 +1317,10 @@
   async function publishListing(beforeClick, checkPermission, jobId, documentId) {
     if (hasHumanChallenge()) return { clicked: false, confirmed: false }
     if (marketplaceStage() !== 'groups') return { clicked: false, confirmed: false }
-    const button = await waitForDom(() => actionButton(['Publicar', 'Postar', 'Publish'], true), 18000)
+    const button = await waitForDom(
+      () => actionButton(['Publicar', 'Postar', 'Publish'], true),
+      18000,
+    )
     if (!button || marketplaceStage() !== 'groups') return { clicked: false, confirmed: false }
     const initialUrl = location.href
     button.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' })
@@ -1287,14 +1383,16 @@
     task.diagnostics = diagnostics
     const started = Date.now()
     const trace = (code, details = {}) => {
-      if (diagnostics.length < 100) diagnostics.push({ code, elapsedMs: Date.now() - started, ...details })
+      if (diagnostics.length < 100)
+        diagnostics.push({ code, elapsedMs: Date.now() - started, ...details })
     }
     trace('form_started')
     const locationLabels = fieldLabels('location', ['localizacao', 'location'])
     const targetLocation = locationTarget(vehicle.location)
     let locationAttempted = false
     let locationSelected = false
-    const recheckLocation = () => locationConfirmed(locationLabels, targetLocation, locationSelected)
+    const recheckLocation = () =>
+      locationConfirmed(locationLabels, targetLocation, locationSelected)
     const fieldSteps = [
       {
         key: 'vehicleType',
@@ -1429,7 +1527,10 @@
       : 0
     const resultMap = new Map()
     for (const field of fieldSteps) resultMap.set(field.label, await step(field.label, field.run))
-    trace('fields_checked', { count: [...resultMap.values()].filter((item) => item[1]).length, expected: fieldSteps.length })
+    trace('fields_checked', {
+      count: [...resultMap.values()].filter((item) => item[1]).length,
+      expected: fieldSteps.length,
+    })
     trace('photos_started', { expected: expectedImageCount })
     let imageCount = await uploadImages(vehicle.images, trace)
     resultMap.set('Fotos', ['Fotos', expectedImageCount > 0 && imageCount === expectedImageCount])
@@ -1468,7 +1569,9 @@
       return ok
     }
     if (!verifyLocation())
-      flowIssues.push('Localização não confirmada. Selecione a cidade e o estado na lista do Facebook. O campo não será reescrito nesta execução.')
+      flowIssues.push(
+        'Localização não confirmada. Selecione a cidade e o estado na lista do Facebook. O campo não será reescrito nesta execução.',
+      )
     if (automation.autoAdvance) {
       const recheckTransmission = async () => {
         const control = findTransmissionControl()
@@ -1476,30 +1579,37 @@
         const observed = transmissionObservation(control)
         const ok = Boolean(expected && observed === expected)
         resultMap.set('Câmbio', ['Câmbio', ok, !control])
-        const kindCode = kind => ({ manual: 1, automatic: 2, conflict: 3 }[kind] || 0)
+        const kindCode = (kind) => ({ manual: 1, automatic: 2, conflict: 3 })[kind] || 0
         trace('transmission_checked', {
-          expectedKind: kindCode(expected), observedKind: kindCode(observed),
-          controlFound: control ? 1 : 0, matched: ok ? 1 : 0,
+          expectedKind: kindCode(expected),
+          observedKind: kindCode(observed),
+          controlFound: control ? 1 : 0,
+          matched: ok ? 1 : 0,
         })
       }
       // Do not carry stale success into the audience page. Recheck immediately
       // before the transition; the preview alone never establishes success.
       resultMap.set('Câmbio', ['Câmbio', false, true])
       const locationReady = Boolean(resultMap.get('Localização')?.[1])
-      advanced = locationReady &&
-        await advanceToGroups(repairFields, async () => {
+      advanced =
+        locationReady &&
+        (await advanceToGroups(repairFields, async () => {
           if (!verifyLocation()) return false
           await recheckTransmission()
           return true
-        })
+        }))
       // Navigation may have been skipped or no Next button found. Inspect
       // the current control without changing it; do not invent a missing
       // selector merely because beforeAdvance was never invoked.
       if (!advanced) await recheckTransmission()
       const locationBlocked = !advanced && !verifyLocation()
-      if (locationBlocked &&
-          !flowIssues.some(issue => issue.startsWith('Localização não confirmada')))
-        flowIssues.push('Localização não confirmada após a validação do formulário. Revise a cidade manualmente; o avanço foi interrompido.')
+      if (
+        locationBlocked &&
+        !flowIssues.some((issue) => issue.startsWith('Localização não confirmada'))
+      )
+        flowIssues.push(
+          'Localização não confirmada após a validação do formulário. Revise a cidade manualmente; o avanço foi interrompido.',
+        )
       trace(advanced ? 'advanced' : 'advance_failed')
       if (!advanced && locationReady && !locationBlocked)
         flowIssues.push(
@@ -1514,7 +1624,10 @@
           const groupResult = await selectConfiguredGroups(configuredGroups)
           selectedGroups = groupResult.selected
           missingGroups = groupResult.missing
-          trace('groups_checked', { count: selectedGroups.length, expected: configuredGroups.length })
+          trace('groups_checked', {
+            count: selectedGroups.length,
+            expected: configuredGroups.length,
+          })
           if (missingGroups.length)
             flowIssues.push('A seleção de todos os grupos não foi confirmada.')
         }
@@ -1556,7 +1669,13 @@
         )
         publishAttempted = publication.clicked
         published = publication.confirmed
-        trace(published ? 'publication_confirmed' : publishAttempted ? 'publication_uncertain' : 'publication_not_clicked')
+        trace(
+          published
+            ? 'publication_confirmed'
+            : publishAttempted
+              ? 'publication_uncertain'
+              : 'publication_not_clicked',
+        )
         if (publication.clicked && !published) {
           flowIssues.push(
             'O clique em Publicar foi enviado, mas o Facebook não confirmou o resultado. A tentativa foi preservada para reconciliação; não será repetida automaticamente.',
@@ -1744,7 +1863,10 @@
         throw Object.assign(new Error(session.reason || 'O Marketplace não está disponível.'), {
           failureCode: session.failureCode,
         })
-      if (task?.startupError && task.startupError !== 'O formulário do Marketplace não ficou disponível.')
+      if (
+        task?.startupError &&
+        task.startupError !== 'O formulário do Marketplace não ficou disponível.'
+      )
         throw new Error(task.startupError)
       stopActivity = startExecutionActivity(boundTask)
       return await fill(boundTask)

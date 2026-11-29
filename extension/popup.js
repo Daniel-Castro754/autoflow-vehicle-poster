@@ -73,10 +73,15 @@ async function loadAccounts() {
   try {
     const { accounts } = await request('/extension/accounts')
     if (seq !== loadAccountsSeq) return
-    const { activeAccountId: saved, centralManagedSeen } = await chrome.storage.local.get(['activeAccountId','centralManagedSeen'])
+    const { activeAccountId: saved, centralManagedSeen } = await chrome.storage.local.get([
+      'activeAccountId',
+      'centralManagedSeen',
+    ])
     if (seq !== loadAccountsSeq) return
     availableAccounts = accounts
-    const selected = accounts.find((account) => account.id === Number(saved)) || (centralManagedSeen ? undefined : accounts[0])
+    const selected =
+      accounts.find((account) => account.id === Number(saved)) ||
+      (centralManagedSeen ? undefined : accounts[0])
     $('accountSelect').innerHTML = ''
     accounts.forEach((account) => {
       const option = document.createElement('option')
@@ -185,30 +190,48 @@ async function changeCapacity(release = false) {
   const accountId = activeAccountId
   const input = $('intervalInput').value.trim()
   const interval = input === '' ? null : Number(input)
-  if (!release && interval !== null && (!Number.isInteger(interval) || interval < 0 || interval > 1440)) {
+  if (
+    !release &&
+    interval !== null &&
+    (!Number.isInteger(interval) || interval < 0 || interval > 1440)
+  ) {
     $('capacityError').textContent = 'Informe um intervalo inteiro de 0 a 1440 minutos.'
     return
   }
-  if (release && !confirm('Liberar somente o intervalo da última tentativa com falha? O consumo automático desta extensão será pausado.')) return
+  if (
+    release &&
+    !confirm(
+      'Liberar somente o intervalo da última tentativa com falha? O consumo automático desta extensão será pausado.',
+    )
+  )
+    return
   capacityBusy = true
   capacitySeq++
   renderCapacity()
   try {
     if (release) {
-      await chrome.storage.local.set({ autoRun: false, autoRunManuallyPaused: true, autoRunManaged: false,
-        localPauseReason: { accountId, code: 'maintenance_pause' } })
+      await chrome.storage.local.set({
+        autoRun: false,
+        autoRunManuallyPaused: true,
+        autoRunManaged: false,
+        localPauseReason: { accountId, code: 'maintenance_pause' },
+      })
       updateAutoRunButton()
     }
     const value = await request(capacityPath(accountId), {
       method: release ? 'POST' : 'PATCH',
-      body: JSON.stringify(release
-        ? { action: 'release_failed_interval', confirm: true }
-        : { dailyLimitOverride: capacity.dailyLimitOverride, intervalMinutesOverride: interval }),
+      body: JSON.stringify(
+        release
+          ? { action: 'release_failed_interval', confirm: true }
+          : { dailyLimitOverride: capacity.dailyLimitOverride, intervalMinutesOverride: interval },
+      ),
     })
     if (accountId !== activeAccountId) return
     capacityInputAccount = 0
     acceptCapacity(value, accountId)
-    $('capacityError').textContent = release ? 'Intervalo liberado. Inicie o próximo trabalho manualmente.' : 'Intervalo salvo.'
+    $('capacityError').textContent = release
+      ? 'Intervalo liberado. Inicie o próximo trabalho manualmente.'
+      : 'Intervalo salvo.'
     loadQueue()
   } catch (error) {
     if (accountId === activeAccountId) $('capacityError').textContent = error.message
@@ -256,18 +279,20 @@ function loadQueue() {
           : review
             ? 'Revisar resultado no painel'
             : locked
-            ? 'Em uso em outra aba'
-            : job.jobStatus === 'pending'
-              ? 'Abrir e preencher'
-              : job.jobStatus === 'awaiting_confirmation'
-                ? 'Preencher novamente'
-                : 'Retomar preenchimento'
+              ? 'Em uso em outra aba'
+              : job.jobStatus === 'pending'
+                ? 'Abrir e preencher'
+                : job.jobStatus === 'awaiting_confirmation'
+                  ? 'Preencher novamente'
+                  : 'Retomar preenchimento'
         card.innerHTML = `<div class="vehicle-top"><strong>${Number(job.year)} ${escapeHtml(job.make)} ${escapeHtml(job.model)}</strong><span class="status ${locked ? 'locked' : escapeHtml(job.jobStatus)}">${job.publishUncertain ? 'Resultado incerto' : review ? (job.reviewKind === 'fill_incomplete' ? 'Preenchimento parcial' : job.reviewKind === 'manual_review' ? 'Revisão manual' : 'A revisar') : locked ? 'Em execução' : statusLabel(job.jobStatus)}</span></div><small>${Number(job.km).toLocaleString('pt-BR')} km · ${Number(job.price).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 })} · ${Number(job.imageCount || 0)} fotos</small><div class="job-meta">Trabalho #${Number(job.jobId)} · ${escapeHtml(job.accountLabel)}${job.errorCode ? ' · ' + escapeHtml(job.errorCode) : ''}</div><button data-id="${Number(job.jobId)}" ${locked ? 'disabled title="Resolva a pendência no painel antes de repetir."' : ''}>${action}</button>`
         const hide = document.createElement('button')
         hide.type = 'button'
         hide.className = 'hide-job'
         hide.textContent = '×'
-        hide.title = locked ? 'Revise a execução no painel antes de retirar.' : 'Retirar da fila da extensão'
+        hide.title = locked
+          ? 'Revise a execução no painel antes de retirar.'
+          : 'Retirar da fila da extensão'
         hide.setAttribute('aria-label', 'Retirar trabalho #' + Number(job.jobId) + ' da extensão')
         hide.disabled = Boolean(job.locked || job.publishUncertain)
         hide.onclick = () => void hideQueueJob(job.jobId, activeAccountId, hide)
@@ -347,22 +372,22 @@ async function openJob(jobId) {
   }
 }
 const consumerDiagnosticLabels = {
-  "consumer_paused": "Consumo pausado",
-  "execution_pending": "Execução anterior pendente",
-  "session_missing": "Sessão ausente",
-  "api_unauthorized": "API não autorizada",
-  "queue_http_error": "Falha ao consultar fila",
-  "daily_limit": "Limite diário atingido",
-  "operational_interval": "Aguardando intervalo",
-  "scheduled_wait": "Aguardando agendamento",
-  "no_eligible_job": "Nenhum trabalho elegível",
-  "queue_empty": "Fila vazia",
-  "job_selected": "Trabalho selecionado",
-  "facebook_not_ready": "Marketplace não disponível",
-  "prepare_rejected": "Preparação recusada",
-  "dispatch_confirmed": "Preenchimento entregue",
-  "dispatch_failed": "Falha ao entregar preenchimento",
-  "consumer_check_failed": "Falha ao verificar fila"
+  consumer_paused: 'Consumo pausado',
+  execution_pending: 'Execução anterior pendente',
+  session_missing: 'Sessão ausente',
+  api_unauthorized: 'API não autorizada',
+  queue_http_error: 'Falha ao consultar fila',
+  daily_limit: 'Limite diário atingido',
+  operational_interval: 'Aguardando intervalo',
+  scheduled_wait: 'Aguardando agendamento',
+  no_eligible_job: 'Nenhum trabalho elegível',
+  queue_empty: 'Fila vazia',
+  job_selected: 'Trabalho selecionado',
+  facebook_not_ready: 'Marketplace não disponível',
+  prepare_rejected: 'Preparação recusada',
+  dispatch_confirmed: 'Preenchimento entregue',
+  dispatch_failed: 'Falha ao entregar preenchimento',
+  consumer_check_failed: 'Falha ao verificar fila',
 }
 async function localDiagnostics() {
   const accountId = activeAccountId
@@ -376,26 +401,44 @@ async function showConsumerDiagnostic() {
   const history = await localDiagnostics()
   if (accountId !== activeAccountId) return
   const last = history.at(-1)
-  const {pendingResults} = await chrome.storage.local.get('pendingResults')
+  const { pendingResults } = await chrome.storage.local.get('pendingResults')
   if (accountId !== activeAccountId) return
-  const conflicts = Object.values(pendingResults || {}).filter(entry=>entry.rejectedAt && !entry.resolvedAt && (!entry.accountId || entry.accountId===accountId))
+  const conflicts = Object.values(pendingResults || {}).filter(
+    (entry) =>
+      entry.rejectedAt && !entry.resolvedAt && (!entry.accountId || entry.accountId === accountId),
+  )
   $('consumerDiagnostic').textContent = conflicts.length
-    ? 'Resultado(s) em conflito: '+conflicts.map(entry=>'#'+Number(entry.jobId)).join(', ')+'. Evidências preservadas. Confira Publicações e o Facebook.'
+    ? 'Resultado(s) em conflito: ' +
+      conflicts.map((entry) => '#' + Number(entry.jobId)).join(', ') +
+      '. Evidências preservadas. Confira Publicações e o Facebook.'
     : last
-      ? (consumerDiagnosticLabels[last.code] || last.code) + ' · ' + new Date(last.at).toLocaleString('pt-BR')
+      ? (consumerDiagnosticLabels[last.code] || last.code) +
+        ' · ' +
+        new Date(last.at).toLocaleString('pt-BR')
       : 'Nenhuma verificação registrada.'
 }
 $('exportDiagnostics').onclick = async () => {
   const accountId = activeAccountId
   const history = await localDiagnostics()
   if (!accountId || accountId !== activeAccountId) return
-  const {pendingResults} = await chrome.storage.local.get('pendingResults')
-  if(accountId!==activeAccountId)return
-  const conflicts=Object.values(pendingResults||{}).filter(entry=>entry.rejectedAt && (!entry.accountId || entry.accountId===accountId)).map(entry=>({
-    jobId:entry.jobId,accountId:entry.accountId||null,rejectedAt:entry.rejectedAt,conflictCode:entry.conflictCode,conflictId:entry.conflictId||null,resolvedAt:entry.resolvedAt||null,resolution:entry.resolution||null,
-    reportedPublished:entry.payload?.published===true,reportedPublishAttempted:entry.payload?.publishAttempted===true,
-  }))
-  const url = URL.createObjectURL(new Blob([JSON.stringify({history,conflicts}, null, 2)], { type: 'application/json' }))
+  const { pendingResults } = await chrome.storage.local.get('pendingResults')
+  if (accountId !== activeAccountId) return
+  const conflicts = Object.values(pendingResults || {})
+    .filter((entry) => entry.rejectedAt && (!entry.accountId || entry.accountId === accountId))
+    .map((entry) => ({
+      jobId: entry.jobId,
+      accountId: entry.accountId || null,
+      rejectedAt: entry.rejectedAt,
+      conflictCode: entry.conflictCode,
+      conflictId: entry.conflictId || null,
+      resolvedAt: entry.resolvedAt || null,
+      resolution: entry.resolution || null,
+      reportedPublished: entry.payload?.published === true,
+      reportedPublishAttempted: entry.payload?.publishAttempted === true,
+    }))
+  const url = URL.createObjectURL(
+    new Blob([JSON.stringify({ history, conflicts }, null, 2)], { type: 'application/json' }),
+  )
   const link = document.createElement('a')
   link.href = url
   link.download = 'autoflow-perfil-' + accountId + '-diagnostico.json'
@@ -418,24 +461,54 @@ function showManualLaunchError() {
   })
 }
 function effectiveLocalPause(state) {
-  const reason=state.localPauseReason
-  const release=reason?.code==='emergency_pause'?state.releasedEmergencyPause:state.releasedVoluntaryPause
-  return Boolean(state.autoRunManuallyPaused && !(state.centralManagedSeen &&
-    ['operator_pause','emergency_pause'].includes(reason?.code) && reason.accountId===state.activeAccountId &&
-    typeof reason.pauseId==='string' && /^[a-zA-Z0-9_-]{12,100}$/.test(reason.pauseId) &&
-    release?.accountId===state.activeAccountId && release?.instanceId===state.instanceId && release?.pauseId===reason.pauseId))
+  const reason = state.localPauseReason
+  const release =
+    reason?.code === 'emergency_pause' ? state.releasedEmergencyPause : state.releasedVoluntaryPause
+  return Boolean(
+    state.autoRunManuallyPaused &&
+    !(
+      state.centralManagedSeen &&
+      ['operator_pause', 'emergency_pause'].includes(reason?.code) &&
+      reason.accountId === state.activeAccountId &&
+      typeof reason.pauseId === 'string' &&
+      /^[a-zA-Z0-9_-]{12,100}$/.test(reason.pauseId) &&
+      release?.accountId === state.activeAccountId &&
+      release?.instanceId === state.instanceId &&
+      release?.pauseId === reason.pauseId
+    ),
+  )
 }
 function updateAutoRunButton() {
-  chrome.storage.local.get(['autoRun','centralManagedSeen','autoRunManuallyPaused','activeAccountId','instanceId','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause'], (state) => {
-    const {autoRun,centralManagedSeen}=state
-    const autoRunManuallyPaused=effectiveLocalPause(state)
-    $('autoRun').textContent = centralManagedSeen
-      ? (autoRunManuallyPaused ? (state.localPauseReason?.code==='emergency_pause'?'Revisar pausa de emergência':state.localPauseReason?.code==='operator_pause'?'Pausa voluntária — revise no AutoFlow':'Pausa de segurança — revisão necessária') : 'Pausar localmente (emergência)')
-      : (autoRun ? 'Pausar consumo automático' : 'Iniciar consumo automático')
-    if (centralManagedSeen) $('accountSelect').disabled = true
-    $('autoRun').classList.toggle('running', Boolean(autoRun))
-    $('autoRun').setAttribute('aria-pressed', String(Boolean(autoRun)))
-  })
+  chrome.storage.local.get(
+    [
+      'autoRun',
+      'centralManagedSeen',
+      'autoRunManuallyPaused',
+      'activeAccountId',
+      'instanceId',
+      'localPauseReason',
+      'releasedVoluntaryPause',
+      'releasedEmergencyPause',
+    ],
+    (state) => {
+      const { autoRun, centralManagedSeen } = state
+      const autoRunManuallyPaused = effectiveLocalPause(state)
+      $('autoRun').textContent = centralManagedSeen
+        ? autoRunManuallyPaused
+          ? state.localPauseReason?.code === 'emergency_pause'
+            ? 'Revisar pausa de emergência'
+            : state.localPauseReason?.code === 'operator_pause'
+              ? 'Pausa voluntária — revise no AutoFlow'
+              : 'Pausa de segurança — revisão necessária'
+          : 'Pausar localmente (emergência)'
+        : autoRun
+          ? 'Pausar consumo automático'
+          : 'Iniciar consumo automático'
+      if (centralManagedSeen) $('accountSelect').disabled = true
+      $('autoRun').classList.toggle('running', Boolean(autoRun))
+      $('autoRun').setAttribute('aria-pressed', String(Boolean(autoRun)))
+    },
+  )
 }
 function escapeHtml(value) {
   return String(value).replace(
@@ -484,20 +557,23 @@ $('logout').onclick = async () => {
   }
   const { centralManagedSeen } = await chrome.storage.local.get('centralManagedSeen')
   chrome.storage.local.remove(
-    centralManagedSeen ? ['token','refreshToken','user'] : [
-      'token',
-      'refreshToken',
-      'user',
-      'activeAccountId',
-      'pendingJob',
-      'autoRun',
-      'autoRunManaged',
-      'autoRunManuallyPaused',
-      'localPauseReason',
-      'releasedVoluntaryPause','releasedEmergencyPause',
-      'facebookSession',
-      'consumerDiagnostics',
-    ],
+    centralManagedSeen
+      ? ['token', 'refreshToken', 'user']
+      : [
+          'token',
+          'refreshToken',
+          'user',
+          'activeAccountId',
+          'pendingJob',
+          'autoRun',
+          'autoRunManaged',
+          'autoRunManuallyPaused',
+          'localPauseReason',
+          'releasedVoluntaryPause',
+          'releasedEmergencyPause',
+          'facebookSession',
+          'consumerDiagnostics',
+        ],
     () => {
       token = ''
       activeAccountId = 0
@@ -508,34 +584,95 @@ $('logout').onclick = async () => {
 }
 $('refresh').onclick = loadQueue
 $('autoRun').onclick = () =>
-  chrome.storage.local.get(['autoRun','centralManagedSeen','autoRunManuallyPaused','activeAccountId','instanceId','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause'], async (state) => {
-    const {autoRun,centralManagedSeen}=state
-    const autoRunManuallyPaused=effectiveLocalPause(state)
-    if (centralManagedSeen && autoRunManuallyPaused) {
-      const reason=state.localPauseReason
-      if(reason?.code==='emergency_pause'&&reason.accountId===state.activeAccountId&&typeof reason.pauseId==='string'&&
-        /^[a-zA-Z0-9_-]{12,100}$/.test(reason.pauseId)&&window.confirm('Você verificou a conta e os trabalhos pendentes? Liberar apenas esta pausa de emergência local. A política central continuará obrigatória.')){
-        const fresh=await chrome.storage.local.get(['activeAccountId','instanceId','localPauseReason','autoRunManuallyPaused','centralManagedSeen','authNeeded','token','refreshToken','pendingJob','pendingPublish','pendingPublishes','pendingResult','pendingResults'])
-        if(fresh.centralManagedSeen&&fresh.autoRunManuallyPaused&&fresh.activeAccountId===state.activeAccountId&&fresh.instanceId===state.instanceId&&
-          fresh.localPauseReason?.code==='emergency_pause'&&fresh.localPauseReason.pauseId===reason.pauseId&&!fresh.authNeeded&&(fresh.token||fresh.refreshToken)&&
-          !fresh.pendingJob&&!fresh.pendingPublish&&!fresh.pendingResult&&!Object.keys(fresh.pendingPublishes||{}).length&&!Object.values(fresh.pendingResults||{}).some(e=>!e.resolvedAt)){
-          await chrome.storage.local.set({releasedEmergencyPause:{accountId:state.activeAccountId,instanceId:state.instanceId,pauseId:reason.pauseId}})
-          void chrome.runtime.sendMessage({type:'AUTOFLOW_SYNC_AUTONOMY'})
+  chrome.storage.local.get(
+    [
+      'autoRun',
+      'centralManagedSeen',
+      'autoRunManuallyPaused',
+      'activeAccountId',
+      'instanceId',
+      'localPauseReason',
+      'releasedVoluntaryPause',
+      'releasedEmergencyPause',
+    ],
+    async (state) => {
+      const { autoRun, centralManagedSeen } = state
+      const autoRunManuallyPaused = effectiveLocalPause(state)
+      if (centralManagedSeen && autoRunManuallyPaused) {
+        const reason = state.localPauseReason
+        if (
+          reason?.code === 'emergency_pause' &&
+          reason.accountId === state.activeAccountId &&
+          typeof reason.pauseId === 'string' &&
+          /^[a-zA-Z0-9_-]{12,100}$/.test(reason.pauseId) &&
+          window.confirm(
+            'Você verificou a conta e os trabalhos pendentes? Liberar apenas esta pausa de emergência local. A política central continuará obrigatória.',
+          )
+        ) {
+          const fresh = await chrome.storage.local.get([
+            'activeAccountId',
+            'instanceId',
+            'localPauseReason',
+            'autoRunManuallyPaused',
+            'centralManagedSeen',
+            'authNeeded',
+            'token',
+            'refreshToken',
+            'pendingJob',
+            'pendingPublish',
+            'pendingPublishes',
+            'pendingResult',
+            'pendingResults',
+          ])
+          if (
+            fresh.centralManagedSeen &&
+            fresh.autoRunManuallyPaused &&
+            fresh.activeAccountId === state.activeAccountId &&
+            fresh.instanceId === state.instanceId &&
+            fresh.localPauseReason?.code === 'emergency_pause' &&
+            fresh.localPauseReason.pauseId === reason.pauseId &&
+            !fresh.authNeeded &&
+            (fresh.token || fresh.refreshToken) &&
+            !fresh.pendingJob &&
+            !fresh.pendingPublish &&
+            !fresh.pendingResult &&
+            !Object.keys(fresh.pendingPublishes || {}).length &&
+            !Object.values(fresh.pendingResults || {}).some((e) => !e.resolvedAt)
+          ) {
+            await chrome.storage.local.set({
+              releasedEmergencyPause: {
+                accountId: state.activeAccountId,
+                instanceId: state.instanceId,
+                pauseId: reason.pauseId,
+              },
+            })
+            void chrome.runtime.sendMessage({ type: 'AUTOFLOW_SYNC_AUTONOMY' })
+          }
         }
-      }
-      updateAutoRunButton();return
-    }
-    const next = centralManagedSeen ? false : !autoRun
-    chrome.storage.local.set(
-      { autoRun: next, autoRunManuallyPaused: !next, autoRunManaged: false,
-        localPauseReason: next ? null : { accountId: state.activeAccountId, code: centralManagedSeen?'emergency_pause':'operator_pause',
-          pauseId:globalThis.crypto.randomUUID() } },
-      () => {
         updateAutoRunButton()
-        if (next) chrome.runtime.sendMessage({ type: 'AUTOFLOW_RUN_QUEUE' })
-      },
-    )
-  })
+        return
+      }
+      const next = centralManagedSeen ? false : !autoRun
+      chrome.storage.local.set(
+        {
+          autoRun: next,
+          autoRunManuallyPaused: !next,
+          autoRunManaged: false,
+          localPauseReason: next
+            ? null
+            : {
+                accountId: state.activeAccountId,
+                code: centralManagedSeen ? 'emergency_pause' : 'operator_pause',
+                pauseId: globalThis.crypto.randomUUID(),
+              },
+        },
+        () => {
+          updateAutoRunButton()
+          if (next) chrome.runtime.sendMessage({ type: 'AUTOFLOW_RUN_QUEUE' })
+        },
+      )
+    },
+  )
 $('accountSelect').onchange = async () => {
   const { centralManagedSeen } = await chrome.storage.local.get('centralManagedSeen')
   if (centralManagedSeen) {
@@ -557,8 +694,8 @@ $('accountSelect').onchange = async () => {
       autoRunManaged: false,
       autoRunManuallyPaused: false,
       localPauseReason: null,
-      releasedVoluntaryPause:null,
-      releasedEmergencyPause:null,
+      releasedVoluntaryPause: null,
+      releasedEmergencyPause: null,
     },
     () => {
       updateAutoRunButton()

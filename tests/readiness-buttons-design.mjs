@@ -45,29 +45,62 @@ console.log(
   '✓ Readiness buttons: actions preserved, backup confirmation retained, focus and dark theme styled',
 )
 
-const autonomy = readFileSync('src/CentralAutonomyPanel.tsx','utf8')
+const autonomy = readFileSync('src/CentralAutonomyPanel.tsx', 'utf8')
+const normalizedAutonomy = autonomy.replace(/\s+/g, ' ')
 assert(ui.includes('<CentralAutonomyPanel api={api} />'))
-for(const fragment of ['expectedRevision:report.revision',"confirm:'activate_managed_stopped'",
-  "onClick={()=>void apply('pause')}",'Confirmar alteração','Selecionar todos os associados',
-  'Autorização global desligada','Recebido, aplicação não confirmada','Sem sinal recente',
-  'report.activationReadiness.ready','window.setInterval','mutation.current','report.truncated'])
-  assert(autonomy.includes(fragment),'Central autonomy panel missing: '+fragment)
-assert(!autonomy.includes('/extension/jobs/'),'Panel must not dispatch jobs or publish')
-console.log('✓ Central autonomy panel: revision-bound actions, confirmation, batch selection and status wiring.')
+for (const fragment of [
+  'expectedRevision: report.revision',
+  "confirm: 'activate_managed_stopped'",
+  "onClick={() => void apply('pause')}",
+  'Confirmar alteração',
+  'Selecionar todos os associados',
+  'Autorização global desligada',
+  'Recebido, aplicação não confirmada',
+  'Sem sinal recente',
+  'report.activationReadiness.ready',
+  'window.setInterval',
+  'mutation.current',
+  'report.truncated',
+])
+  assert(normalizedAutonomy.includes(fragment), 'Central autonomy panel missing: ' + fragment)
+assert(!autonomy.includes('/extension/jobs/'), 'Panel must not dispatch jobs or publish')
+console.log(
+  '✓ Central autonomy panel: revision-bound actions, confirmation, batch selection and status wiring.',
+)
 
-for(const fragment of ['const controller=new AbortController()','window.setTimeout(refresh,0)',
-  'window.setInterval(refresh,20000)','controller.abort()','window.clearTimeout(initial)',
-  'window.clearInterval(timer)','!signal?.aborted&&id===sequence.current&&!mutation.current'])
-  assert(autonomy.includes(fragment),'Autonomy polling lifecycle missing: '+fragment)
+for (const fragment of [
+  'const controller = new AbortController()',
+  'window.setTimeout(refresh, 0)',
+  'window.setInterval(refresh, 20000)',
+  'controller.abort()',
+  'window.clearTimeout(initial)',
+  'window.clearInterval(timer)',
+  '!signal?.aborted && id === sequence.current && !mutation.current',
+])
+  assert(normalizedAutonomy.includes(fragment), 'Autonomy polling lifecycle missing: ' + fragment)
+assert(!normalizedAutonomy.includes('window.clearInterval(timer); sequence.current++'))
 assert(!autonomy.includes('window.clearInterval(timer);sequence.current++'))
 console.log('✓ Central autonomy polling: deferred initial read, cleanup and stale response fences.')
 
-for(const fragment of ['release_voluntary_pauses','Retomar pausas voluntárias','resumeTargets',
-  "p.pauseRelease?.eligible&&p.pauseRelease.pauseId===t.pauseId","action==='resume'?'/resume'",
-  'Pausa de emergência — revisão local obrigatória','Retomada voluntária solicitada'])
-  assert(autonomy.includes(fragment),'Voluntary resume panel missing: '+fragment)
-const popup=readFileSync('extension/popup.js','utf8')
-for(const fragment of ["centralManagedSeen?'emergency_pause':'operator_pause'",'releasedEmergencyPause',
-  'window.confirm(', 'Revisar pausa de emergência'])
-  assert(popup.includes(fragment),'Emergency review control missing: '+fragment)
-console.log('✓ Voluntary release UI: explicit confirmation, selected generations and separate emergency review.')
+for (const fragment of [
+  'release_voluntary_pauses',
+  'Retomar pausas voluntárias',
+  'resumeTargets',
+  'p.pauseRelease?.eligible && p.pauseRelease.pauseId === t.pauseId',
+  "action === 'resume' ? '/resume'",
+  'Pausa de emergência — revisão local obrigatória',
+  'Retomada voluntária solicitada',
+])
+  assert(normalizedAutonomy.includes(fragment), 'Voluntary resume panel missing: ' + fragment)
+const popup = readFileSync('extension/popup.js', 'utf8')
+const normalizedPopup = popup.replace(/\s+/g, ' ')
+for (const fragment of [
+  "centralManagedSeen ? 'emergency_pause' : 'operator_pause'",
+  'releasedEmergencyPause',
+  'window.confirm(',
+  'Revisar pausa de emergência',
+])
+  assert(normalizedPopup.includes(fragment), 'Emergency review control missing: ' + fragment)
+console.log(
+  '✓ Voluntary release UI: explicit confirmation, selected generations and separate emergency review.',
+)

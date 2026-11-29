@@ -1,4 +1,8 @@
-import { commanderQueryCatalog, runCommanderQuery, QueryToolError } from '../services/commander-query-tools.ts'
+import {
+  commanderQueryCatalog,
+  runCommanderQuery,
+  QueryToolError,
+} from '../services/commander-query-tools.ts'
 import { deepseekText } from '../services/deepseek.ts'
 import { getAiCredentials } from '../services/credential-vault.ts'
 import { logger } from '../lib/logger.ts'
@@ -50,17 +54,23 @@ export async function handleAIRoute(
     return true
   }
   if (req.method === 'GET' && url.pathname === '/api/ai/query-tools') {
-    res.setHeader('Cache-Control','no-store')
-    send(res,200,{tools:commanderQueryCatalog()})
+    res.setHeader('Cache-Control', 'no-store')
+    send(res, 200, { tools: commanderQueryCatalog() })
     return true
   }
   if (req.method === 'POST' && url.pathname === '/api/ai/query-tools/run') {
-    const body=await jsonBody(req) as {tool?:unknown;arguments?:unknown}|null
-    res.setHeader('Cache-Control','no-store')
-    try{send(res,200,runCommanderQuery(db,auth.organizationId,body?.tool,body?.arguments??{}))}
-    catch(error){
-      if(error instanceof QueryToolError)send(res,400,{error:error.message})
-      else{logger.warn('AICommander','Falha na consulta estruturada',{organizationId:auth.organizationId});send(res,500,{error:'Falha na consulta. Confira o painel.'})}
+    const body = (await jsonBody(req)) as { tool?: unknown; arguments?: unknown } | null
+    res.setHeader('Cache-Control', 'no-store')
+    try {
+      send(res, 200, runCommanderQuery(db, auth.organizationId, body?.tool, body?.arguments ?? {}))
+    } catch (error) {
+      if (error instanceof QueryToolError) send(res, 400, { error: error.message })
+      else {
+        logger.warn('AICommander', 'Falha na consulta estruturada', {
+          organizationId: auth.organizationId,
+        })
+        send(res, 500, { error: 'Falha na consulta. Confira o painel.' })
+      }
     }
     return true
   }
@@ -218,7 +228,8 @@ export async function handleAIRoute(
       preview.potentialVehicles.length,
     )
     logger.info('Autopilot', 'Diagnóstico da prévia manual', {
-      organizationId: auth.organizationId, ...summarizeAutopilotDiagnostics(preview.diagnostics),
+      organizationId: auth.organizationId,
+      ...summarizeAutopilotDiagnostics(preview.diagnostics),
     })
     send(res, 200, preview)
     return true
@@ -318,13 +329,17 @@ export async function handleAIRoute(
   if (req.method === 'POST' && url.pathname === '/api/ai/test-key') {
     const b = (await jsonBody(req)) as Record<string, unknown>
     const provider = String(b.provider || 'gemini').toLowerCase()
-    if (!['gemini','openai','deepseek'].includes(provider)) { send(res,400,{error:'Provedor desconhecido.'}); return true }
+    if (!['gemini', 'openai', 'deepseek'].includes(provider)) {
+      send(res, 400, { error: 'Provedor desconhecido.' })
+      return true
+    }
     const settings = getAiCredentials(db, auth.organizationId)
     const key =
       String(b.apiKey || '').trim() ||
       (provider === 'gemini'
         ? settings?.geminiApiKey || process.env.GEMINI_API_KEY
-        : provider === 'deepseek' ? settings.deepseekApiKey || process.env.DEEPSEEK_API_KEY
+        : provider === 'deepseek'
+          ? settings.deepseekApiKey || process.env.DEEPSEEK_API_KEY
           : settings?.openaiApiKey || process.env.OPENAI_API_KEY) ||
       ''
     if (!key) {
@@ -332,10 +347,13 @@ export async function handleAIRoute(
       return true
     }
     if (provider === 'deepseek') {
-      const result = await deepseekText(key, 'Responda somente OK.', {maxTokens:16})
-      if (!result.ok) { send(res,400,{ok:false,error:result.reason}); return true }
+      const result = await deepseekText(key, 'Responda somente OK.', { maxTokens: 16 })
+      if (!result.ok) {
+        send(res, 400, { ok: false, error: result.reason })
+        return true
+      }
       recordAiAudit(db, auth.organizationId, auth.userId, 'api_key_test', 'tested', 'deepseek')
-      send(res,200,{ok:true,message:'✓ DeepSeek Flash respondeu com sucesso.'})
+      send(res, 200, { ok: true, message: '✓ DeepSeek Flash respondeu com sucesso.' })
       return true
     }
     if (provider === 'gemini') {

@@ -467,12 +467,19 @@ export async function runAutopilotPipeline(
 ): Promise<AutopilotResult> {
   return coordinateAutopilot(db, organizationId, automatic, async (ownsLease) => {
     const transfers = automatic ? redistributeOfflinePendingJobs(db, organizationId, ownsLease) : []
-    if (transfers.length) logger.info('Autopilot', 'Trabalhos pendentes redistribuídos', {
-      organizationId, count: transfers.length, transfers,
-    })
+    if (transfers.length)
+      logger.info('Autopilot', 'Trabalhos pendentes redistribuídos', {
+        organizationId,
+        count: transfers.length,
+        transfers,
+      })
     const result = await planAutopilotJobs(db, organizationId, userId, automatic, ownsLease)
     return transfers.length
-      ? { ...result, message: result.message + ' Trabalhos redistribuídos: ' + transfers.length + '.', transfers }
+      ? {
+          ...result,
+          message: result.message + ' Trabalhos redistribuídos: ' + transfers.length + '.',
+          transfers,
+        }
       : result
   })
 }
@@ -503,10 +510,9 @@ async function planAutopilotJobs(
       AND a.last_seen_at IS NOT NULL AND datetime(a.last_seen_at)>=datetime('now','-5 minutes') GROUP BY a.id`,
     )
     .all(dailyLimit, dailyLimit, organizationId) as Array<{ id: number; remaining: number }>
-  const remainingCapacity = accountCapacity.filter(account => eligibleConsumer(account.id)).reduce(
-    (total, account) => total + Math.max(0, Number(account.remaining) || 0),
-    0,
-  )
+  const remainingCapacity = accountCapacity
+    .filter((account) => eligibleConsumer(account.id))
+    .reduce((total, account) => total + Math.max(0, Number(account.remaining) || 0), 0)
 
   // 1. Fetch available accounts
   const accounts = db
@@ -522,7 +528,7 @@ async function planAutopilotJobs(
     status: string
   }>
 
-  const eligibleAccounts = accounts.filter(account => eligibleConsumer(account.id))
+  const eligibleAccounts = accounts.filter((account) => eligibleConsumer(account.id))
   if (!eligibleAccounts.length) {
     return {
       ok: true,
@@ -591,7 +597,9 @@ async function planAutopilotJobs(
       (vehicle) => publicationReadinessIssues(vehicle, vehicle.imageCount, false).length === 0,
     )
     .filter((vehicle) => !publicationDuplicateRisk(db, organizationId, vehicle.id))
-    .filter((vehicle) => findBestAccountForVehicle(db, organizationId, vehicle.id, routingMode) !== null)
+    .filter(
+      (vehicle) => findBestAccountForVehicle(db, organizationId, vehicle.id, routingMode) !== null,
+    )
     .slice(0, automatic ? Math.min(20, remainingCapacity) : remainingCapacity)
   if (!eligibleVehicles.length) {
     return {
@@ -657,9 +665,9 @@ async function planAutopilotJobs(
     }
     // Refresh pacing for profiles that may have connected during description
     // preparation. Final routing also rechecks eligibility in this transaction.
-    const currentAccounts = db.prepare(
-      'SELECT id FROM social_accounts WHERE organization_id=?',
-    ).all(organizationId) as Array<{ id: number }>
+    const currentAccounts = db
+      .prepare('SELECT id FROM social_accounts WHERE organization_id=?')
+      .all(organizationId) as Array<{ id: number }>
     for (const account of currentAccounts) {
       const lastActivity = lastProfileActivityAt(db, organizationId, account.id)
       const pacing = profileCapacity(db, organizationId, account.id)

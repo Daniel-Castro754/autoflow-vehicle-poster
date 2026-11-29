@@ -19,8 +19,11 @@ export interface AvailableAccount {
 export type RoutingMode = 'default' | 'autopilot_manual' | 'autopilot_recurring'
 
 export function consumerRoutingEligible(state: string, mode: RoutingMode) {
-  return mode === 'default' || state === 'enabled' ||
+  return (
+    mode === 'default' ||
+    state === 'enabled' ||
     (mode === 'autopilot_manual' && state === 'unknown')
+  )
 }
 
 export function findBestAccountForVehicle(

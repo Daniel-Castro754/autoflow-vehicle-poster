@@ -552,9 +552,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       })
     )
       return
-    if (await handleAutonomyPolicyRoute(req, res, url, auth, {
-      db, send, jsonBody, isAdmin, activeSession: () => activeSession(auth), allowedExtensionAccount,
-    })) return
+    if (
+      await handleAutonomyPolicyRoute(req, res, url, auth, {
+        db,
+        send,
+        jsonBody,
+        isAdmin,
+        activeSession: () => activeSession(auth),
+        allowedExtensionAccount,
+      })
+    )
+      return
     if (handleOperationsRoute(req, res, url, auth, db, send, isAdmin(auth))) return
     if (vehicleModule.read(req, res, url, auth)) return
     if (await vehicleModule.photos(req, res, url, auth)) return

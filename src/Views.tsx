@@ -729,7 +729,11 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
     )
       return
     const current = pageJobs.find((job) => job.id === id),
-      confirmNoPublication = (status === 'pending' || status === 'canceled') && Boolean(current?.status === 'awaiting_confirmation' || current?.fillReport?.publishAttempted)
+      confirmNoPublication =
+        (status === 'pending' || status === 'canceled') &&
+        Boolean(
+          current?.status === 'awaiting_confirmation' || current?.fillReport?.publishAttempted,
+        )
     if (
       confirmNoPublication &&
       !window.confirm(
@@ -2618,7 +2622,8 @@ export function ReportsView({ api, vehicles }: { api: ApiFn; vehicles: Vehicle[]
       const { job } = await api<{ job: Pick<Job, 'id' | 'status' | 'fillReport'> }>(
         `/publications/${jobId}`,
       )
-      const confirmNoPublication = job.status === 'awaiting_confirmation' || Boolean(job.fillReport?.publishAttempted)
+      const confirmNoPublication =
+        job.status === 'awaiting_confirmation' || Boolean(job.fillReport?.publishAttempted)
       if (
         confirmNoPublication &&
         !window.confirm(
@@ -3481,7 +3486,12 @@ export function SettingsView({
         method: 'POST',
         body: JSON.stringify({
           provider,
-          apiKey: provider === 'gemini' ? geminiApiKey : provider === 'deepseek' ? deepseekApiKey : openaiApiKey,
+          apiKey:
+            provider === 'gemini'
+              ? geminiApiKey
+              : provider === 'deepseek'
+                ? deepseekApiKey
+                : openaiApiKey,
         }),
       })
       setTestKeyStatus(res.message)
@@ -4175,8 +4185,8 @@ export function SettingsView({
           <div className="settings-content">
             <h2>Inteligência Artificial & Chaves de API</h2>
             <p>
-              Configure suas chaves da API Gemini, OpenAI ou DeepSeek para potencializar o gerador de
-              descrições e o leitor de anúncios.
+              Configure suas chaves da API Gemini, OpenAI ou DeepSeek para potencializar o gerador
+              de descrições e o leitor de anúncios.
             </p>
             <div className="settings-fields">
               <label>
@@ -4333,22 +4343,62 @@ export function SettingsView({
                 <FieldLabel help="Chave DeepSeek armazenada no cofre local. O teste faz uma chamada curta e pode consumir créditos.">
                   DeepSeek API Key
                 </FieldLabel>
-                <div style={{display:'flex',gap:8,marginTop:4}}>
-                  <input name="deepseekApiKey" type="password" autoComplete="new-password"
+                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                  <input
+                    name="deepseekApiKey"
+                    type="password"
+                    autoComplete="new-password"
                     value={deepseekApiKey}
-                    onChange={e=>{setDeepseekApiKey(e.target.value);setClearDeepseekKey(false)}}
-                    placeholder={deepseekKeyConfigured?'Chave salva — digite apenas para substituir':'Cole a chave DeepSeek'}
-                    style={{flex:1}}/>
-                  <button type="button" className="secondary" disabled={testingKey!==null||clearDeepseekKey}
-                    onClick={()=>void testKey('deepseek')}><Sparkles size={14}/>{testingKey==='deepseek'?'Testando...':'Testar DeepSeek'}</button>
+                    onChange={(e) => {
+                      setDeepseekApiKey(e.target.value)
+                      setClearDeepseekKey(false)
+                    }}
+                    placeholder={
+                      deepseekKeyConfigured
+                        ? 'Chave salva — digite apenas para substituir'
+                        : 'Cole a chave DeepSeek'
+                    }
+                    style={{ flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={testingKey !== null || clearDeepseekKey}
+                    onClick={() => void testKey('deepseek')}
+                  >
+                    <Sparkles size={14} />
+                    {testingKey === 'deepseek' ? 'Testando...' : 'Testar DeepSeek'}
+                  </button>
                 </div>
-                <small>{deepseekKeyConfigured?'Configurada ('+(deepseekKeySource==='database'?'banco local':'ambiente')+').':'Ainda não configurada.'} Modelo: deepseek-flash. </small>
-                <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noreferrer">Obter chave</a>
-                {deepseekKeySource==='database'&&<button type="button" className="secondary" onClick={()=>{
-                  if(window.confirm('Remover a chave DeepSeek salva no banco ao salvar as configurações?')){
-                    setClearDeepseekKey(true);setDeepseekApiKey('')
-                  }
-                }}>{clearDeepseekKey?'Remoção pendente ao salvar':'Remover chave salva'}</button>}
+                <small>
+                  {deepseekKeyConfigured
+                    ? 'Configurada (' +
+                      (deepseekKeySource === 'database' ? 'banco local' : 'ambiente') +
+                      ').'
+                    : 'Ainda não configurada.'}{' '}
+                  Modelo: deepseek-flash.{' '}
+                </small>
+                <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noreferrer">
+                  Obter chave
+                </a>
+                {deepseekKeySource === 'database' && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          'Remover a chave DeepSeek salva no banco ao salvar as configurações?',
+                        )
+                      ) {
+                        setClearDeepseekKey(true)
+                        setDeepseekApiKey('')
+                      }
+                    }}
+                  >
+                    {clearDeepseekKey ? 'Remoção pendente ao salvar' : 'Remover chave salva'}
+                  </button>
+                )}
               </label>
             </div>
 

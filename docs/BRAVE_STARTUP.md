@@ -12,7 +12,11 @@ somente perfis cujo comportamento existente foi revisado pelo operador.
    Default ou Profile N já existentes. Exemplo fictício:
 
 ```json
-{"version":1,"organizationId":12,"profiles":[{"id":8,"name":"Comercial","directory":"Default","enabled":false}]}
+{
+  "version": 1,
+  "organizationId": 12,
+  "profiles": [{ "id": 8, "name": "Comercial", "directory": "Default", "enabled": false }]
+}
 ```
 
 3. Habilite somente os perfis aprovados. Execute

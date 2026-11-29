@@ -21,22 +21,33 @@ async function refreshSession() {
     }
     let response
     try {
-      response = await fetchWithRetry(`${API}/auth/extension/refresh`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken }),
-      }, { attempts: 1, timeoutMs: 8000 })
+      response = await fetchWithRetry(
+        `${API}/auth/extension/refresh`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken }),
+        },
+        { attempts: 1, timeoutMs: 8000 },
+      )
     } catch {
       // A temporary API outage must not log out the extension.
       return null
     }
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) {
-        const current = await chrome.storage.local.get(['refreshToken','activeAccountId'])
+        const current = await chrome.storage.local.get(['refreshToken', 'activeAccountId'])
         if (current.refreshToken === refreshToken) {
           await chrome.storage.local.remove(['token', 'refreshToken'])
-          await chrome.storage.local.set({ autoRun: false, autoRunManuallyPaused: true, authNeeded: true,
-            localPauseReason: { accountId: current.activeAccountId, code: 'authentication_required' } })
+          await chrome.storage.local.set({
+            autoRun: false,
+            autoRunManuallyPaused: true,
+            authNeeded: true,
+            localPauseReason: {
+              accountId: current.activeAccountId,
+              code: 'authentication_required',
+            },
+          })
         }
       }
       return null
@@ -141,9 +152,14 @@ async function launchManualJob(jobId, accountId, instanceId) {
       throw new Error('Trabalho ou perfil inválido.')
     if (!/^[a-zA-Z0-9_-]{12,100}$/.test(instanceId))
       throw new Error('Identificação local da extensão inválida. Reabra a extensão.')
-    const { pendingJob, pendingResults } = await chrome.storage.local.get(['pendingJob','pendingResults'])
+    const { pendingJob, pendingResults } = await chrome.storage.local.get([
+      'pendingJob',
+      'pendingResults',
+    ])
     if (hasQuarantinedResult(pendingResults, jobId))
-      throw new Error('Este trabalho possui resultado em conflito. Confira Publicações e o Facebook antes de qualquer nova execução.')
+      throw new Error(
+        'Este trabalho possui resultado em conflito. Confira Publicações e o Facebook antes de qualquer nova execução.',
+      )
     if (pendingJob?.jobId)
       throw new Error(
         `O trabalho #${pendingJob.jobId} já está ativo. Conclua-o ou feche a aba anterior.`,
@@ -306,7 +322,8 @@ async function recordConsumerDecision(accountId, code, details = {}) {
       last.jobId === data.jobId &&
       last.httpStatus === data.httpStatus &&
       Date.now() - last.at < 300000
-    ) return
+    )
+      return
     const entry = { ...data, at: Date.now() }
     await chrome.storage.local.set({ consumerDiagnostics: [...history, entry].slice(-200) })
     console.info('AutoFlow: decisão operacional', entry)
@@ -321,76 +338,191 @@ async function recordConsumerDecision(accountId, code, details = {}) {
 // clears the original pause or can overwrite a new safety/emergency pause.
 function localPaused(state) {
   if (!state.autoRunManuallyPaused) return false
-  const reason=state.localPauseReason
-  const release=reason?.code==='emergency_pause'?state.releasedEmergencyPause:state.releasedVoluntaryPause
-  return !(state.centralManagedSeen && ['operator_pause','emergency_pause'].includes(reason?.code) &&
-    reason.accountId===state.activeAccountId && typeof reason.pauseId==='string' &&
+  const reason = state.localPauseReason
+  const release =
+    reason?.code === 'emergency_pause' ? state.releasedEmergencyPause : state.releasedVoluntaryPause
+  return !(
+    state.centralManagedSeen &&
+    ['operator_pause', 'emergency_pause'].includes(reason?.code) &&
+    reason.accountId === state.activeAccountId &&
+    typeof reason.pauseId === 'string' &&
     /^[a-zA-Z0-9_-]{12,100}$/.test(reason.pauseId) &&
-    release?.accountId===state.activeAccountId && release?.instanceId===state.instanceId &&
-    release?.pauseId===reason.pauseId)
+    release?.accountId === state.activeAccountId &&
+    release?.instanceId === state.instanceId &&
+    release?.pauseId === reason.pauseId
+  )
 }
-async function acceptVoluntaryRelease(command,policy,original,offer) {
-  if(!command||!offer||command.pauseId!==offer.pauseId||command.revision!==offer.revision||!isKnownPolicy(policy,original.activeAccountId)||policy.enforcement!=='managed_guard'||
-    !policy.profile.desiredAutomaticConsumption||command.revision!==policy.revision||
-    command.accountId!==original.activeAccountId||command.instanceId!==original.instanceId||
-    !Number.isSafeInteger(command.expiresAt)||command.expiresAt<=Date.now()||
-    command.expiresAt>Date.now()+180000||typeof command.pauseId!=='string'||
-    !/^[a-zA-Z0-9_-]{12,100}$/.test(command.pauseId))return
-  const state=await chrome.storage.local.get(['activeAccountId','instanceId','token','refreshToken','centralManagedSeen',
-    'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause','authNeeded','pendingJob','pendingPublish','pendingPublishes','pendingResult','pendingResults'])
-  if(!state.centralManagedSeen||state.activeAccountId!==original.activeAccountId||state.instanceId!==original.instanceId||
-    (!state.token&&!state.refreshToken)||state.authNeeded||classifiedLocalPause(state)!=='operator_pause'||
-    state.localPauseReason?.pauseId!==command.pauseId||state.pendingJob||state.pendingPublish||state.pendingResult||
-    Object.keys(state.pendingPublishes||{}).length||Object.values(state.pendingResults||{}).some(e=>!e.resolvedAt))return
+async function acceptVoluntaryRelease(command, policy, original, offer) {
+  if (
+    !command ||
+    !offer ||
+    command.pauseId !== offer.pauseId ||
+    command.revision !== offer.revision ||
+    !isKnownPolicy(policy, original.activeAccountId) ||
+    policy.enforcement !== 'managed_guard' ||
+    !policy.profile.desiredAutomaticConsumption ||
+    command.revision !== policy.revision ||
+    command.accountId !== original.activeAccountId ||
+    command.instanceId !== original.instanceId ||
+    !Number.isSafeInteger(command.expiresAt) ||
+    command.expiresAt <= Date.now() ||
+    command.expiresAt > Date.now() + 180000 ||
+    typeof command.pauseId !== 'string' ||
+    !/^[a-zA-Z0-9_-]{12,100}$/.test(command.pauseId)
+  )
+    return
+  const state = await chrome.storage.local.get([
+    'activeAccountId',
+    'instanceId',
+    'token',
+    'refreshToken',
+    'centralManagedSeen',
+    'autoRunManuallyPaused',
+    'localPauseReason',
+    'releasedVoluntaryPause',
+    'releasedEmergencyPause',
+    'authNeeded',
+    'pendingJob',
+    'pendingPublish',
+    'pendingPublishes',
+    'pendingResult',
+    'pendingResults',
+  ])
+  if (
+    !state.centralManagedSeen ||
+    state.activeAccountId !== original.activeAccountId ||
+    state.instanceId !== original.instanceId ||
+    (!state.token && !state.refreshToken) ||
+    state.authNeeded ||
+    classifiedLocalPause(state) !== 'operator_pause' ||
+    state.localPauseReason?.pauseId !== command.pauseId ||
+    state.pendingJob ||
+    state.pendingPublish ||
+    state.pendingResult ||
+    Object.keys(state.pendingPublishes || {}).length ||
+    Object.values(state.pendingResults || {}).some((e) => !e.resolvedAt)
+  )
+    return
   // Even a concurrent new emergency pause is not affected by this marker.
-  await chrome.storage.local.set({releasedVoluntaryPause:{accountId:state.activeAccountId,instanceId:state.instanceId,pauseId:command.pauseId}})
-  managedApplication=null
+  await chrome.storage.local.set({
+    releasedVoluntaryPause: {
+      accountId: state.activeAccountId,
+      instanceId: state.instanceId,
+      pauseId: command.pauseId,
+    },
+  })
+  managedApplication = null
 }
 function classifiedLocalPause(state) {
   if (state.authNeeded) return 'authentication_required'
   if (!localPaused(state)) return 'none'
   const reason = state.localPauseReason
   return reason?.accountId === state.activeAccountId &&
-    ['operator_pause','maintenance_pause','authentication_required','facebook_not_ready','dispatch_failed','result_conflict','emergency_pause'].includes(reason.code)
-    ? reason.code : 'legacy_unknown'
+    [
+      'operator_pause',
+      'maintenance_pause',
+      'authentication_required',
+      'facebook_not_ready',
+      'dispatch_failed',
+      'result_conflict',
+      'emergency_pause',
+    ].includes(reason.code)
+    ? reason.code
+    : 'legacy_unknown'
 }
 function stagedObservation(state) {
-  if (typeof state.instanceId !== 'string' || !/^[a-zA-Z0-9_-]{1,120}$/.test(state.instanceId)) return undefined
-  const receipt = managedApplication?.accountId===state.activeAccountId && managedApplication?.instanceId===state.instanceId
-    ? managedApplication : stagedPolicyReceipt
-  return { protocol:/^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId) ? 2 : 1, instanceId:state.instanceId,
-    receivedRevision:receipt?.accountId === state.activeAccountId && receipt?.instanceId === state.instanceId ? receipt.revision : null,
-    localPause:classifiedLocalPause(state) }
+  if (typeof state.instanceId !== 'string' || !/^[a-zA-Z0-9_-]{1,120}$/.test(state.instanceId))
+    return undefined
+  const receipt =
+    managedApplication?.accountId === state.activeAccountId &&
+    managedApplication?.instanceId === state.instanceId
+      ? managedApplication
+      : stagedPolicyReceipt
+  return {
+    protocol: /^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId) ? 2 : 1,
+    instanceId: state.instanceId,
+    receivedRevision:
+      receipt?.accountId === state.activeAccountId && receipt?.instanceId === state.instanceId
+        ? receipt.revision
+        : null,
+    localPause: classifiedLocalPause(state),
+  }
 }
 function isKnownPolicy(value, accountId) {
-  return value?.schemaVersion === 1 && ['staged_only','managed_guard'].includes(value.enforcement) &&
-    Number.isSafeInteger(value.revision) && value.revision >= 0 &&
-    typeof value.enabled === 'boolean' && value.profile?.accountId === accountId &&
-    ['disabled','manual','supervised','full'].includes(value.profile?.desiredMode) &&
-    value.profile.desiredAutomaticConsumption === (value.enabled && ['supervised','full'].includes(value.profile.desiredMode))
+  return (
+    value?.schemaVersion === 1 &&
+    ['staged_only', 'managed_guard'].includes(value.enforcement) &&
+    Number.isSafeInteger(value.revision) &&
+    value.revision >= 0 &&
+    typeof value.enabled === 'boolean' &&
+    value.profile?.accountId === accountId &&
+    ['disabled', 'manual', 'supervised', 'full'].includes(value.profile?.desiredMode) &&
+    value.profile.desiredAutomaticConsumption ===
+      (value.enabled && ['supervised', 'full'].includes(value.profile.desiredMode))
+  )
 }
 // This only reports that the local extension can reach AutoFlow.
 // It does not assert Facebook login, DOM readiness or a successful publication.
 async function reportExtensionPresence(previousReport) {
-  const state = await chrome.storage.local.get(['activeAccountId', 'token', 'refreshToken', 'consumerDiagnostics', 'autoRun',
-    'instanceId','autoRunManuallyPaused','authNeeded','localPauseReason','centralManagedSeen','releasedVoluntaryPause','releasedEmergencyPause'])
+  const state = await chrome.storage.local.get([
+    'activeAccountId',
+    'token',
+    'refreshToken',
+    'consumerDiagnostics',
+    'autoRun',
+    'instanceId',
+    'autoRunManuallyPaused',
+    'authNeeded',
+    'localPauseReason',
+    'centralManagedSeen',
+    'releasedVoluntaryPause',
+    'releasedEmergencyPause',
+  ])
   if (!state.activeAccountId || (!state.token && !state.refreshToken)) return
   const diagnostic = Array.isArray(state.consumerDiagnostics)
-    ? [...state.consumerDiagnostics].reverse().find((entry) => entry.accountId === state.activeAccountId)
+    ? [...state.consumerDiagnostics]
+        .reverse()
+        .find((entry) => entry.accountId === state.activeAccountId)
     : undefined
   // Compare only operational metadata, never credentials.
   const autonomySync = stagedObservation(state)
-  const application=managedApplication
-  const autonomyApplication=application && application.accountId===state.activeAccountId &&
-    application.instanceId===state.instanceId && application.revision===autonomySync?.receivedRevision &&
-    application.running===Boolean(state.autoRun) && (!application.running || classifiedLocalPause(state)==='none') &&
-    Date.now()>=application.checkedAt && Date.now()-application.checkedAt<=60000
-      ? {instanceId:application.instanceId,revision:application.revision,running:application.running} : undefined
-  const autonomyPause=autonomySync?.protocol===2&&autonomySync.localPause==='operator_pause'&&
-    Number.isSafeInteger(autonomySync.receivedRevision)&&!state.autoRun&&
-    typeof state.localPauseReason?.pauseId==='string'&&/^[a-zA-Z0-9_-]{12,100}$/.test(state.localPauseReason.pauseId)
-    ? {instanceId:state.instanceId,pauseId:state.localPauseReason.pauseId,revision:autonomySync.receivedRevision}:undefined
-  const reportKey = JSON.stringify([state.activeAccountId, Boolean(state.autoRun), diagnostic, autonomySync,autonomyApplication,autonomyPause])
+  const application = managedApplication
+  const autonomyApplication =
+    application &&
+    application.accountId === state.activeAccountId &&
+    application.instanceId === state.instanceId &&
+    application.revision === autonomySync?.receivedRevision &&
+    application.running === Boolean(state.autoRun) &&
+    (!application.running || classifiedLocalPause(state) === 'none') &&
+    Date.now() >= application.checkedAt &&
+    Date.now() - application.checkedAt <= 60000
+      ? {
+          instanceId: application.instanceId,
+          revision: application.revision,
+          running: application.running,
+        }
+      : undefined
+  const autonomyPause =
+    autonomySync?.protocol === 2 &&
+    autonomySync.localPause === 'operator_pause' &&
+    Number.isSafeInteger(autonomySync.receivedRevision) &&
+    !state.autoRun &&
+    typeof state.localPauseReason?.pauseId === 'string' &&
+    /^[a-zA-Z0-9_-]{12,100}$/.test(state.localPauseReason.pauseId)
+      ? {
+          instanceId: state.instanceId,
+          pauseId: state.localPauseReason.pauseId,
+          revision: autonomySync.receivedRevision,
+        }
+      : undefined
+  const reportKey = JSON.stringify([
+    state.activeAccountId,
+    Boolean(state.autoRun),
+    diagnostic,
+    autonomySync,
+    autonomyApplication,
+    autonomyPause,
+  ])
   if (reportKey === previousReport) return reportKey
   const sequence = ++stagedPresenceSequence
   try {
@@ -405,27 +537,52 @@ async function reportExtensionPresence(previousReport) {
         autonomyPause,
         diagnostic,
         // Re-send the bounded local buffer on heartbeat; the server deduplicates.
-        diagnosticHistory:Array.isArray(state.consumerDiagnostics)
-          ? state.consumerDiagnostics.filter(entry=>entry.accountId===state.activeAccountId).slice(-200).map(entry=>{
-              const {code,at,jobId,httpStatus,queueSize,retryAfterSeconds}=entry
-              return {code,at,jobId,httpStatus,queueSize,retryAfterSeconds}
-            })
+        diagnosticHistory: Array.isArray(state.consumerDiagnostics)
+          ? state.consumerDiagnostics
+              .filter((entry) => entry.accountId === state.activeAccountId)
+              .slice(-200)
+              .map((entry) => {
+                const { code, at, jobId, httpStatus, queueSize, retryAfterSeconds } = entry
+                return { code, at, jobId, httpStatus, queueSize, retryAfterSeconds }
+              })
           : [],
       }),
     })
     if (response.ok) {
       const data = await response.json().catch(() => null)
-      const current = await chrome.storage.local.get(['activeAccountId','instanceId'])
-      if (sequence === stagedPresenceSequence && current.activeAccountId === state.activeAccountId && current.instanceId === state.instanceId) {
-        if (data?.autonomyPolicy?.enforcement === 'managed_guard' && data.autonomyPolicy.profile?.accountId === state.activeAccountId) {
+      const current = await chrome.storage.local.get(['activeAccountId', 'instanceId'])
+      if (
+        sequence === stagedPresenceSequence &&
+        current.activeAccountId === state.activeAccountId &&
+        current.instanceId === state.instanceId
+      ) {
+        if (
+          data?.autonomyPolicy?.enforcement === 'managed_guard' &&
+          data.autonomyPolicy.profile?.accountId === state.activeAccountId
+        ) {
           // Sticky installation-wide fence: a missing or downgraded response cannot restore legacy consumption.
           await chrome.storage.local.set({ centralManagedSeen: true })
         }
-        if (managedApplication && (!isKnownPolicy(data?.autonomyPolicy,state.activeAccountId) ||
-          data.autonomyPolicy.enforcement!=='managed_guard' || data.autonomyPolicy.revision!==managedApplication.revision)) managedApplication=null
-        stagedPolicyReceipt = isKnownPolicy(data?.autonomyPolicy,state.activeAccountId)
-          ? {accountId:state.activeAccountId,instanceId:state.instanceId,revision:data.autonomyPolicy.revision} : null
-        await acceptVoluntaryRelease(data?.autonomyRelease,data?.autonomyPolicy,state,autonomyPause)
+        if (
+          managedApplication &&
+          (!isKnownPolicy(data?.autonomyPolicy, state.activeAccountId) ||
+            data.autonomyPolicy.enforcement !== 'managed_guard' ||
+            data.autonomyPolicy.revision !== managedApplication.revision)
+        )
+          managedApplication = null
+        stagedPolicyReceipt = isKnownPolicy(data?.autonomyPolicy, state.activeAccountId)
+          ? {
+              accountId: state.activeAccountId,
+              instanceId: state.instanceId,
+              revision: data.autonomyPolicy.revision,
+            }
+          : null
+        await acceptVoluntaryRelease(
+          data?.autonomyRelease,
+          data?.autonomyPolicy,
+          state,
+          autonomyPause,
+        )
       }
       return reportKey
     }
@@ -446,11 +603,20 @@ function scheduleConsumer(nextAt) {
 // A transient central communication failure stops consumption but does not
 // create a permanent local pause. The next alarm must obtain fresh policy.
 async function markManagedUnavailable(original) {
-  managedApplication=null
+  managedApplication = null
   if (!original) return false
   try {
-    const current = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen'])
-    if (!current.centralManagedSeen || current.activeAccountId !== original.activeAccountId || current.instanceId !== original.instanceId) return false
+    const current = await chrome.storage.local.get([
+      'activeAccountId',
+      'instanceId',
+      'centralManagedSeen',
+    ])
+    if (
+      !current.centralManagedSeen ||
+      current.activeAccountId !== original.activeAccountId ||
+      current.instanceId !== original.instanceId
+    )
+      return false
     await chrome.storage.local.set({ autoRun: false, autoRunManaged: true })
     return true
   } catch {
@@ -461,32 +627,78 @@ async function markManagedUnavailable(original) {
 // cached receipt or local autoRun flag. Only an exact voluntary release marker
 // can change the effective local pause; all other pauses remain binding.
 async function applyManagedQueue(queue, original) {
-  const state = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen',
-    'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause','authNeeded','token','refreshToken','pendingJob','pendingResults','pendingPublishes','pendingPublish'])
-  if (state.activeAccountId !== original.activeAccountId || state.instanceId !== original.instanceId)
+  const state = await chrome.storage.local.get([
+    'activeAccountId',
+    'instanceId',
+    'centralManagedSeen',
+    'autoRunManuallyPaused',
+    'localPauseReason',
+    'releasedVoluntaryPause',
+    'releasedEmergencyPause',
+    'authNeeded',
+    'token',
+    'refreshToken',
+    'pendingJob',
+    'pendingResults',
+    'pendingPublishes',
+    'pendingPublish',
+  ])
+  if (
+    state.activeAccountId !== original.activeAccountId ||
+    state.instanceId !== original.instanceId
+  )
     return { managed: true, authorization: null }
-  managedApplication=null
+  managedApplication = null
   const advertised = queue && Object.hasOwn(queue, 'centralPolicy')
   if (!advertised && !state.centralManagedSeen) return { managed: false }
-  if (advertised && !state.centralManagedSeen) await chrome.storage.local.set({ centralManagedSeen: true })
+  if (advertised && !state.centralManagedSeen)
+    await chrome.storage.local.set({ centralManagedSeen: true })
   const policy = queue?.centralPolicy
-  const unresolved = state.pendingJob || state.pendingPublish ||
+  const unresolved =
+    state.pendingJob ||
+    state.pendingPublish ||
     Object.keys(state.pendingPublishes || {}).length > 0 ||
-    Object.values(state.pendingResults || {}).some(entry => !entry.resolvedAt) ||
-    (Array.isArray(queue?.jobs) && queue.jobs.some(job =>
-      ['filling','awaiting_confirmation'].includes(job.jobStatus) || job.publishUncertain))
-  const allowed = isKnownPolicy(policy,original.activeAccountId) &&
-    policy.enforcement === 'managed_guard' && policy.profile.desiredAutomaticConsumption === true &&
-    queue.automation?.autoPublish === false && queue.automation?.autonomousMode === false &&
-    Array.isArray(queue.jobs) && !localPaused(state) && !state.authNeeded && (state.token || state.refreshToken) && !unresolved &&
-    typeof state.instanceId === 'string' && /^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId)
+    Object.values(state.pendingResults || {}).some((entry) => !entry.resolvedAt) ||
+    (Array.isArray(queue?.jobs) &&
+      queue.jobs.some(
+        (job) =>
+          ['filling', 'awaiting_confirmation'].includes(job.jobStatus) || job.publishUncertain,
+      ))
+  const allowed =
+    isKnownPolicy(policy, original.activeAccountId) &&
+    policy.enforcement === 'managed_guard' &&
+    policy.profile.desiredAutomaticConsumption === true &&
+    queue.automation?.autoPublish === false &&
+    queue.automation?.autonomousMode === false &&
+    Array.isArray(queue.jobs) &&
+    !localPaused(state) &&
+    !state.authNeeded &&
+    (state.token || state.refreshToken) &&
+    !unresolved &&
+    typeof state.instanceId === 'string' &&
+    /^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId)
   // autoRun is an observed consumer setting, not a source of authorization.
   await chrome.storage.local.set({ autoRun: Boolean(allowed), autoRunManaged: true })
-  if (isKnownPolicy(policy,original.activeAccountId) && policy.enforcement==='managed_guard' &&
-    queue.automation?.autoPublish===false && queue.automation?.autonomousMode===false && Array.isArray(queue.jobs) &&
-    typeof state.instanceId==='string' && /^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId))
-    managedApplication={accountId:state.activeAccountId,instanceId:state.instanceId,revision:policy.revision,running:Boolean(allowed),checkedAt:Date.now()}
-  return { managed: true, authorization: allowed ? {protocol:2,revision:policy.revision} : null }
+  if (
+    isKnownPolicy(policy, original.activeAccountId) &&
+    policy.enforcement === 'managed_guard' &&
+    queue.automation?.autoPublish === false &&
+    queue.automation?.autonomousMode === false &&
+    Array.isArray(queue.jobs) &&
+    typeof state.instanceId === 'string' &&
+    /^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId)
+  )
+    managedApplication = {
+      accountId: state.activeAccountId,
+      instanceId: state.instanceId,
+      revision: policy.revision,
+      running: Boolean(allowed),
+      checkedAt: Date.now(),
+    }
+  return {
+    managed: true,
+    authorization: allowed ? { protocol: 2, revision: policy.revision } : null,
+  }
 }
 // After a one-time administrator opt-in (autopilot + auto-advance +
 // auto-publish), the extension starts consuming its own queue again after
@@ -501,7 +713,9 @@ async function synchronizeAutonomousConsumption() {
     'autoRun',
     'autoRunManaged',
     'autoRunManuallyPaused',
-    'localPauseReason','releasedVoluntaryPause','releasedEmergencyPause',
+    'localPauseReason',
+    'releasedVoluntaryPause',
+    'releasedEmergencyPause',
     'authNeeded',
   ])
   if (state.authNeeded || localPaused(state)) return false
@@ -521,11 +735,29 @@ async function synchronizeAutonomousConsumption() {
     return Boolean(state.autoRun)
   }
   const queue = await response.json().catch(() => null)
-  const central = await applyManagedQueue(queue,state)
+  const central = await applyManagedQueue(queue, state)
   if (central.managed) return Boolean(central.authorization)
   // Re-read the user's choice after network I/O, including a changed profile.
-  const current = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen','autoRun','autoRunManaged','autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause','authNeeded'])
-  if (current.activeAccountId !== state.activeAccountId || current.instanceId !== state.instanceId || current.centralManagedSeen || current.authNeeded || localPaused(current)) return false
+  const current = await chrome.storage.local.get([
+    'activeAccountId',
+    'instanceId',
+    'centralManagedSeen',
+    'autoRun',
+    'autoRunManaged',
+    'autoRunManuallyPaused',
+    'localPauseReason',
+    'releasedVoluntaryPause',
+    'releasedEmergencyPause',
+    'authNeeded',
+  ])
+  if (
+    current.activeAccountId !== state.activeAccountId ||
+    current.instanceId !== state.instanceId ||
+    current.centralManagedSeen ||
+    current.authNeeded ||
+    localPaused(current)
+  )
+    return false
   if (queue?.automation?.autonomousMode === true) {
     if (!current.autoRun) {
       await chrome.storage.local.set({ autoRun: true, autoRunManaged: true })
@@ -552,7 +784,10 @@ async function consumeQueue() {
     const state = await chrome.storage.local.get([
       'autoRun',
       'centralManagedSeen',
-      'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause',
+      'autoRunManuallyPaused',
+      'localPauseReason',
+      'releasedVoluntaryPause',
+      'releasedEmergencyPause',
       'authNeeded',
       'activeAccountId',
       'token',
@@ -571,7 +806,9 @@ async function consumeQueue() {
       return
     }
     if (state.pendingJob) {
-      await recordConsumerDecision(accountId, 'execution_pending', { jobId: state.pendingJob.jobId })
+      await recordConsumerDecision(accountId, 'execution_pending', {
+        jobId: state.pendingJob.jobId,
+      })
       return
     }
     if (!state.token && !state.refreshToken) {
@@ -587,8 +824,12 @@ async function consumeQueue() {
     if (response.status === 401) {
       const { authNeeded } = await chrome.storage.local.get('authNeeded')
       // An API outage during refresh is transient: retry on the next alarm.
-      if (authNeeded) await chrome.storage.local.set({ autoRun: false, autoRunManuallyPaused: true,
-        localPauseReason: { accountId, code: 'authentication_required' } })
+      if (authNeeded)
+        await chrome.storage.local.set({
+          autoRun: false,
+          autoRunManuallyPaused: true,
+          localPauseReason: { accountId, code: 'authentication_required' },
+        })
       await markManagedUnavailable(state)
       await recordConsumerDecision(accountId, 'api_unauthorized', { httpStatus: 401 })
       return
@@ -599,7 +840,7 @@ async function consumeQueue() {
     }
     if (!response.ok) throw new Error(`Falha ao consultar a fila: HTTP ${response.status}`)
     const queue = await response.json()
-    const central = await applyManagedQueue(queue,state)
+    const central = await applyManagedQueue(queue, state)
     if (central.managed && !central.authorization) {
       await recordConsumerDecision(accountId, 'consumer_paused')
       return
@@ -608,13 +849,33 @@ async function consumeQueue() {
     // or an administrator disabling full-cycle automation. Recheck before
     // opening a tab or reserving a job. Never treat missing mode as consent.
     const refreshed = await chrome.storage.local.get([
-      'activeAccountId', 'instanceId', 'centralManagedSeen', 'autoRun', 'autoRunManaged', 'autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause',
-      'authNeeded', 'pendingJob',
+      'activeAccountId',
+      'instanceId',
+      'centralManagedSeen',
+      'autoRun',
+      'autoRunManaged',
+      'autoRunManuallyPaused',
+      'localPauseReason',
+      'releasedVoluntaryPause',
+      'releasedEmergencyPause',
+      'authNeeded',
+      'pendingJob',
     ])
-    if (refreshed.activeAccountId !== state.activeAccountId || refreshed.instanceId !== state.instanceId || !refreshed.autoRun ||
-        (refreshed.centralManagedSeen && !central.managed) ||
-        localPaused(refreshed) || refreshed.authNeeded || refreshed.pendingJob) return
-    if (!central.managed && refreshed.autoRunManaged && queue?.automation?.autonomousMode !== true) {
+    if (
+      refreshed.activeAccountId !== state.activeAccountId ||
+      refreshed.instanceId !== state.instanceId ||
+      !refreshed.autoRun ||
+      (refreshed.centralManagedSeen && !central.managed) ||
+      localPaused(refreshed) ||
+      refreshed.authNeeded ||
+      refreshed.pendingJob
+    )
+      return
+    if (
+      !central.managed &&
+      refreshed.autoRunManaged &&
+      queue?.automation?.autonomousMode !== true
+    ) {
       if (queue?.automation?.autonomousMode === false) {
         await chrome.storage.local.set({ autoRun: false, autoRunManaged: false })
         await recordConsumerDecision(accountId, 'consumer_paused')
@@ -630,19 +891,35 @@ async function consumeQueue() {
     }
     if (Number(queue.capacity?.retryAfterSeconds) > 0) {
       if (queue.capacity.nextAllowedAt) scheduleConsumer(queue.capacity.nextAllowedAt)
-      await recordConsumerDecision(accountId, 'operational_interval', { retryAfterSeconds: queue.capacity.retryAfterSeconds })
+      await recordConsumerDecision(accountId, 'operational_interval', {
+        retryAfterSeconds: queue.capacity.retryAfterSeconds,
+      })
       return
     }
     const job = queue.jobs.find(
-      (item) => item.jobStatus === 'pending' && !item.locked && !item.publishUncertain &&
-        !hasQuarantinedResult(state.pendingResults,item.jobId),
+      (item) =>
+        item.jobStatus === 'pending' &&
+        !item.locked &&
+        !item.publishUncertain &&
+        !hasQuarantinedResult(state.pendingResults, item.jobId),
     )
     if (!job) {
-      await recordConsumerDecision(accountId, queue.jobs.length ? 'no_eligible_job' : queue.nextScheduledAt ? 'scheduled_wait' : 'queue_empty', { queueSize: queue.jobs.length })
+      await recordConsumerDecision(
+        accountId,
+        queue.jobs.length
+          ? 'no_eligible_job'
+          : queue.nextScheduledAt
+            ? 'scheduled_wait'
+            : 'queue_empty',
+        { queueSize: queue.jobs.length },
+      )
       return
     }
     currentJobId = job.jobId
-    await recordConsumerDecision(accountId, 'job_selected', { jobId: currentJobId, queueSize: queue.jobs.length })
+    await recordConsumerDecision(accountId, 'job_selected', {
+      jobId: currentJobId,
+      queueSize: queue.jobs.length,
+    })
     const tab = await chrome.tabs.create({
       url: 'https://www.facebook.com/marketplace/create/vehicle',
       active: true,
@@ -669,8 +946,27 @@ async function consumeQueue() {
       await chrome.storage.local.set({
         facebookSession: { accountId: state.activeAccountId, ready: true, checkedAt: Date.now() },
       })
-      const current = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen','autoRun','autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause','authNeeded','pendingResults'])
-      if (current.activeAccountId !== state.activeAccountId || current.instanceId !== state.instanceId || !current.autoRun || localPaused(current) || current.authNeeded || (current.centralManagedSeen && !central.managed) || hasQuarantinedResult(current.pendingResults,job.jobId)) {
+      const current = await chrome.storage.local.get([
+        'activeAccountId',
+        'instanceId',
+        'centralManagedSeen',
+        'autoRun',
+        'autoRunManuallyPaused',
+        'localPauseReason',
+        'releasedVoluntaryPause',
+        'releasedEmergencyPause',
+        'authNeeded',
+        'pendingResults',
+      ])
+      if (
+        current.activeAccountId !== state.activeAccountId ||
+        current.instanceId !== state.instanceId ||
+        !current.autoRun ||
+        localPaused(current) ||
+        current.authNeeded ||
+        (current.centralManagedSeen && !central.managed) ||
+        hasQuarantinedResult(current.pendingResults, job.jobId)
+      ) {
         await chrome.tabs.remove(tab.id).catch(() => {})
         return
       }
@@ -682,12 +978,15 @@ async function consumeQueue() {
           instanceId: state.instanceId,
           tabId: tab.id,
           document: '/marketplace/create/vehicle',
-          ...(central.managed ? {centralAuthorization:central.authorization} : {}),
+          ...(central.managed ? { centralAuthorization: central.authorization } : {}),
         }),
       })
       const prepared = await prepareResponse.json()
       if (!prepareResponse.ok) {
-        await recordConsumerDecision(accountId, 'prepare_rejected', { jobId: currentJobId, httpStatus: prepareResponse.status })
+        await recordConsumerDecision(accountId, 'prepare_rejected', {
+          jobId: currentJobId,
+          httpStatus: prepareResponse.status,
+        })
         if (prepareResponse.status === 409 && prepared.capacity?.retryAfterSeconds) {
           chrome.alarms.create(HEARTBEAT_ALARM, {
             delayInMinutes: Math.max(1, Math.ceil(prepared.capacity.retryAfterSeconds / 60)),
@@ -699,19 +998,46 @@ async function consumeQueue() {
       await chrome.storage.local.set({ pendingJob: prepared })
       reserved = true
       if (central.managed) {
-        if (prepared.automation?.autoPublish !== false || prepared.centralReservation?.protocol !== 2 ||
-            prepared.centralReservation.revision !== central.authorization.revision || prepared.centralReservation.mode !== 'supervised')
-          throw new Error('Resposta de reserva central sem garantia de preenchimento supervisionado.')
-        const after = await chrome.storage.local.get(['activeAccountId','instanceId','centralManagedSeen','autoRun','autoRunManuallyPaused','localPauseReason','releasedVoluntaryPause','releasedEmergencyPause','authNeeded','token','refreshToken'])
-        if (after.activeAccountId !== state.activeAccountId || after.instanceId !== state.instanceId || !after.autoRun ||
-            localPaused(after) || after.authNeeded || (!after.token && !after.refreshToken))
-          throw new Error('Autorização local mudou após a reserva; preserve o trabalho para revisão.')
+        if (
+          prepared.automation?.autoPublish !== false ||
+          prepared.centralReservation?.protocol !== 2 ||
+          prepared.centralReservation.revision !== central.authorization.revision ||
+          prepared.centralReservation.mode !== 'supervised'
+        )
+          throw new Error(
+            'Resposta de reserva central sem garantia de preenchimento supervisionado.',
+          )
+        const after = await chrome.storage.local.get([
+          'activeAccountId',
+          'instanceId',
+          'centralManagedSeen',
+          'autoRun',
+          'autoRunManuallyPaused',
+          'localPauseReason',
+          'releasedVoluntaryPause',
+          'releasedEmergencyPause',
+          'authNeeded',
+          'token',
+          'refreshToken',
+        ])
+        if (
+          after.activeAccountId !== state.activeAccountId ||
+          after.instanceId !== state.instanceId ||
+          !after.autoRun ||
+          localPaused(after) ||
+          after.authNeeded ||
+          (!after.token && !after.refreshToken)
+        )
+          throw new Error(
+            'Autorização local mudou após a reserva; preserve o trabalho para revisão.',
+          )
       }
       // The automatic consumer must also wait for an acknowledged dispatch.
       await sendManualFill(tab.id, prepared)
       await recordConsumerDecision(accountId, 'dispatch_confirmed', { jobId: currentJobId })
     } catch (error) {
-      if (reserved) await recordConsumerDecision(accountId, 'dispatch_failed', { jobId: currentJobId })
+      if (reserved)
+        await recordConsumerDecision(accountId, 'dispatch_failed', { jobId: currentJobId })
       if (!reserved) await chrome.tabs.remove(tab.id).catch(() => {})
       else
         await chrome.storage.local.set({
@@ -730,7 +1056,8 @@ async function consumeQueue() {
     }
   } catch (error) {
     await markManagedUnavailable(consumerScope)
-    if (!currentJobId && !queueHttpError) await recordConsumerDecision(accountId, 'consumer_check_failed')
+    if (!currentJobId && !queueHttpError)
+      await recordConsumerDecision(accountId, 'consumer_check_failed')
     console.warn(
       'AutoFlow: consumidor da fila pausado até a próxima verificação',
       error instanceof Error ? error.message : String(error),
@@ -795,7 +1122,7 @@ async function recoverConsumer() {
   recoveryInFlight = (async () => {
     const { activeAccountId } = await chrome.storage.local.get('activeAccountId')
     try {
-      managedApplication=null
+      managedApplication = null
       await validatePendingTab()
       await flushPendingResults()
       await synchronizeConflictResolutions()
@@ -829,15 +1156,21 @@ async function recoverConsumer() {
 chrome.runtime.onInstalled.addListener(() => {
   console.info('AutoFlow instalado no Brave')
   ensureHeartbeatAlarm()
-  void recoverConsumer().catch((error) => console.warn('AutoFlow: falha ao retomar piloto automático', error))
+  void recoverConsumer().catch((error) =>
+    console.warn('AutoFlow: falha ao retomar piloto automático', error),
+  )
 })
 chrome.runtime.onStartup.addListener(() => {
   ensureHeartbeatAlarm()
-  void recoverConsumer().catch((error) => console.warn('AutoFlow: falha ao retomar piloto automático', error))
+  void recoverConsumer().catch((error) =>
+    console.warn('AutoFlow: falha ao retomar piloto automático', error),
+  )
 })
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== HEARTBEAT_ALARM) return
-  void recoverConsumer().catch((error) => console.warn('AutoFlow: falha na verificação da fila', error))
+  void recoverConsumer().catch((error) =>
+    console.warn('AutoFlow: falha na verificação da fila', error),
+  )
 })
 ensureHeartbeatAlarm()
 
@@ -893,24 +1226,45 @@ function changePendingResults(change) {
   return operation
 }
 function hasQuarantinedResult(entries, jobId) {
-  return Object.values(entries || {}).some(entry => entry.rejectedAt && !entry.resolvedAt && entry.jobId === jobId)
+  return Object.values(entries || {}).some(
+    (entry) => entry.rejectedAt && !entry.resolvedAt && entry.jobId === jobId,
+  )
 }
-const conflictCodes = new Set(['lease_mismatch','identity_mismatch','lease_expired','status_changed','result_conflict'])
+const conflictCodes = new Set([
+  'lease_mismatch',
+  'identity_mismatch',
+  'lease_expired',
+  'status_changed',
+  'result_conflict',
+])
 async function quarantineResult(entry, error) {
   const key = `${entry.jobId}:${entry.leaseToken}`
   const code = conflictCodes.has(error.conflictCode) ? error.conflictCode : 'unknown_conflict'
-  await changePendingResults(entries => {
+  await changePendingResults((entries) => {
     const current = entries[key] || entry
     // Preserve the original rejected report and any newer report in flight.
-    entries[key] = {...current,rejectedAt:current.rejectedAt || Date.now(),
-      conflictCode:code,conflictId:Number.isSafeInteger(error.conflictId)&&error.conflictId>0?error.conflictId:null,firstRejectedPayload:current.firstRejectedPayload || entry.payload}
+    entries[key] = {
+      ...current,
+      rejectedAt: current.rejectedAt || Date.now(),
+      conflictCode: code,
+      conflictId:
+        Number.isSafeInteger(error.conflictId) && error.conflictId > 0 ? error.conflictId : null,
+      firstRejectedPayload: current.firstRejectedPayload || entry.payload,
+    }
   })
-  const state = await chrome.storage.local.get(['pendingJob','activeAccountId'])
-  const sameExecution = state.pendingJob?.jobId === entry.jobId && state.pendingJob.leaseToken === entry.leaseToken
+  const state = await chrome.storage.local.get(['pendingJob', 'activeAccountId'])
+  const sameExecution =
+    state.pendingJob?.jobId === entry.jobId && state.pendingJob.leaseToken === entry.leaseToken
   if (sameExecution) await clearPendingExecution(state.pendingJob)
   if (sameExecution || (entry.accountId && entry.accountId === state.activeAccountId)) {
-    await chrome.storage.local.set({autoRun:false,autoRunManuallyPaused:true,
-      localPauseReason:{accountId:entry.accountId || state.activeAccountId,code:'result_conflict'}})
+    await chrome.storage.local.set({
+      autoRun: false,
+      autoRunManuallyPaused: true,
+      localPauseReason: {
+        accountId: entry.accountId || state.activeAccountId,
+        code: 'result_conflict',
+      },
+    })
   }
   // Retain pendingPublishes and all evidence; do not retry the rejected lease.
 }
@@ -925,14 +1279,14 @@ async function acknowledgeResult(entry) {
   const { pendingJob } = await chrome.storage.local.get('pendingJob')
   if (pendingJob?.jobId === entry.jobId && pendingJob.leaseToken === entry.leaseToken)
     await clearPendingExecution(pendingJob)
-  if (entry.payload.published)
-    removePendingPublish(entry.jobId, undefined, entry.leaseToken)
+  if (entry.payload.published) removePendingPublish(entry.jobId, undefined, entry.leaseToken)
   if (!recoveryInFlight) void consumeQueue()
 }
 async function deliverResult(entry, token) {
   const key = `${entry.jobId}:${entry.leaseToken}`
-  const {pendingResults} = await chrome.storage.local.get('pendingResults')
-  if (pendingResults?.[key]?.rejectedAt) throw new Error('Resultado em conflito, preservado para revisão.')
+  const { pendingResults } = await chrome.storage.local.get('pendingResults')
+  if (pendingResults?.[key]?.rejectedAt)
+    throw new Error('Resultado em conflito, preservado para revisão.')
   try {
     const data = await sendFillResult(entry.jobId, token, entry.payload)
     await acknowledgeResult(entry)
@@ -943,21 +1297,32 @@ async function deliverResult(entry, token) {
   }
 }
 async function queueFillResult(jobId, token, payload) {
-  const {pendingJob,activeAccountId} = await chrome.storage.local.get(['pendingJob','activeAccountId'])
-  const accountId = pendingJob?.jobId === jobId && pendingJob.leaseToken === payload.leaseToken
-    ? Number(pendingJob.accountId || activeAccountId) || null : null
+  const { pendingJob, activeAccountId } = await chrome.storage.local.get([
+    'pendingJob',
+    'activeAccountId',
+  ])
+  const accountId =
+    pendingJob?.jobId === jobId && pendingJob.leaseToken === payload.leaseToken
+      ? Number(pendingJob.accountId || activeAccountId) || null
+      : null
   const entry = await changePendingResults((entries) => {
     const key = `${jobId}:${payload.leaseToken}`
     const previous = entries[key]
     if (previous?.rejectedAt) {
       if (payload.published === true && previous.payload.published !== true)
-        entries[key] = {...previous,payload,version:`${Date.now()}:${++resultSequence}`,resolvedAt:null,resolution:null}
+        entries[key] = {
+          ...previous,
+          payload,
+          version: `${Date.now()}:${++resultSequence}`,
+          resolvedAt: null,
+          resolution: null,
+        }
       return entries[key]
     }
     if (previous?.payload.published && !payload.published) return previous
     const next = {
       jobId,
-      accountId:accountId || previous?.accountId || null,
+      accountId: accountId || previous?.accountId || null,
       leaseToken: payload.leaseToken,
       payload,
       queuedAt: Date.now(),
@@ -971,29 +1336,64 @@ async function queueFillResult(jobId, token, payload) {
   return deliverResult(entry, token)
 }
 // Only archive a server-verified terminal decision for this exact rejected request.
-async function synchronizeConflictResolutions(){
-  const {pendingResults,token,refreshToken}=await chrome.storage.local.get(['pendingResults','token','refreshToken'])
-  if(!token&&!refreshToken)return
-  const entries=Object.values(pendingResults||{}).filter(e=>e.rejectedAt&&!e.resolvedAt&&Number.isSafeInteger(e.conflictId)&&e.conflictId>0).slice(0,20)
-  for(const entry of entries){
-    try{
-      const original=entry.firstRejectedPayload||entry.payload
-      const response=await authorizedFetch(API+'/extension/conflicts/status',{
-        method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({conflictId:entry.conflictId,jobId:entry.jobId,leaseToken:entry.leaseToken,
-          tabId:original.tabId,document:original.document,documentId:original.documentId}),
-      },{attempts:1,timeoutMs:8000})
-      if(!response.ok)continue
-      const result=await response.json()
-      if(result.resolved!==true||result.conflictId!==entry.conflictId||result.jobId!==entry.jobId||!['published','not_published','removed'].includes(result.outcome))continue
-      await changePendingResults(all=>{
-        const key=entry.jobId+':'+entry.leaseToken,current=all[key]
-        if(!current||current.version!==entry.version||current.conflictId!==entry.conflictId||current.resolvedAt)return
+async function synchronizeConflictResolutions() {
+  const { pendingResults, token, refreshToken } = await chrome.storage.local.get([
+    'pendingResults',
+    'token',
+    'refreshToken',
+  ])
+  if (!token && !refreshToken) return
+  const entries = Object.values(pendingResults || {})
+    .filter(
+      (e) =>
+        e.rejectedAt && !e.resolvedAt && Number.isSafeInteger(e.conflictId) && e.conflictId > 0,
+    )
+    .slice(0, 20)
+  for (const entry of entries) {
+    try {
+      const original = entry.firstRejectedPayload || entry.payload
+      const response = await authorizedFetch(
+        API + '/extension/conflicts/status',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            conflictId: entry.conflictId,
+            jobId: entry.jobId,
+            leaseToken: entry.leaseToken,
+            tabId: original.tabId,
+            document: original.document,
+            documentId: original.documentId,
+          }),
+        },
+        { attempts: 1, timeoutMs: 8000 },
+      )
+      if (!response.ok) continue
+      const result = await response.json()
+      if (
+        result.resolved !== true ||
+        result.conflictId !== entry.conflictId ||
+        result.jobId !== entry.jobId ||
+        !['published', 'not_published', 'removed'].includes(result.outcome)
+      )
+        continue
+      await changePendingResults((all) => {
+        const key = entry.jobId + ':' + entry.leaseToken,
+          current = all[key]
+        if (
+          !current ||
+          current.version !== entry.version ||
+          current.conflictId !== entry.conflictId ||
+          current.resolvedAt
+        )
+          return
         // Stronger evidence received after the rejection needs independent review.
-        if(current.payload?.published===true && original.published!==true)return
-        all[key]={...current,resolvedAt:Date.now(),resolution:result.outcome}
+        if (current.payload?.published === true && original.published !== true) return
+        all[key] = { ...current, resolvedAt: Date.now(), resolution: result.outcome }
       })
-    }catch{/* Preserve quarantine on unavailable or invalid server response. */}
+    } catch {
+      /* Preserve quarantine on unavailable or invalid server response. */
+    }
   }
 }
 async function flushPendingResults() {

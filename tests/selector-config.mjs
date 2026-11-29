@@ -50,8 +50,15 @@ assert(transmissionStart >= 0 && transmissionEnd > transmissionStart)
 class Select {}
 class Input {}
 const validation = { normalize, HTMLSelectElement: Select, HTMLInputElement: Input }
-vm.runInNewContext(content.slice(transmissionStart, transmissionEnd) + '\nthis.confirm = transmissionConfirmed', validation)
-const control = (text, aria = '') => ({ innerText: text, textContent: text, getAttribute: (name) => name === 'aria-valuetext' ? aria : '' })
+vm.runInNewContext(
+  content.slice(transmissionStart, transmissionEnd) + '\nthis.confirm = transmissionConfirmed',
+  validation,
+)
+const control = (text, aria = '') => ({
+  innerText: text,
+  textContent: text,
+  getAttribute: (name) => (name === 'aria-valuetext' ? aria : ''),
+})
 assert(validation.confirm(control('Câmbio automático'), 'Automático'))
 assert(validation.confirm(control('Automatic'), 'Automático'))
 assert(!validation.confirm(control('Manual'), 'Automático'))
@@ -64,7 +71,10 @@ assert(validation.confirm(control('Transmission type: Manual'), 'Manual'))
 assert(!validation.confirm(control('Automatizado'), 'Automático'))
 assert(!validation.confirm(control('Manual ou automático'), 'Automático'))
 assert(!validation.confirm(control('Automático', 'Manual'), 'Automático'))
-const open = { ...control('Automático'), getAttribute: key => key === 'aria-expanded' ? 'true' : '' }
+const open = {
+  ...control('Automático'),
+  getAttribute: (key) => (key === 'aria-expanded' ? 'true' : ''),
+}
 assert(!validation.confirm(open, 'Automático'))
 assert(!validation.confirm({ ...control('Automático'), querySelector: () => ({}) }, 'Automático'))
 assert(!validation.confirm({ ...control(''), textContent: 'Automático' }, 'Automático'))
@@ -82,11 +92,30 @@ assert(!validation.confirm(typed, 'Automático'))
 typed.readOnly = true
 assert(validation.confirm(typed, 'Automático'))
 // A nearby preview label cannot authorize an unrelated control.
-const unrelated = { ...control('Automático'), getAttribute: key => key === 'aria-label' ? 'Combustível' : '', contains: () => false, querySelectorAll: () => [] }
-const actual = { ...unrelated, getAttribute: key => key === 'aria-label' ? 'Tipo de câmbio' : '' }
+const unrelated = {
+  ...control('Automático'),
+  getAttribute: (key) => (key === 'aria-label' ? 'Combustível' : ''),
+  contains: () => false,
+  querySelectorAll: () => [],
+}
+const actual = {
+  ...unrelated,
+  getAttribute: (key) => (key === 'aria-label' ? 'Tipo de câmbio' : ''),
+}
 const root = { querySelectorAll: () => [unrelated] }
-const finder = { normalize, HTMLSelectElement: Select, HTMLInputElement: Input, rootScope: () => root, visible: () => true, document: { getElementById: () => null } }
-vm.runInNewContext(content.slice(transmissionStart, transmissionEnd) + '\nthis.findTransmission = findTransmissionControl', finder)
+const finder = {
+  normalize,
+  HTMLSelectElement: Select,
+  HTMLInputElement: Input,
+  rootScope: () => root,
+  visible: () => true,
+  document: { getElementById: () => null },
+}
+vm.runInNewContext(
+  content.slice(transmissionStart, transmissionEnd) +
+    '\nthis.findTransmission = findTransmissionControl',
+  finder,
+)
 assert.equal(finder.findTransmission(), null)
 root.querySelectorAll = () => [unrelated, actual]
 assert.equal(finder.findTransmission(), actual)
@@ -94,8 +123,11 @@ root.querySelectorAll = () => [actual, { ...actual }]
 assert.equal(finder.findTransmission(), null)
 const label = { textContent: 'Câmbio' }
 const selectedValue = { textContent: 'Automático' }
-validation.document = { getElementById: id => id === 'field-label' ? label : selectedValue }
-const accessible = { ...control('Câmbio'), getAttribute: key => key === 'aria-labelledby' ? 'field-label selected-value' : '' }
+validation.document = { getElementById: (id) => (id === 'field-label' ? label : selectedValue) }
+const accessible = {
+  ...control('Câmbio'),
+  getAttribute: (key) => (key === 'aria-labelledby' ? 'field-label selected-value' : ''),
+}
 assert(validation.confirm(accessible, 'Automático'))
 assert(!validation.confirm(accessible, 'Manual'))
 const conflicting = { ...accessible, innerText: 'Câmbio Manual' }
@@ -103,15 +135,28 @@ assert(!validation.confirm(conflicting, 'Automático'))
 const actionStart = content.indexOf('  function actionButton(')
 const actionEnd = content.indexOf('  function firePointerClick(', actionStart)
 assert(actionStart >= 0 && actionEnd > actionStart)
-const fake = (text) => ({ innerText: text, textContent: text, tagName: 'BUTTON', getAttribute: () => '', getBoundingClientRect: () => ({ left: 0, top: 600 }) })
-const post = fake('Postar'), other = fake('Não postar agora')
-const actions = { normalize, controlText: (button) => normalize(button.innerText + ' ' + button.textContent), controlEnabled: () => true, exactOrPrefix: (a,b) => a === b || a.startsWith(b + ' ') || a.endsWith(' ' + b), document: { querySelectorAll: () => [other, post] }, window: { innerWidth: 1000, innerHeight: 800 } }
+const fake = (text) => ({
+  innerText: text,
+  textContent: text,
+  tagName: 'BUTTON',
+  getAttribute: () => '',
+  getBoundingClientRect: () => ({ left: 0, top: 600 }),
+})
+const post = fake('Postar'),
+  other = fake('Não postar agora')
+const actions = {
+  normalize,
+  controlText: (button) => normalize(button.innerText + ' ' + button.textContent),
+  controlEnabled: () => true,
+  exactOrPrefix: (a, b) => a === b || a.startsWith(b + ' ') || a.endsWith(' ' + b),
+  document: { querySelectorAll: () => [other, post] },
+  window: { innerWidth: 1000, innerHeight: 800 },
+}
 vm.runInNewContext(content.slice(actionStart, actionEnd) + '\nthis.action = actionButton', actions)
 assert.equal(actions.action(['Publicar', 'Postar', 'Publish'], true), post)
 actions.document.querySelectorAll = () => [other]
 assert.equal(actions.action(['Publicar', 'Postar', 'Publish'], true), null)
 console.log('✓ Confirmação de câmbio e botão Postar: evidência positiva e negativa.')
-
 
 // Production location helpers: exact city/state and real selection evidence.
 const locationStart = content.indexOf('  const brazilStates =')
@@ -126,11 +171,16 @@ const locationInput = {
 }
 const locationRoot = { innerText: '', querySelectorAll: () => [locationInput] }
 const locationContext = {
-  normalize, rootScope: () => locationRoot, visible: () => true,
+  normalize,
+  rootScope: () => locationRoot,
+  visible: () => true,
   document: { getElementById: () => null, querySelectorAll: () => [] },
 }
-vm.runInNewContext(content.slice(locationStart, locationEnd) +
-  '\nthis.locationApi = { locationTarget, locationMatches, locationConfirmed, findLocationInput }', locationContext)
+vm.runInNewContext(
+  content.slice(locationStart, locationEnd) +
+    '\nthis.locationApi = { locationTarget, locationMatches, locationConfirmed, findLocationInput }',
+  locationContext,
+)
 const loc = locationContext.locationApi
 const target = loc.locationTarget('Criciúma - SC')
 assert.equal(target.city, 'criciuma')
@@ -154,28 +204,47 @@ assert.equal(loc.findLocationInput(['Localização']), null)
 // No click on Next if the preflight fails, no repeated repair if it fails.
 const advanceStart = content.indexOf('  async function advanceToGroups(')
 const advanceEnd = content.indexOf('  function groupTarget(', advanceStart)
-let advanceClicks = 0, repairCalls = 0
+let advanceClicks = 0,
+  repairCalls = 0
 const nextButton = { scrollIntoView() {} }
 const advanceContext = {
   marketplaceStage: () => 'form',
   actionButton: () => nextButton,
-  waitForDom: async test => test(),
+  waitForDom: async (test) => test(),
   sleep: async () => {},
-  firePointerClick: () => { advanceClicks++ },
+  firePointerClick: () => {
+    advanceClicks++
+  },
 }
-vm.runInNewContext(content.slice(advanceStart, advanceEnd) +
-  '\nthis.advance = advanceToGroups', advanceContext)
+vm.runInNewContext(
+  content.slice(advanceStart, advanceEnd) + '\nthis.advance = advanceToGroups',
+  advanceContext,
+)
 assert.equal(await advanceContext.advance(null, async () => false), false)
 assert.equal(advanceClicks, 0)
-assert.equal(await advanceContext.advance(async () => { repairCalls++; return false }, async () => true), false)
+assert.equal(
+  await advanceContext.advance(
+    async () => {
+      repairCalls++
+      return false
+    },
+    async () => true,
+  ),
+  false,
+)
 assert.equal(advanceClicks, 1)
 assert.equal(repairCalls, 1)
-console.log('✓ Localização: cidade/UF exatas, seleção obrigatória e avanço interrompido sem repetição.')
+console.log(
+  '✓ Localização: cidade/UF exatas, seleção obrigatória e avanço interrompido sem repetição.',
+)
 
 // The form preflight must not turn an unexecuted callback into a false
 // transmission-selector failure. It must also distinguish a local block
 // from a navigation attempt, without allowing either case to publish.
-const preflightStart = content.indexOf('    if (automation.autoAdvance) {', content.indexOf('    const verifyLocation ='))
+const preflightStart = content.indexOf(
+  '    if (automation.autoAdvance) {',
+  content.indexOf('    const verifyLocation ='),
+)
 const preflightEnd = content.indexOf('      if (advanced && automation.fillGroups)', preflightStart)
 assert(preflightStart >= 0 && preflightEnd > preflightStart)
 async function inspectFailedPreflight(locationReady, controlFound, observed) {
@@ -184,29 +253,47 @@ async function inspectFailedPreflight(locationReady, controlFound, observed) {
   const diagnostics = []
   let navigationCalls = 0
   const context = {
-    resultMap, flowIssues,
+    resultMap,
+    flowIssues,
     automation: { autoAdvance: true },
     vehicle: { transmission: 'Automático' },
-    findTransmissionControl: () => controlFound ? {} : null,
+    findTransmissionControl: () => (controlFound ? {} : null),
     transmissionKind: () => 'automatic',
     transmissionObservation: () => observed,
     verifyLocation: () => locationReady,
-    advanceToGroups: async () => { navigationCalls++; return false },
+    advanceToGroups: async () => {
+      navigationCalls++
+      return false
+    },
     repairFields: async () => {},
     trace: (code, details) => diagnostics.push({ code, ...details }),
   }
-  vm.runInNewContext('this.run = async () => { let advanced = false;\n' +
-    content.slice(preflightStart, preflightEnd) + '\n} return advanced }', context)
+  vm.runInNewContext(
+    'this.run = async () => { let advanced = false;\n' +
+      content.slice(preflightStart, preflightEnd) +
+      '\n} return advanced }',
+    context,
+  )
   const advanced = await context.run()
-  return { advanced, navigationCalls, transmission: [...resultMap.get('Câmbio')], flowIssues, diagnostics }
+  return {
+    advanced,
+    navigationCalls,
+    transmission: [...resultMap.get('Câmbio')],
+    flowIssues,
+    diagnostics,
+  }
 }
 const blockedByLocation = await inspectFailedPreflight(false, true, 'automatic')
 assert.equal(blockedByLocation.advanced, false)
 assert.equal(blockedByLocation.navigationCalls, 0)
 assert.deepEqual(blockedByLocation.transmission, ['Câmbio', true, false])
-assert(blockedByLocation.flowIssues.some(issue => issue.startsWith('Localização não confirmada')))
-assert(!blockedByLocation.flowIssues.some(issue => issue.startsWith('O Facebook não liberou')))
-assert(blockedByLocation.diagnostics.some(entry => entry.code === 'transmission_checked' && entry.matched === 1))
+assert(blockedByLocation.flowIssues.some((issue) => issue.startsWith('Localização não confirmada')))
+assert(!blockedByLocation.flowIssues.some((issue) => issue.startsWith('O Facebook não liberou')))
+assert(
+  blockedByLocation.diagnostics.some(
+    (entry) => entry.code === 'transmission_checked' && entry.matched === 1,
+  ),
+)
 const absentTransmission = await inspectFailedPreflight(false, false, '')
 assert.deepEqual(absentTransmission.transmission, ['Câmbio', false, true])
 assert.equal(absentTransmission.navigationCalls, 0)
@@ -214,8 +301,10 @@ const failedNavigation = await inspectFailedPreflight(true, true, 'automatic')
 assert.equal(failedNavigation.advanced, false)
 assert.equal(failedNavigation.navigationCalls, 1)
 assert.deepEqual(failedNavigation.transmission, ['Câmbio', true, false])
-assert(failedNavigation.flowIssues.some(issue => issue.startsWith('O Facebook não liberou')))
-console.log('✓ Pré-validação: diagnóstico independente de câmbio e bloqueio de localização preservado.')
+assert(failedNavigation.flowIssues.some((issue) => issue.startsWith('O Facebook não liberou')))
+console.log(
+  '✓ Pré-validação: diagnóstico independente de câmbio e bloqueio de localização preservado.',
+)
 
 // Simulate delayed and changing autocomplete results without real clicks.
 async function locationSelectionFixture(mode) {
@@ -231,23 +320,35 @@ async function locationSelectionFixture(mode) {
       this.validity = { valid: true }
       this.labels = [{ textContent: 'Localização' }]
     }
-    get value() { return this.raw }
-    set value(value) { written++; this.raw = value }
+    get value() {
+      return this.raw
+    }
+    set value(value) {
+      written++
+      this.raw = value
+    }
     getAttribute(name) {
       if (name === 'aria-controls') return 'cities'
       if (name === 'aria-expanded') return String(opened)
       return null
     }
-    closest() { return null }
+    closest() {
+      return null
+    }
     scrollIntoView() {}
     focus() {}
-    dispatchEvent() { opened = true }
+    dispatchEvent() {
+      opened = true
+    }
   }
   const input = new FakeInput()
   const exact = {
     innerText: 'Criciúma, Santa Catarina, Brasil',
     getAttribute: () => null,
-    click() { clicks++; clickedAt = clock },
+    click() {
+      clicks++
+      clickedAt = clock
+    },
   }
   const duplicate = { ...exact }
   const wrong = { ...exact, innerText: 'Criciúma, Paraná' }
@@ -267,12 +368,15 @@ async function locationSelectionFixture(mode) {
     }
   }
   const context = {
-    normalize, rootScope: () => root, visible: () => true,
+    normalize,
+    rootScope: () => root,
+    visible: () => true,
     document: {
-      getElementById: id => id === 'cities' && opened ? list : null,
-      querySelectorAll: () => opened ? [list] : [],
+      getElementById: (id) => (id === 'cities' && opened ? list : null),
+      querySelectorAll: () => (opened ? [list] : []),
     },
-    HTMLInputElement: FakeInput, Event,
+    HTMLInputElement: FakeInput,
+    Event,
     Date: { now: () => clock },
     hasHumanChallenge: () => mode === 'challenge' && clock >= 1100,
     waitForDom: async (test, timeout) => {
@@ -285,10 +389,16 @@ async function locationSelectionFixture(mode) {
       }
       return null
     },
-    sleep: async ms => { clock += ms; update() },
+    sleep: async (ms) => {
+      clock += ms
+      update()
+    },
   }
-  vm.runInNewContext(content.slice(locationStart, locationEnd) +
-    '\nthis.select = selectLocation; this.target = locationTarget', context)
+  vm.runInNewContext(
+    content.slice(locationStart, locationEnd) +
+      '\nthis.select = selectLocation; this.target = locationTarget',
+    context,
+  )
   const ok = await context.select(['Localização'], context.target('Criciúma - SC'))
   return { ok, written, clicks, clickedAt, committed }
 }
@@ -308,4 +418,6 @@ const missingAcknowledgement = await locationSelectionFixture('unconfirmed')
 assert.equal(missingAcknowledgement.ok, false)
 assert.equal(missingAcknowledgement.written, 1)
 assert.equal(missingAcknowledgement.clicks, 1)
-console.log('✓ Localização: opção estável, confirmação tardia, ambiguidade, segurança e ausência de repetição.')
+console.log(
+  '✓ Localização: opção estável, confirmação tardia, ambiguidade, segurança e ausência de repetição.',
+)

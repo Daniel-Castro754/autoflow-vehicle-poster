@@ -329,7 +329,10 @@ function validateMasterAgainstDatabase(db: DatabaseSync, candidate: Buffer) {
     .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='organization_settings'")
     .get()
   if (!table) throw new Error('Banco de dados AutoFlow não encontrado neste diretório.')
-  const hasDeepseek = db.prepare('PRAGMA table_info(organization_settings)').all().some(column => column.name === 'deepseek_api_key')
+  const hasDeepseek = db
+    .prepare('PRAGMA table_info(organization_settings)')
+    .all()
+    .some((column) => column.name === 'deepseek_api_key')
   const rows = db
     .prepare(
       'SELECT organization_id id, gemini_api_key gemini, openai_api_key openai,' +

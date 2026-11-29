@@ -4,15 +4,15 @@ Base auditada: `dbb6e70`. Esta etapa documenta o contrato da futura sincronizaç
 
 ## Inventário técnico
 
-| Componente | Estado observado | Consequência |
-|---|---|---|
-| Login Google | `server/services/google-sign-in.ts` e `docs/GOOGLE_SIGN_IN.md` descrevem autenticação de identidade, sem acesso a Drive/Sheets | Não reutilizar o token de identidade como autorização de dados |
-| CSV/ZIP/pasta | `server/routes/vehicles.ts`, `docs/VEHICLE_ZIP_IMPORT.md` e `docs/FOLDER_STOCK_IMPORT.md`: importação supervisionada, prévia, validação, proteção de estoque ativo | Reutilizar normalização e validação; não remover a prévia de importações manuais |
-| Activepieces | `scripts/activepieces-bridge.mjs` e `scripts/activepieces-bridge-lib.mjs`: prévia de candidatos em modo draft_only, criação explícita de rascunhos, envelope não truncado de até 50 trabalhos | A ponte não representa inventário completo nem confirmação de venda; não habilitar execução periódica por padrão |
-| API de integração | `server/routes/integration.ts`: GET de veículos limitado a 250 registros; POST cria Rascunho, retorna 409 em identificador existente; sem rota de atualização nessa interface | Não usar o GET atual como inventário completo; resolver paginação e identidade antes de reconciliar |
-| Fotos | `server/routes/integration-photos.ts`: escopo photos:write, somente rascunhos, validação de imagem, SHA-256 e limite de 20 fotos | Revalidar estado e autorização após operações assíncronas; serializar checagem de duplicidade e limite antes de automatizar |
-| Venda | `server/routes/vehicles.ts`: operação explícita mark-sold, tratamento de trabalhos existentes | Não inferir venda por ausência de linha, pasta ou foto |
-| Agendamento | Motor recorrente independente do importador, com validações e proteções próprias | A sincronização não deve criar anúncios diretamente nem contornar os critérios de elegibilidade |
+| Componente        | Estado observado                                                                                                                                                                              | Consequência                                                                                                                |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Login Google      | `server/services/google-sign-in.ts` e `docs/GOOGLE_SIGN_IN.md` descrevem autenticação de identidade, sem acesso a Drive/Sheets                                                                | Não reutilizar o token de identidade como autorização de dados                                                              |
+| CSV/ZIP/pasta     | `server/routes/vehicles.ts`, `docs/VEHICLE_ZIP_IMPORT.md` e `docs/FOLDER_STOCK_IMPORT.md`: importação supervisionada, prévia, validação, proteção de estoque ativo                            | Reutilizar normalização e validação; não remover a prévia de importações manuais                                            |
+| Activepieces      | `scripts/activepieces-bridge.mjs` e `scripts/activepieces-bridge-lib.mjs`: prévia de candidatos em modo draft_only, criação explícita de rascunhos, envelope não truncado de até 50 trabalhos | A ponte não representa inventário completo nem confirmação de venda; não habilitar execução periódica por padrão            |
+| API de integração | `server/routes/integration.ts`: GET de veículos limitado a 250 registros; POST cria Rascunho, retorna 409 em identificador existente; sem rota de atualização nessa interface                 | Não usar o GET atual como inventário completo; resolver paginação e identidade antes de reconciliar                         |
+| Fotos             | `server/routes/integration-photos.ts`: escopo photos:write, somente rascunhos, validação de imagem, SHA-256 e limite de 20 fotos                                                              | Revalidar estado e autorização após operações assíncronas; serializar checagem de duplicidade e limite antes de automatizar |
+| Venda             | `server/routes/vehicles.ts`: operação explícita mark-sold, tratamento de trabalhos existentes                                                                                                 | Não inferir venda por ausência de linha, pasta ou foto                                                                      |
+| Agendamento       | Motor recorrente independente do importador, com validações e proteções próprias                                                                                                              | A sincronização não deve criar anúncios diretamente nem contornar os critérios de elegibilidade                             |
 
 A auditoria é do código e documentação do repositório; não comprova configuração, permissões ou conteúdo dos recursos Google e Activepieces reais.
 
@@ -140,6 +140,7 @@ A raiz deve conter somente pastas diretas de veículos. O nome de cada pasta dev
 O conector percorre a paginação da API Drive, recusa listagens incompletas e verifica tamanho e SHA-256 dos bytes reais. Limites: 500 pastas, 100 arquivos por pasta, 2.000 imagens, 12 MiB por imagem, 256 MiB por rodada; o limite local de 20 fotos por veículo continua vigente. Não segue redirecionamentos. Esses limites são escolhas conservadoras, ajustáveis após homologação. A prévia não comprova a autenticidade comercial ou a validade visual da foto. O servidor verifica conteúdo no upload.
 
 Fluxo manual autorizado:
+
 1. `node scripts/stock-sheet.mjs` — prévia conjunta, usando escopo local vehicles:read.
 2. `node scripts/stock-sheet.mjs --apply-drafts` — criação de novos rascunhos com os escopos existentes da etapa 4.6.
 3. `node scripts/stock-sheet.mjs --upload-photos` — nova leitura e prévia, com escopos locais vehicles:read e photos:write. Só considera fotos novas de registros locais inalterados, completos, explicitamente disponíveis e sem conflitos na prévia. O endpoint de upload revalida credencial, código de estoque, hash, conteúdo, status Rascunho, trabalhos protegidos e capacidade. Fotos de novos veículos ainda não cadastrados ou de registros com diferenças são adiadas. A opção de upload é separada da criação; não pode ser combinada na mesma invocação.
@@ -170,6 +171,7 @@ Teste offline: `npm run test:stock-sync-runner`. O teste usa duas conexões no m
 A resposta da prévia passa a incluir `reviewedActions`, uma lista de candidatos restritos, para fonte declarada completa. Cada candidato contém ação, ID local, código, valores antes/depois, horário da revisão, validade de cinco minutos e digest de comparação. O digest vincula organização, fonte declarada, linha normalizada e estado local observado; não é segredo, assinatura, autenticação da origem nem prova de aprovação humana.
 
 Ações disponíveis:
+
 - `update_price_km`: somente Rascunho, dados cadastrais completos, diferença restrita ao preço ou quilometragem, preço e km inteiros e quilometragem não decrescente.
 - `record_sale`: somente venda explícita com correspondência local, status Rascunho ou Pronto e sem venda já registrada.
 - Ambas exigem código único, chassi de 17 caracteres compatível com o cadastrado, ano/marca/modelo coincidentes, ausência de conflito de fotos para a linha e ausência de qualquer registro local em trabalhos, ledger de anúncios e hashes de anúncios, inclusive histórico cancelado/removido. Sem chassi confirmado, o fluxo existente do painel permanece necessário. A inexistência de histórico local não comprova inexistência de anúncio externo.

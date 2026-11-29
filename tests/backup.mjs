@@ -58,24 +58,36 @@ try {
     Buffer.from('vehicle image bytes'),
   )
 
-  const cliRoot=join(root,'cli-backups')
-  const cli=spawnSync(process.execPath,[fileURLToPath(new URL('../scripts/backup.mjs',import.meta.url)),'create-json',cliRoot],{
-    env:{...process.env,DATA_DIR:source},encoding:'utf8',timeout:30000,
-  })
-  assert.equal(cli.status,0,cli.stderr)
-  const receipt=JSON.parse(cli.stdout)
-  assert.equal(receipt.ok,true)
-  assert.equal(receipt.integrity,'verified')
-  assert.match(receipt.backupId,/^autoflow-backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z$/)
-  const verified=verifyBackup(join(cliRoot,receipt.backupId))
-  assert.equal(receipt.createdAt,verified.createdAt)
-  assert.equal(receipt.databaseBytes,verified.database.bytes)
-  assert.equal(receipt.imageCount,verified.uploads.length)
-  assert.equal(receipt.vaultIncluded,true)
+  const cliRoot = join(root, 'cli-backups')
+  const cli = spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL('../scripts/backup.mjs', import.meta.url)), 'create-json', cliRoot],
+    {
+      env: { ...process.env, DATA_DIR: source },
+      encoding: 'utf8',
+      timeout: 30000,
+    },
+  )
+  assert.equal(cli.status, 0, cli.stderr)
+  const receipt = JSON.parse(cli.stdout)
+  assert.equal(receipt.ok, true)
+  assert.equal(receipt.integrity, 'verified')
+  assert.match(receipt.backupId, /^autoflow-backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z$/)
+  const verified = verifyBackup(join(cliRoot, receipt.backupId))
+  assert.equal(receipt.createdAt, verified.createdAt)
+  assert.equal(receipt.databaseBytes, verified.database.bytes)
+  assert.equal(receipt.imageCount, verified.uploads.length)
+  assert.equal(receipt.vaultIncluded, true)
   assert(!cli.stdout.includes(vaultContents))
-  const sourceDb=new DatabaseSync(join(source,'autoflow.db'),{readOnly:true})
-  try{assert.equal(sourceDb.prepare('SELECT status FROM publication_jobs WHERE id=1').get().status,'completed')}
-  finally{sourceDb.close()}
+  const sourceDb = new DatabaseSync(join(source, 'autoflow.db'), { readOnly: true })
+  try {
+    assert.equal(
+      sourceDb.prepare('SELECT status FROM publication_jobs WHERE id=1').get().status,
+      'completed',
+    )
+  } finally {
+    sourceDb.close()
+  }
   writeFileSync(join(backupDirectory, 'uploads', imageName), 'tampered')
   assert.throws(() => verifyBackup(backupDirectory), /não correspondem ao manifesto/)
   console.log('OK: snapshot SQLite, manifesto, uploads, restauração e detecção de corrupção.')

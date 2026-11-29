@@ -108,9 +108,22 @@ function failedClaimForInterval(db: DatabaseSync, organizationId: number, accoun
        ORDER BY e.created_at DESC,e.id DESC LIMIT 1`,
     )
     .get(organizationId, accountId) as
-    | { eventId: number; claimedAt: string; jobId: number; status: string; publishAttemptAt: string | null; fillReport: string | null; currentAccountId: number }
+    | {
+        eventId: number
+        claimedAt: string
+        jobId: number
+        status: string
+        publishAttemptAt: string | null
+        fillReport: string | null
+        currentAccountId: number
+      }
     | undefined
-  if (!claim || claim.currentAccountId !== accountId || claim.status !== 'error' || publicationMayExist(claim))
+  if (
+    !claim ||
+    claim.currentAccountId !== accountId ||
+    claim.status !== 'error' ||
+    publicationMayExist(claim)
+  )
     return null
   const finished = db
     .prepare(
@@ -172,13 +185,14 @@ export function profileCapacity(
     blockedByDailyLimit: used >= limits.dailyLimit,
     canReleaseFailedInterval: Boolean(
       failedClaim &&
-        !released &&
-        retryAfterSeconds > 0 &&
-        used < limits.dailyLimit &&
-        (cooldownAt == null || cooldownAt <= now),
+      !released &&
+      retryAfterSeconds > 0 &&
+      used < limits.dailyLimit &&
+      (cooldownAt == null || cooldownAt <= now),
     ),
     failedIntervalReleased: released,
-    publicationCooldownUntil: cooldownAt != null && cooldownAt > now ? new Date(cooldownAt).toISOString() : null,
+    publicationCooldownUntil:
+      cooldownAt != null && cooldownAt > now ? new Date(cooldownAt).toISOString() : null,
   }
 }
 
@@ -201,12 +215,17 @@ export function releaseFailedExecutionInterval(
       `INSERT INTO publication_job_events
        (organization_id,publication_job_id,event_type,created_by,details)
        VALUES (?,?,'failed_interval_released',?,?)`,
-    ).run(organizationId, claim.jobId, actorId, JSON.stringify({
-      claimEventId: claim.eventId,
-      accountId,
-      previousNextAllowedAt: capacity.nextAllowedAt,
-      reason: 'manual_retry_after_failed_fill',
-    }))
+    ).run(
+      organizationId,
+      claim.jobId,
+      actorId,
+      JSON.stringify({
+        claimEventId: claim.eventId,
+        accountId,
+        previousNextAllowedAt: capacity.nextAllowedAt,
+        reason: 'manual_retry_after_failed_fill',
+      }),
+    )
     const result = profileCapacity(db, organizationId, accountId)
     db.exec('COMMIT')
     return result

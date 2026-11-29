@@ -73,7 +73,9 @@
   gap: 6px 12px;
 }
 .commander-section .commander-heading h3,
-.commander-section .commander-heading h4 { margin: 0; }
+.commander-section .commander-heading h4 {
+  margin: 0;
+}
 .commander-section .commander-metric {
   font-size: 12px;
   font-weight: 600;
@@ -91,7 +93,9 @@
   border-radius: var(--af-radius-sm);
   padding: 10px;
 }
-.commander-section .commander-group-wide { grid-column: 1 / -1; }
+.commander-section .commander-group-wide {
+  grid-column: 1 / -1;
+}
 .commander-section .commander-group h4 {
   font-size: 14px;
   margin: 0 0 6px;
@@ -103,7 +107,9 @@
   color: var(--af-muted);
 }
 @media (max-width: 1050px) {
-  .commander-section .commander-grid { grid-template-columns: minmax(0, 1fr); }
+  .commander-section .commander-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* Navigation keeps every form mounted; only the selected panel is visible. */
@@ -131,13 +137,19 @@
   color: var(--af-primary);
   box-shadow: inset 0 -2px 0 var(--af-primary);
 }
-.commander-panel > [hidden] { display: none !important; }
-.commander-panel .commander-section { margin-top: 8px; }
+.commander-panel > [hidden] {
+  display: none !important;
+}
+.commander-panel .commander-section {
+  margin-top: 8px;
+}
 .commander-section .commander-table-scroll {
   max-width: 100%;
   overflow-x: auto;
 }
-.commander-section .commander-table-scroll table { width: 100%; }
+.commander-section .commander-table-scroll table {
+  width: 100%;
+}
 .app-shell .settings-page .commander-section .commander-table-scroll :is(th, td) {
   padding: 6px 8px;
   font-size: 12px;
@@ -150,14 +162,24 @@
   align-items: center;
   gap: 8px;
 }
-.commander-section .commander-grant input { flex-shrink: 0; }
-.commander-section .commander-empty { color: var(--af-muted); }
+.commander-section .commander-grant input {
+  flex-shrink: 0;
+}
+.commander-section .commander-empty {
+  color: var(--af-muted);
+}
 .commander-panel :is(button, summary):focus-visible {
   outline: 2px solid var(--af-focus);
   outline-offset: 2px;
 }
 @media (max-width: 600px) {
-  .app-shell .settings-page .commander-section { padding: 10px; }
-  .commander-section .commander-group { padding: 8px; }
-  .commander-navigation button { flex: 1 1 auto; }
+  .app-shell .settings-page .commander-section {
+    padding: 10px;
+  }
+  .commander-section .commander-group {
+    padding: 8px;
+  }
+  .commander-navigation button {
+    flex: 1 1 auto;
+  }
 }

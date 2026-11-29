@@ -46,7 +46,7 @@ if (process.platform !== 'win32') {
     assert.equal(decryptCredential(row.gemini, 7, 'gemini_api_key'), 'legacy-gemini-fake-key')
     assert.equal(decryptCredential(row.openai, 7, 'openai_api_key'), 'legacy-openai-fake-key')
     assert(row.deepseek.startsWith('enc:v1:'))
-    assert.equal(decryptCredential(row.deepseek,7,'deepseek_api_key'),'legacy-deepseek-fake-key')
+    assert.equal(decryptCredential(row.deepseek, 7, 'deepseek_api_key'), 'legacy-deepseek-fake-key')
     initializeCredentialVault(root)
     migrateCredentials(db)
     const same = db

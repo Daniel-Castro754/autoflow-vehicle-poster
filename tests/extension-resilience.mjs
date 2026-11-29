@@ -182,7 +182,11 @@ console.log(
   const resumeEnd = source.indexOf("  chrome.storage.local.get(['pendingJob'", resumeStart)
   assert(sessionStart >= 0 && sessionEnd > sessionStart)
   assert(resumeStart >= 0 && resumeEnd > resumeStart)
-  let tick, cleared = false, calls = [], form = false, login = false
+  let tick,
+    cleared = false,
+    calls = [],
+    form = false,
+    login = false
   const doc = {
     body: null,
     querySelector(selector) {
@@ -193,15 +197,37 @@ console.log(
   }
   const context = {
     document: doc,
-    normalize: value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(),
-    setInterval(fn) { tick = fn; return 1 },
-    clearInterval() { cleared = true },
-    run: async task => { calls.push({ task, state: context.session() }) },
+    normalize: (value) =>
+      String(value || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase(),
+    setInterval(fn) {
+      tick = fn
+      return 1
+    },
+    clearInterval() {
+      cleared = true
+    },
+    run: async (task) => {
+      calls.push({ task, state: context.session() })
+    },
   }
-  vm.runInNewContext(source.slice(sessionStart, sessionEnd) + source.slice(resumeStart, resumeEnd) +
-    '\nthis.resume = resumeWhenReady; this.session = marketplaceSessionStatus', context)
+  vm.runInNewContext(
+    source.slice(sessionStart, sessionEnd) +
+      source.slice(resumeStart, resumeEnd) +
+      '\nthis.resume = resumeWhenReady; this.session = marketplaceSessionStatus',
+    context,
+  )
   const task = { jobId: 20 }
-  const reset = () => { cleared = false; calls = []; form = false; login = false; doc.body = null; context.resume(task) }
+  const reset = () => {
+    cleared = false
+    calls = []
+    form = false
+    login = false
+    doc.body = null
+    context.resume(task)
+  }
   reset()
   tick()
   assert.equal(calls.length, 0, 'Generic input or absent body is not vehicle readiness')
@@ -228,5 +254,7 @@ console.log(
   assert.equal(calls.length, 1)
   assert.equal(calls[0].task, task, 'Timeout must not inject stale state into the execution')
   assert.equal(calls[0].state.failureCode, 'marketplace_form_timeout')
-  console.log('✓ Retomada: formulário tardio, login, verificação de segurança e timeout classificados corretamente.')
+  console.log(
+    '✓ Retomada: formulário tardio, login, verificação de segurança e timeout classificados corretamente.',
+  )
 }

@@ -348,7 +348,10 @@ export async function handlePublicationManagementRoute(
       return send(res, 400, { error: 'Um ou mais trabalhos não pertencem a esta empresa.' })
     if (!canManageJobs(ids, auth))
       return send(res, 403, { error: 'Você não pode reprocessar trabalhos de outro perfil.' })
-    if (ids.some(id=>openResultConflict(db,auth.organizationId,id))) return send(res,409,{error:'Há resultados em conflito. Reconcilie antes de reprocessar.'})
+    if (ids.some((id) => openResultConflict(db, auth.organizationId, id)))
+      return send(res, 409, {
+        error: 'Há resultados em conflito. Reconcilie antes de reprocessar.',
+      })
     if (jobs.some((job) => job.status !== 'error'))
       return send(res, 409, {
         error: 'O reprocessamento em lote aceita somente trabalhos no estado Erro.',
@@ -382,7 +385,12 @@ export async function handlePublicationManagementRoute(
 
     db.exec('BEGIN IMMEDIATE')
     try {
-      if(ids.some(id=>openResultConflict(db,auth.organizationId,id))){db.exec('ROLLBACK');return send(res,409,{error:'Há resultados em conflito. Reconcilie antes de reprocessar.'})}
+      if (ids.some((id) => openResultConflict(db, auth.organizationId, id))) {
+        db.exec('ROLLBACK')
+        return send(res, 409, {
+          error: 'Há resultados em conflito. Reconcilie antes de reprocessar.',
+        })
+      }
       db.prepare(
         `UPDATE publication_jobs SET status='pending',paused=0,extension_visible=1,
           error_code=NULL,fill_report='',publish_attempt_at=NULL,last_lease_token=NULL,
@@ -720,8 +728,12 @@ export async function handlePublicationManagementRoute(
     if (!canManageJobs([Number(publication[1])], auth))
       return send(res, 403, { error: 'Você não pode alterar trabalhos de outro perfil.' })
     const nextStatus = String(b.status)
-    const unresolvedConflict=openResultConflict(db,auth.organizationId,Number(publication[1]))
-    if(unresolvedConflict && nextStatus==='pending') return send(res,409,{error:'Trabalho com conflito não pode voltar à fila. Verifique o anúncio e encerre o conflito.'})
+    const unresolvedConflict = openResultConflict(db, auth.organizationId, Number(publication[1]))
+    if (unresolvedConflict && nextStatus === 'pending')
+      return send(res, 409, {
+        error:
+          'Trabalho com conflito não pode voltar à fila. Verifique o anúncio e encerre o conflito.',
+      })
     if (
       nextStatus === 'pending' &&
       jobsIncludeSoldVehicle([Number(publication[1])], auth.organizationId)
@@ -756,9 +768,15 @@ export async function handlePublicationManagementRoute(
     }
     db.exec('BEGIN IMMEDIATE')
     try {
-      const conflictNow=openResultConflict(db,auth.organizationId,Number(publication[1]))
-      if(conflictNow&&(nextStatus==='pending'||(nextStatus==='canceled'&&b.confirmNoPublication!==true))){
-        db.exec('ROLLBACK');return send(res,409,{error:'Há resultado em conflito. Verifique o Facebook antes de alterar o trabalho.'})
+      const conflictNow = openResultConflict(db, auth.organizationId, Number(publication[1]))
+      if (
+        conflictNow &&
+        (nextStatus === 'pending' || (nextStatus === 'canceled' && b.confirmNoPublication !== true))
+      ) {
+        db.exec('ROLLBACK')
+        return send(res, 409, {
+          error: 'Há resultado em conflito. Verifique o Facebook antes de alterar o trabalho.',
+        })
       }
       if (nextStatus === 'pending')
         db.prepare(
@@ -800,7 +818,11 @@ export async function handlePublicationManagementRoute(
         Number(publication[1]),
         eventType[nextStatus] || 'status_changed',
         auth.userId,
-        { status: nextStatus, retryConsumed: nextStatus === 'pending', confirmedNoPublication: b.confirmNoPublication === true },
+        {
+          status: nextStatus,
+          retryConsumed: nextStatus === 'pending',
+          confirmedNoPublication: b.confirmNoPublication === true,
+        },
       )
       db.exec('COMMIT')
     } catch (error) {

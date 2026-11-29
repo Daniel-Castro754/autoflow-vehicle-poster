@@ -415,8 +415,14 @@ select:focus-visible {
   display: none;
 }
 
-.vehicle-top > strong { flex: 1; min-width: 0; }
-.vehicle-top { gap: 6px; align-items: center; }
+.vehicle-top > strong {
+  flex: 1;
+  min-width: 0;
+}
+.vehicle-top {
+  gap: 6px;
+  align-items: center;
+}
 .vehicle .hide-job {
   flex: 0 0 24px;
   width: 24px;
@@ -428,5 +434,10 @@ select:focus-visible {
   font-size: 19px;
   line-height: 20px;
 }
-.vehicle .hide-job:hover:not(:disabled) { border-color: currentColor; }
-.vehicle .hide-job:disabled { opacity: 0.35; cursor: not-allowed; }
+.vehicle .hide-job:hover:not(:disabled) {
+  border-color: currentColor;
+}
+.vehicle .hide-job:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}

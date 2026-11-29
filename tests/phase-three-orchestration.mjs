@@ -182,7 +182,11 @@ try {
   `)
   eligibilityRelease.resolve()
   await revalidationSweep
-  assert.deepEqual(rechecked, [1, 5], 'Recheck disabled, postponed and claimed tenants before dispatch')
+  assert.deepEqual(
+    rechecked,
+    [1, 5],
+    'Recheck disabled, postponed and claimed tenants before dispatch',
+  )
   revalidation.stop()
 
   // A fresh worker must honor persisted future runs and active leases.
@@ -199,7 +203,11 @@ try {
     },
   })
   await replacement.sweep()
-  assert.deepEqual(recovered, [4], 'A replacement worker respects persisted cadence and lease expiry')
+  assert.deepEqual(
+    recovered,
+    [4],
+    'A replacement worker respects persisted cadence and lease expiry',
+  )
   replacement.stop()
 
   // stop/start while an old round is running must discard its remaining
@@ -243,19 +251,31 @@ try {
   await oldSweep
   await new Promise((resolve) => setImmediate(resolve))
   restartable.stop()
-  assert.deepEqual(restarted, [1, 3], 'Restart immediately runs a fresh snapshot, not the old queue')
+  assert.deepEqual(
+    restarted,
+    [1, 3],
+    'Restart immediately runs a fresh snapshot, not the old queue',
+  )
   assert.equal(peakRestart, 1, 'Restart cannot overlap the old round')
 } finally {
   db.close()
 }
-console.log('✓ Phase 3: bounded concurrency, tenant isolation, safe retry categories, fresh eligibility and scheduler restart')
-
+console.log(
+  '✓ Phase 3: bounded concurrency, tenant isolation, safe retry categories, fresh eligibility and scheduler restart',
+)
 
 import { initializeBaseSchema } from '../server/database/schema.ts'
 import { applyMigrations } from '../server/database/migrations.ts'
-import { recordConsumerDecision, recordConsumerState } from '../server/services/execution-diagnostics.ts'
+import {
+  recordConsumerDecision,
+  recordConsumerState,
+} from '../server/services/execution-diagnostics.ts'
 import { redistributeOfflinePendingJobs } from '../server/services/pending-job-reassignment.ts'
-import { listingSnapshotForVehicle, calculateListingHash, reserveListingHash } from '../server/services/duplicate-checker.ts'
+import {
+  listingSnapshotForVehicle,
+  calculateListingHash,
+  reserveListingHash,
+} from '../server/services/duplicate-checker.ts'
 
 {
   const db = new DatabaseSync(':memory:')
@@ -272,14 +292,30 @@ import { listingSnapshotForVehicle, calculateListingHash, reserveListingHash } f
       (3,1,2,'Outro dono','connected',CURRENT_TIMESTAMP,1),
       (4,2,3,'Outra empresa','connected',CURRENT_TIMESTAMP,1);
     `)
-    for (const [id,model] of [[1,'Corolla'],[2,'Yaris'],[3,'Etios'],[4,'Hilux'],[5,'RAV4'],[6,'Camry'],[7,'Prius']]) {
-      db.prepare(`INSERT INTO vehicles(id,organization_id,year,make,model,price,km,status,location,vehicle_type,
+    for (const [id, model] of [
+      [1, 'Corolla'],
+      [2, 'Yaris'],
+      [3, 'Etios'],
+      [4, 'Hilux'],
+      [5, 'RAV4'],
+      [6, 'Camry'],
+      [7, 'Prius'],
+    ]) {
+      db.prepare(
+        `INSERT INTO vehicles(id,organization_id,year,make,model,price,km,status,location,vehicle_type,
       transmission,fuel_type,body_type,exterior_color,interior_color,vehicle_condition,description)
-      VALUES (?,1,2022,'Toyota',?,100000,50000,'Pronto','São Paulo','Carro/picape','Automático','Gasolina','Sedã','Preto','Preto','Excelente','Descrição real')`).run(id,model)
-      db.prepare("INSERT INTO vehicle_images(organization_id,vehicle_id,file_name,original_name,mime_type,content_hash) VALUES (1,?,'test.jpg','test.jpg','image/jpeg',?)").run(id,'photo-'+id)
-      db.prepare("INSERT INTO publication_jobs(id,organization_id,vehicle_id,social_account_id,status,scheduled_at) VALUES (?,1,?,1,'pending',datetime('now','-20 minutes'))").run(id,id)
-      db.prepare("INSERT INTO publication_job_events(organization_id,publication_job_id,event_type,details) VALUES (1,?,'autopilot_scheduled',?)").run(id,JSON.stringify({trigger:'recurring'}))
-      reserveListingHash(db,1,id,id,calculateListingHash(listingSnapshotForVehicle(db,1,id)))
+      VALUES (?,1,2022,'Toyota',?,100000,50000,'Pronto','São Paulo','Carro/picape','Automático','Gasolina','Sedã','Preto','Preto','Excelente','Descrição real')`,
+      ).run(id, model)
+      db.prepare(
+        "INSERT INTO vehicle_images(organization_id,vehicle_id,file_name,original_name,mime_type,content_hash) VALUES (1,?,'test.jpg','test.jpg','image/jpeg',?)",
+      ).run(id, 'photo-' + id)
+      db.prepare(
+        "INSERT INTO publication_jobs(id,organization_id,vehicle_id,social_account_id,status,scheduled_at) VALUES (?,1,?,1,'pending',datetime('now','-20 minutes'))",
+      ).run(id, id)
+      db.prepare(
+        "INSERT INTO publication_job_events(organization_id,publication_job_id,event_type,details) VALUES (1,?,'autopilot_scheduled',?)",
+      ).run(id, JSON.stringify({ trigger: 'recurring' }))
+      reserveListingHash(db, 1, id, id, calculateListingHash(listingSnapshotForVehicle(db, 1, id)))
     }
     db.exec(`
       UPDATE publication_jobs SET attempt_count=1 WHERE id=2;
@@ -289,42 +325,113 @@ import { listingSnapshotForVehicle, calculateListingHash, reserveListingHash } f
       UPDATE vehicles SET sold_at=CURRENT_TIMESTAMP WHERE id=6;
       UPDATE publication_job_events SET details='{"trigger":"manual"}' WHERE publication_job_id=7;
     `)
-    recordConsumerState(db,1,3,true)
-    recordConsumerState(db,2,4,true)
-    assert.deepEqual(redistributeOfflinePendingJobs(db,1,()=>true),[], 'Different owner/tenant and unknown destination excluded')
-    recordConsumerState(db,1,2,true)
+    recordConsumerState(db, 1, 3, true)
+    recordConsumerState(db, 2, 4, true)
+    assert.deepEqual(
+      redistributeOfflinePendingJobs(db, 1, () => true),
+      [],
+      'Different owner/tenant and unknown destination excluded',
+    )
+    recordConsumerState(db, 1, 2, true)
     db.exec('UPDATE social_accounts SET last_consumer_auto_run=0 WHERE id=1')
-    assert.deepEqual(redistributeOfflinePendingJobs(db,1,()=>true),[], 'Intentional local pause survives restart')
+    assert.deepEqual(
+      redistributeOfflinePendingJobs(db, 1, () => true),
+      [],
+      'Intentional local pause survives restart',
+    )
     db.exec('UPDATE social_accounts SET last_consumer_auto_run=1 WHERE id=1')
-    assert.deepEqual(redistributeOfflinePendingJobs(db,1,()=>false),[], 'Lease required')
-    db.exec("UPDATE social_accounts SET next_publication_allowed_at=datetime('now','+30 minutes') WHERE id=1")
-    assert.deepEqual(redistributeOfflinePendingJobs(db,1,()=>true),[], 'Source cooldown cannot be bypassed')
-    db.exec("UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=1; UPDATE social_accounts SET automation_paused=1 WHERE id=2")
-    assert.deepEqual(redistributeOfflinePendingJobs(db,1,()=>true),[], 'Destination safety pause respected')
-    db.exec("UPDATE social_accounts SET automation_paused=0 WHERE id=2; UPDATE social_accounts SET last_seen_at=CURRENT_TIMESTAMP WHERE id=1")
-    assert.deepEqual(redistributeOfflinePendingJobs(db,1,()=>true),[], 'Transient or recent source heartbeat excluded')
-    db.exec("UPDATE social_accounts SET last_seen_at=datetime('now','-30 minutes') WHERE id=1; UPDATE organization_settings SET autopilot_enabled=0 WHERE organization_id=1")
-    assert.deepEqual(redistributeOfflinePendingJobs(db,1,()=>true),[], 'Recurring pilot must be enabled')
-    db.exec("UPDATE organization_settings SET autopilot_enabled=1 WHERE organization_id=1")
-    recordConsumerDecision(db,1,2,{code:'facebook_not_ready',at:Date.now()})
-    assert.deepEqual(redistributeOfflinePendingJobs(db,1,()=>true),[], 'Operationally blocked destination excluded')
-    recordConsumerDecision(db,1,2,{code:'queue_empty',at:Date.now()})
+    assert.deepEqual(
+      redistributeOfflinePendingJobs(db, 1, () => false),
+      [],
+      'Lease required',
+    )
+    db.exec(
+      "UPDATE social_accounts SET next_publication_allowed_at=datetime('now','+30 minutes') WHERE id=1",
+    )
+    assert.deepEqual(
+      redistributeOfflinePendingJobs(db, 1, () => true),
+      [],
+      'Source cooldown cannot be bypassed',
+    )
+    db.exec(
+      'UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=1; UPDATE social_accounts SET automation_paused=1 WHERE id=2',
+    )
+    assert.deepEqual(
+      redistributeOfflinePendingJobs(db, 1, () => true),
+      [],
+      'Destination safety pause respected',
+    )
+    db.exec(
+      'UPDATE social_accounts SET automation_paused=0 WHERE id=2; UPDATE social_accounts SET last_seen_at=CURRENT_TIMESTAMP WHERE id=1',
+    )
+    assert.deepEqual(
+      redistributeOfflinePendingJobs(db, 1, () => true),
+      [],
+      'Transient or recent source heartbeat excluded',
+    )
+    db.exec(
+      "UPDATE social_accounts SET last_seen_at=datetime('now','-30 minutes') WHERE id=1; UPDATE organization_settings SET autopilot_enabled=0 WHERE organization_id=1",
+    )
+    assert.deepEqual(
+      redistributeOfflinePendingJobs(db, 1, () => true),
+      [],
+      'Recurring pilot must be enabled',
+    )
+    db.exec('UPDATE organization_settings SET autopilot_enabled=1 WHERE organization_id=1')
+    recordConsumerDecision(db, 1, 2, { code: 'facebook_not_ready', at: Date.now() })
+    assert.deepEqual(
+      redistributeOfflinePendingJobs(db, 1, () => true),
+      [],
+      'Operationally blocked destination excluded',
+    )
+    recordConsumerDecision(db, 1, 2, { code: 'queue_empty', at: Date.now() })
     // A business-day boundary may prevent a safe same-day transfer.
-    const today=db.prepare("SELECT autoflow_day(CURRENT_TIMESTAMP) day,autoflow_day(datetime('now','+1 minute')) nextDay").get()
-    const moved=redistributeOfflinePendingJobs(db,1,()=>true)
-    assert.equal(moved.length,today.day===today.nextDay?1:0)
+    const today = db
+      .prepare(
+        "SELECT autoflow_day(CURRENT_TIMESTAMP) day,autoflow_day(datetime('now','+1 minute')) nextDay",
+      )
+      .get()
+    const moved = redistributeOfflinePendingJobs(db, 1, () => true)
+    assert.equal(moved.length, today.day === today.nextDay ? 1 : 0)
     if (moved.length) {
-      assert.equal(moved[0].jobId,1)
-      assert.equal(moved[0].toAccountId,2)
-      assert.equal(db.prepare('SELECT social_account_id id FROM publication_jobs WHERE id=1').get().id,2)
-      assert.equal(db.prepare('SELECT COUNT(*) n FROM publication_jobs').get().n,7)
-      assert.equal(db.prepare("SELECT COUNT(*) n FROM published_ads WHERE publication_job_id=1 AND status='queued'").get().n,1)
-      assert.equal(db.prepare("SELECT COUNT(*) n FROM publication_job_events WHERE publication_job_id=1 AND event_type='reassigned'").get().n,1)
-      db.exec("UPDATE social_accounts SET last_seen_at=datetime('now','-30 minutes') WHERE id=2; UPDATE social_accounts SET last_seen_at=CURRENT_TIMESTAMP WHERE id=1; UPDATE publication_jobs SET scheduled_at=datetime('now','-20 minutes') WHERE id=1")
-      recordConsumerState(db,1,2,true,Date.now()-301000)
-      recordConsumerState(db,1,1,true)
-      assert.deepEqual(redistributeOfflinePendingJobs(db,1,()=>true),[], 'No automatic ping-pong')
+      assert.equal(moved[0].jobId, 1)
+      assert.equal(moved[0].toAccountId, 2)
+      assert.equal(
+        db.prepare('SELECT social_account_id id FROM publication_jobs WHERE id=1').get().id,
+        2,
+      )
+      assert.equal(db.prepare('SELECT COUNT(*) n FROM publication_jobs').get().n, 7)
+      assert.equal(
+        db
+          .prepare(
+            "SELECT COUNT(*) n FROM published_ads WHERE publication_job_id=1 AND status='queued'",
+          )
+          .get().n,
+        1,
+      )
+      assert.equal(
+        db
+          .prepare(
+            "SELECT COUNT(*) n FROM publication_job_events WHERE publication_job_id=1 AND event_type='reassigned'",
+          )
+          .get().n,
+        1,
+      )
+      db.exec(
+        "UPDATE social_accounts SET last_seen_at=datetime('now','-30 minutes') WHERE id=2; UPDATE social_accounts SET last_seen_at=CURRENT_TIMESTAMP WHERE id=1; UPDATE publication_jobs SET scheduled_at=datetime('now','-20 minutes') WHERE id=1",
+      )
+      recordConsumerState(db, 1, 2, true, Date.now() - 301000)
+      recordConsumerState(db, 1, 1, true)
+      assert.deepEqual(
+        redistributeOfflinePendingJobs(db, 1, () => true),
+        [],
+        'No automatic ping-pong',
+      )
     }
-    console.log('✓ Pending reassignment: same job, owner and tenant; pauses, claims, sales and repeat moves protected.')
-  } finally { db.close() }
+    console.log(
+      '✓ Pending reassignment: same job, owner and tenant; pauses, claims, sales and repeat moves protected.',
+    )
+  } finally {
+    db.close()
+  }
 }

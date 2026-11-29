@@ -85,16 +85,26 @@ export async function coordinateAutopilot(
     try {
       const diagnostic = autopilotDiagnostics(db, organizationId, automatic)
       logger.info('Autopilot', 'Diagnóstico antes do agendamento', {
-        organizationId, automatic, ...summarizeAutopilotDiagnostics(diagnostic),
+        organizationId,
+        automatic,
+        ...summarizeAutopilotDiagnostics(diagnostic),
       })
     } catch {
-      logger.warn('Autopilot', 'Não foi possível coletar o diagnóstico da rodada', { organizationId })
+      logger.warn('Autopilot', 'Não foi possível coletar o diagnóstico da rodada', {
+        organizationId,
+      })
     }
     const result = await run(ownsLease)
     jobsCreated = result.jobsCreated
     const jobsTransferred = result.transfers?.length ?? 0
     status = result.ok ? (jobsCreated || jobsTransferred ? 'completed' : 'idle') : 'error'
-    logger.info('Autopilot', 'Rodada concluída', { organizationId, automatic, jobsCreated, jobsTransferred, status })
+    logger.info('Autopilot', 'Rodada concluída', {
+      organizationId,
+      automatic,
+      jobsCreated,
+      jobsTransferred,
+      status,
+    })
     return result
   } finally {
     clearInterval(heartbeat)

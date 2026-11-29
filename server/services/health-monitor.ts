@@ -112,7 +112,9 @@ export async function runHealthCheck(
             `,
               )
               .run(
-                possiblePublication ? JSON.stringify(ambiguousPublicationReport(job.fillReport)) : job.fillReport,
+                possiblePublication
+                  ? JSON.stringify(ambiguousPublicationReport(job.fillReport))
+                  : job.fillReport,
                 job.id,
                 job.organizationId,
                 job.leaseToken,
@@ -180,16 +182,28 @@ export async function runHealthCheck(
           // Retry budget and the original execution must still match the
           // inspected snapshot under the write lock. A concurrent adjustment
           // must be evaluated afresh rather than spending a stale budget.
-          const current = db.prepare(
-            `SELECT j.retry_count retryCount,COALESCE(j.max_retries,s.max_retries,3) maxRetries,
+          const current = db
+            .prepare(
+              `SELECT j.retry_count retryCount,COALESCE(j.max_retries,s.max_retries,3) maxRetries,
               j.started_at startedAt,COALESCE(s.stuck_timeout_minutes,15) timeoutMinutes
               FROM publication_jobs j LEFT JOIN organization_settings s ON s.organization_id=j.organization_id
               WHERE j.id=? AND j.organization_id=?`,
-          ).get(job.id, job.organizationId) as
-            | { retryCount: number; maxRetries: number; startedAt: string | null; timeoutMinutes: number }
+            )
+            .get(job.id, job.organizationId) as
+            | {
+                retryCount: number
+                maxRetries: number
+                startedAt: string | null
+                timeoutMinutes: number
+              }
             | undefined
-          if (!current || current.retryCount !== job.retryCount || current.maxRetries !== job.maxRetries ||
-              current.startedAt !== job.startedAt || current.timeoutMinutes !== job.timeoutMinutes) {
+          if (
+            !current ||
+            current.retryCount !== job.retryCount ||
+            current.maxRetries !== job.maxRetries ||
+            current.startedAt !== job.startedAt ||
+            current.timeoutMinutes !== job.timeoutMinutes
+          ) {
             db.exec('ROLLBACK')
             continue
           }
@@ -343,15 +357,23 @@ export function startHealthMonitor(db: DatabaseSync, intervalMs = 60000): void {
       pruneCommanderPermissions(db)
       if (!diagnosticsRunning) {
         diagnosticsRunning = true
-        void runCommanderIncidentDiagnostics(db).catch(() => {
-          logger.warn('CommanderDiagnostics', 'Falha na verificação periódica.')
-        }).finally(() => { diagnosticsRunning = false })
+        void runCommanderIncidentDiagnostics(db)
+          .catch(() => {
+            logger.warn('CommanderDiagnostics', 'Falha na verificação periódica.')
+          })
+          .finally(() => {
+            diagnosticsRunning = false
+          })
       }
       if (!telegramRunning) {
         telegramRunning = true
-        void runTelegramMonitor(db).catch(() => {
-          logger.warn('TelegramMonitor', 'Falha na verificação periódica.')
-        }).finally(() => { telegramRunning = false })
+        void runTelegramMonitor(db)
+          .catch(() => {
+            logger.warn('TelegramMonitor', 'Falha na verificação periódica.')
+          })
+          .finally(() => {
+            telegramRunning = false
+          })
       }
     } catch (err) {
       logger.warn('HealthMonitor', 'Erro na verificação periódica de saúde', { error: err })

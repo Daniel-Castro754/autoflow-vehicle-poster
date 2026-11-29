@@ -513,7 +513,9 @@ export async function handlePublicationReadRoute(
         error: 'A extensao ainda esta trabalhando neste item. Aguarde o fim do bloqueio exclusivo.',
       })
     if (openResultConflict(db, auth.organizationId, job.id))
-      return send(res, 409, { error: 'Trabalho com conflito de resultado; aguarde a revisão obrigatória.' })
+      return send(res, 409, {
+        error: 'Trabalho com conflito de resultado; aguarde a revisão obrigatória.',
+      })
     if (publicationMayExist(job)) {
       db.exec('BEGIN IMMEDIATE')
       try {

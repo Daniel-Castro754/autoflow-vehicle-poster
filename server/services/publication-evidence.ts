@@ -40,9 +40,13 @@ export function ambiguousPublicationReport(value: unknown) {
   }
 }
 
- // This classification describes extension evidence only. A human may have
- // published the draft after the extension stopped; reconciliation is required.
-export function publicationReviewKind(job: { status: string; publishAttemptAt?: unknown; fillReport?: unknown }) {
+// This classification describes extension evidence only. A human may have
+// published the draft after the extension stopped; reconciliation is required.
+export function publicationReviewKind(job: {
+  status: string
+  publishAttemptAt?: unknown
+  fillReport?: unknown
+}) {
   if (job.status !== 'awaiting_confirmation') return null
   if (publicationMayExist(job)) return 'publication_uncertain'
   const report = readPublicationReport(job.fillReport)

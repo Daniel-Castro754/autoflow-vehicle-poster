@@ -15,19 +15,29 @@ export function handleOperationsRoute(
   send: (res: ServerResponse, status: number, data: unknown) => void,
   isAdmin = false,
 ): boolean {
-  if(req.method==='GET'&&url.pathname==='/api/operations/profile-supervision'){
-    res.setHeader('Cache-Control','no-store')
-    if(!isAdmin){send(res,403,{error:'Somente administradores podem consultar a supervisão dos perfis.'});return true}
-    send(res,200,profileSupervisionReport(db,auth.organizationId))
+  if (req.method === 'GET' && url.pathname === '/api/operations/profile-supervision') {
+    res.setHeader('Cache-Control', 'no-store')
+    if (!isAdmin) {
+      send(res, 403, { error: 'Somente administradores podem consultar a supervisão dos perfis.' })
+      return true
+    }
+    send(res, 200, profileSupervisionReport(db, auth.organizationId))
     return true
   }
   if (req.method === 'GET' && url.pathname === '/api/operations/monitor') {
-    res.setHeader('Cache-Control','no-store')
-    if (!isAdmin) { send(res,403,{error:'Somente administradores podem consultar o monitor.'}); return true }
+    res.setHeader('Cache-Control', 'no-store')
+    if (!isAdmin) {
+      send(res, 403, { error: 'Somente administradores podem consultar o monitor.' })
+      return true
+    }
     let filters: ReturnType<typeof monitorFilters>
-    try { filters=monitorFilters(url.searchParams) }
-    catch { send(res,400,{error:'Filtros do monitor inválidos.'}); return true }
-    send(res,200,operationalMonitor(db,auth.organizationId,filters))
+    try {
+      filters = monitorFilters(url.searchParams)
+    } catch {
+      send(res, 400, { error: 'Filtros do monitor inválidos.' })
+      return true
+    }
+    send(res, 200, operationalMonitor(db, auth.organizationId, filters))
     return true
   }
   if (req.method === 'GET' && url.pathname === '/api/health/readiness') {
