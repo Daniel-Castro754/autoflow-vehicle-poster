@@ -725,6 +725,25 @@ const migrations: Migration[] = [
         OR OLD.organization_id IS NOT NEW.organization_id OR OLD.platform IS NOT NEW.platform
       BEGIN
         DELETE FROM autonomy_profile_policies WHERE account_id=OLD.id;
+        UPDATE autonomy_policies SET revision=revision+1,updated_at=CURRENT_TIMESTAMP
+          WHERE organization_id IN (OLD.organization_id,NEW.organization_id);
+      END;
+    CREATE TRIGGER IF NOT EXISTS autonomy_profile_added
+      AFTER INSERT ON social_accounts
+      BEGIN
+        UPDATE autonomy_policies SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE organization_id=NEW.organization_id;
+      END;
+    CREATE TRIGGER IF NOT EXISTS autonomy_profile_removed
+      AFTER DELETE ON social_accounts
+      BEGIN
+        DELETE FROM autonomy_profile_policies WHERE account_id=OLD.id;
+        UPDATE autonomy_policies SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE organization_id=OLD.organization_id;
+      END;
+    INSERT OR IGNORE INTO autonomy_policies(organization_id) SELECT id FROM organizations;
+    CREATE TRIGGER IF NOT EXISTS autonomy_organization_added
+      AFTER INSERT ON organizations
+      BEGIN
+        INSERT OR IGNORE INTO autonomy_policies(organization_id) VALUES(NEW.id);
       END;`,
   },
 ]
