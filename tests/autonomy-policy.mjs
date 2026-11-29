@@ -132,6 +132,7 @@ try {
   })})
   const job=Number(db.prepare("INSERT INTO publication_jobs(organization_id,vehicle_id,social_account_id,status) VALUES(?,?,?,'pending')").run(owner.org,created.id,c.id).lastInsertRowid)
   assert.deepEqual(centralReservationGuard(db,owner.org,c.id,job,undefined),{managed:false,allowed:true})
+  assert.equal(centralReservationGuard(db,owner.org,c.id,job,{protocol:2,revision:configuredC.revision}).reason,'managed_policy_unavailable')
   db.prepare('UPDATE autonomy_policies SET central_managed=1 WHERE organization_id=?').run(owner.org)
   const managed=await api(base)
   assert.equal(managed.enforcement,'managed_guard')
@@ -158,6 +159,7 @@ try {
   assert.equal(queue.automation.autonomousMode,false)
   const prepared=await prepare(proof)
   assert.equal(prepared.automation.autoPublish,false)
+  assert.deepEqual(prepared.centralReservation,{protocol:2,revision:managed.revision,mode:'supervised'})
   assert.equal(db.prepare('SELECT status FROM publication_jobs WHERE id=?').get(job).status,'filling')
   const body={leaseToken:prepared.leaseToken,tabId:prepared.tabId,document:prepared.document,documentId:prepared.documentId}
   for(const action of ['publish-check','publish-started']){
