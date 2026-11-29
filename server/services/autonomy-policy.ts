@@ -69,6 +69,22 @@ function common(p: Policy) {
       : 'Política em preparação; não altera consumo, pausas ou publicação existentes. Nenhuma autorização operacional emitida.',
   }
 }
+function managementReadiness(db: DatabaseSync, org: number, p: Policy, rows: Profile[]) {
+  const settings = db.prepare('SELECT autopilot_enabled autopilot,auto_publish autoPublish FROM organization_settings WHERE organization_id=?').get(org)
+  const activeWork = db.prepare("SELECT COUNT(*) count FROM publication_jobs WHERE organization_id=? AND (status='filling' OR (lease_expires_at IS NOT NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP))").get(org) as {count:number}
+  const compatible = rows.slice(0,250).filter(row => {
+    if (row.platform!=='facebook' || !row.browserProfile?.trim()) return false
+    const sync = stagedSynchronization(db,org,row.id,p.revision)
+    return sync.protocol===2 && sync.state==='received'
+  }).map(row=>row.id)
+  const blockers: string[] = []
+  if (p.centralManaged) blockers.push('already_managed')
+  if (!settings || settings.autopilot!==0 || settings.autoPublish!==0) blockers.push('legacy_automation_enabled')
+  if (activeWork.count>0) blockers.push('active_work')
+  if (rows.length>250) blockers.push('inventory_limit')
+  if (!compatible.length) blockers.push('compatible_extension_required')
+  return { ready:blockers.length===0, blockers, activeWork:activeWork.count, compatibleAccountIds:compatible }
+}
 export function autonomyPolicyReport(db: DatabaseSync, org: number) {
   const p = policy(db, org)
   const rows = db.prepare(profileSelect + ' ORDER BY a.id LIMIT 251').all(org) as Profile[]
@@ -77,6 +93,7 @@ export function autonomyPolicyReport(db: DatabaseSync, org: number) {
     auto_publish autoPublish,require_confirmation requireConfirmation FROM organization_settings WHERE organization_id=?`).get(org)
   return {
     ...common(p), truncated: rows.length > 250, existingAutomation: existing ?? null,
+    activationReadiness: managementReadiness(db,org,p,rows),
     profiles: rows.slice(0,250).map(row => ({ ...viewProfile(row,Boolean(p.enabled)), observed: observed.get(row.id) ?? null, synchronization: stagedSynchronization(db,org,row.id,p.revision) })),
   }
 }
@@ -100,16 +117,15 @@ export function activateCentralManagement(db: DatabaseSync, org: number, actor: 
     const before = policy(db,org)
     if (before.revision !== body.expectedRevision) throw new AutonomyPolicyError(409,'Configuração alterada. Consulte a revisão atual.')
     if (before.centralManaged) throw new AutonomyPolicyError(409,'Controle central já ativado; não é possível retornar ao modo legado.')
-    const settings = db.prepare('SELECT autopilot_enabled autopilot,auto_publish autoPublish FROM organization_settings WHERE organization_id=?').get(org)
-    if (!settings || settings.autopilot !== 0 || settings.autoPublish !== 0)
-      throw new AutonomyPolicyError(409,'Desative o piloto recorrente e a publicação automática legada antes da migração.')
-    if (db.prepare("SELECT id FROM publication_jobs WHERE organization_id=? AND (status='filling' OR (lease_expires_at IS NOT NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP)) LIMIT 1").get(org))
-      throw new AutonomyPolicyError(409,'Há execução ou reserva ativa. Aguarde a conclusão e preserve as evidências.')
     const inventory = db.prepare(profileSelect+' ORDER BY a.id LIMIT 251').all(org) as Profile[]
-    if (inventory.length > 250) throw new AutonomyPolicyError(409,'Inventário de perfis excede o limite de migração.')
-    if (!inventory.some(row => row.platform==='facebook' && row.browserProfile?.trim() &&
-      (() => { const sync=stagedSynchronization(db,org,row.id,before.revision); return sync.protocol===2 && sync.state==='received' })()))
-      throw new AutonomyPolicyError(409,'Nenhum perfil informou compatibilidade recente com a revisão atual. Atualize e conecte ao menos uma extensão.')
+    const readiness = managementReadiness(db,org,before,inventory)
+    const messages: Record<string,string> = {
+      legacy_automation_enabled:'Desative o piloto recorrente e a publicação automática legada antes da migração.',
+      active_work:'Há execução ou reserva ativa. Aguarde a conclusão e preserve as evidências.',
+      inventory_limit:'Inventário de perfis excede o limite de migração.',
+      compatible_extension_required:'Nenhum perfil informou compatibilidade recente com a revisão atual. Atualize e conecte ao menos uma extensão.',
+    }
+    if (!readiness.ready) throw new AutonomyPolicyError(409,messages[readiness.blockers[0]] ?? 'Migração indisponível.')
     // Retain chosen modes, but start globally disabled. Migration trigger
     // increments the revision once; no other flags, jobs or evidence change.
     db.prepare('UPDATE autonomy_policies SET enabled=0,central_managed=1 WHERE organization_id=?').run(org)
