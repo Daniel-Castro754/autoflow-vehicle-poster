@@ -508,7 +508,7 @@ export async function handleExtensionRoute(
     // Checking and reserving capacity must be atomic across API processes.
     db.exec('BEGIN IMMEDIATE')
     let acquired: boolean
-    let supervisedReservation = false
+    let supervisedReservation: boolean
     try {
       const guard = centralReservationGuard(db,auth.organizationId,accountId,job.id,b.centralAuthorization)
       if (!guard.allowed) {
