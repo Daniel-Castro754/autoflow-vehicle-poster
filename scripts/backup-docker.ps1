@@ -41,12 +41,8 @@ try {
         if (-not $inspect.Ok -or (Get-AutoFlowStartupState $inspect.Output) -ne 'ready') { throw 'Container nao esta saudavel.' }
         New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
         $docker=Get-Command docker.exe -CommandType Application -ErrorAction Stop
-        $mount="$($BackupRoot):/app/backups"
-        # One-off service uses the existing image and data mount. No stop,
-        # restart, up, build or automatic restore. No network calls in backup code.
-        $argsForDocker=@('--context','desktop-linux','compose','-f',$composePath,'--project-directory',$ProjectRoot,
-            'run','--rm','--no-deps','--no-build','--pull','never','-T','-v',$mount,'--entrypoint','node',
-            'app','scripts/backup.mjs','create-json','/app/backups')
+        # Use only the one-off backup invocation defined in the tested policy.
+        $argsForDocker=Get-AutoFlowBackupDockerArgs $ProjectRoot $BackupRoot
         $output=& $docker.Source @argsForDocker
         if ($LASTEXITCODE -ne 0) { throw 'Criacao/verificacao do backup falhou.' }
         $receipt=ConvertFrom-AutoFlowBackupReceipt ($output -join "\n")
