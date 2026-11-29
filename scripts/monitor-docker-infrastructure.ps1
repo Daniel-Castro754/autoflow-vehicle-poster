@@ -89,10 +89,7 @@ try {
     }
     $record | Add-Member -NotePropertyName recovery -NotePropertyValue $decision
     $json=$record | ConvertTo-Json -Compress
-    $temp=$path+'.tmp'
-    [System.IO.File]::WriteAllText($temp,$json,[System.Text.UTF8Encoding]::new($false))
-    if (Test-Path -LiteralPath $path) { [System.IO.File]::Replace($temp,$path,$null) }
-    else { [System.IO.File]::Move($temp,$path) }
+    Save-AutoFlowJsonAtomic $path $json
     if ($null -eq $previous -or $previous.state -cne $state -or $null -eq $previous.PSObject.Properties['recovery'] -or $previous.recovery -cne $decision) {
         if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -ge 262144) {
             Move-Item -LiteralPath $log -Destination ($log+'.1') -Force
