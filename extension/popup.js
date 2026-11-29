@@ -195,7 +195,8 @@ async function changeCapacity(release = false) {
   renderCapacity()
   try {
     if (release) {
-      await chrome.storage.local.set({ autoRun: false, autoRunManuallyPaused: true, autoRunManaged: false })
+      await chrome.storage.local.set({ autoRun: false, autoRunManuallyPaused: true, autoRunManaged: false,
+        localPauseReason: { accountId, code: 'maintenance_pause' } })
       updateAutoRunButton()
     }
     const value = await request(capacityPath(accountId), {
@@ -478,6 +479,7 @@ $('logout').onclick = async () => {
       'autoRun',
       'autoRunManaged',
       'autoRunManuallyPaused',
+      'localPauseReason',
       'facebookSession',
       'consumerDiagnostics',
     ],
@@ -494,7 +496,8 @@ $('autoRun').onclick = () =>
   chrome.storage.local.get('autoRun', ({ autoRun }) => {
     const next = !autoRun
     chrome.storage.local.set(
-      { autoRun: next, autoRunManuallyPaused: !next, autoRunManaged: false },
+      { autoRun: next, autoRunManuallyPaused: !next, autoRunManaged: false,
+        localPauseReason: next ? null : { accountId: activeAccountId, code: 'operator_pause' } },
       () => {
         updateAutoRunButton()
         if (next) chrome.runtime.sendMessage({ type: 'AUTOFLOW_RUN_QUEUE' })
@@ -515,6 +518,7 @@ $('accountSelect').onchange = () => {
       autoRun: false,
       autoRunManaged: false,
       autoRunManuallyPaused: false,
+      localPauseReason: null,
     },
     () => {
       updateAutoRunButton()
