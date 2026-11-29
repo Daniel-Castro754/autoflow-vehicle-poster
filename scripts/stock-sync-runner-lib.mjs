@@ -28,7 +28,8 @@ function cleanSummary(result,expected){
       counts:Object.fromEntries(['new','changed','unchanged','conflict'].map(k=>[k,safeCount(result.counts[k])])),
       complete:safeCount(result.validation?.complete),incomplete:safeCount(result.validation?.incomplete),
       saleSignals:safeCount(result.explicitSaleSignals),requiresReview:safeCount(result.requiresReview),
-      photos:result.photos?Object.fromEntries(['new','already_present','conflict'].map(k=>[k,safeCount(result.photos[k])])):null}
+      photos:result.photos?Object.fromEntries(['new','already_present','conflict'].map(k=>[k,safeCount(result.photos[k])])):null,
+      ...(result.template?{template:Object.fromEntries(['selected','ignored','pending','ready'].map(k=>[k,safeCount(result.template[k])]))}:{})}
   }
   if(expected==='CREATE_DRAFTS')return {mode:expected,created:safeCount(result.created),skipped:safeCount(result.skipped)}
   return {mode:expected,uploaded:safeCount(result.uploaded),alreadyPresent:safeCount(result.alreadyPresent),deferred:safeCount(result.deferred)}
