@@ -216,3 +216,96 @@ assert.equal(failedNavigation.navigationCalls, 1)
 assert.deepEqual(failedNavigation.transmission, ['Câmbio', true, false])
 assert(failedNavigation.flowIssues.some(issue => issue.startsWith('O Facebook não liberou')))
 console.log('✓ Pré-validação: diagnóstico independente de câmbio e bloqueio de localização preservado.')
+
+// Simulate delayed and changing autocomplete results without real clicks.
+async function locationSelectionFixture(mode) {
+  let clock = 0
+  let written = 0
+  let clicks = 0
+  let clickedAt = null
+  let opened = false
+  let committed = false
+  class FakeInput {
+    constructor() {
+      this.raw = ''
+      this.validity = { valid: true }
+      this.labels = [{ textContent: 'Localização' }]
+    }
+    get value() { return this.raw }
+    set value(value) { written++; this.raw = value }
+    getAttribute(name) {
+      if (name === 'aria-controls') return 'cities'
+      if (name === 'aria-expanded') return String(opened)
+      return null
+    }
+    closest() { return null }
+    scrollIntoView() {}
+    focus() {}
+    dispatchEvent() { opened = true }
+  }
+  const input = new FakeInput()
+  const exact = {
+    innerText: 'Criciúma, Santa Catarina, Brasil',
+    getAttribute: () => null,
+    click() { clicks++; clickedAt = clock },
+  }
+  const duplicate = { ...exact }
+  const wrong = { ...exact, innerText: 'Criciúma, Paraná' }
+  const list = {
+    querySelectorAll() {
+      if (mode === 'wrong') return [wrong]
+      if (mode === 'ambiguous' || clock < 1000) return [exact, duplicate]
+      return [exact, wrong]
+    },
+  }
+  const root = { innerText: '', querySelectorAll: () => [input] }
+  const update = () => {
+    if (clickedAt !== null && mode !== 'unconfirmed' && clock >= clickedAt + 4000) {
+      opened = false
+      committed = true
+      input.raw = 'Criciúma, SC'
+    }
+  }
+  const context = {
+    normalize, rootScope: () => root, visible: () => true,
+    document: {
+      getElementById: id => id === 'cities' && opened ? list : null,
+      querySelectorAll: () => opened ? [list] : [],
+    },
+    HTMLInputElement: FakeInput, Event,
+    Date: { now: () => clock },
+    hasHumanChallenge: () => mode === 'challenge' && clock >= 1100,
+    waitForDom: async (test, timeout) => {
+      const end = clock + timeout
+      while (clock <= end) {
+        update()
+        const result = test()
+        if (result) return result
+        clock += 100
+      }
+      return null
+    },
+    sleep: async ms => { clock += ms; update() },
+  }
+  vm.runInNewContext(content.slice(locationStart, locationEnd) +
+    '\nthis.select = selectLocation; this.target = locationTarget', context)
+  const ok = await context.select(['Localização'], context.target('Criciúma - SC'))
+  return { ok, written, clicks, clickedAt, committed }
+}
+const delayedLocation = await locationSelectionFixture('delayed')
+assert.equal(delayedLocation.ok, true)
+assert.equal(delayedLocation.written, 1)
+assert.equal(delayedLocation.clicks, 1)
+assert(delayedLocation.clickedAt >= 1350)
+assert.equal(delayedLocation.committed, true)
+for (const mode of ['ambiguous', 'wrong', 'challenge']) {
+  const result = await locationSelectionFixture(mode)
+  assert.equal(result.ok, false, mode)
+  assert.equal(result.written, 1, mode)
+  assert.equal(result.clicks, 0, mode)
+}
+const missingAcknowledgement = await locationSelectionFixture('unconfirmed')
+assert.equal(missingAcknowledgement.ok, false)
+assert.equal(missingAcknowledgement.written, 1)
+assert.equal(missingAcknowledgement.clicks, 1)
+console.log('✓ Localização: opção estável, confirmação tardia, ambiguidade, segurança e ausência de repetição.')
