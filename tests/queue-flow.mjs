@@ -1,3 +1,4 @@
+import { EXPECTED_SCHEMA_VERSION, EXPECTED_SCHEMA_VERSIONS } from './helpers/schema-checkpoint.mjs'
 import assert from 'node:assert/strict'
 import { pickFreePort, createApiClient } from './helpers/server.mjs'
 import { spawn } from 'node:child_process'
@@ -118,9 +119,9 @@ try {
     .prepare('SELECT version,checksum FROM schema_migrations ORDER BY version')
     .all()
   migrationDb.close()
-  const expectedVersions = Array.from({ length: 38 }, (_, i) => i + 1).join(',')
+  const expectedVersions = EXPECTED_SCHEMA_VERSIONS.join(',')
   if (
-    migrations.length !== 38 ||
+    migrations.length !== EXPECTED_SCHEMA_VERSION ||
     migrations.map((item) => item.version).join(',') !== expectedVersions ||
     migrations.some((item) => !/^[a-f0-9]{64}$/.test(item.checksum))
   )
