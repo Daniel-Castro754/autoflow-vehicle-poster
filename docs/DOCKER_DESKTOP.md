@@ -432,3 +432,53 @@ Testes offline incluem isolamento, sinais vencidos, pausa, trabalhos em
 revisao e falha simulada de recuperacao. A homologacao com os perfis reais
 exige atualizar a instalacao principal, recarregar a extensao em cada
 perfil sem trabalho ativo e verificar a comunicacao; nao foi realizada.
+
+
+## Etapa 5.5 — Relatorio operacional pelo Telegram
+
+O comando existente /supervisao e o resumo diario opcional das 21:30
+(America/Sao_Paulo) usam a mesma classificacao de perfis da etapa 5.4.
+Incluem contagens por estado, trabalho em execucao/revisao e, no comando,
+orientacao fixa para ate cinco perfis que exigem verificacao. A consulta
+nao confirma login Facebook e nao altera fila, pausa ou configuracao.
+Continuam valendo autorizacoes existentes de usuario/destino, categorias
+opt-in e deduplicacao da entrega diaria. Nao cria bot ou categoria nova.
+
+Opcionalmente, o monitor Windows pode compartilhar sua ultima observacao
+por meio do arquivo data/docker-monitor-report.json, gravado atomicamente
+com -ShareReport. So compartilha versao, estado, horario UTC, intervalo
+e decisao de recuperacao; nenhum log, token ou caminho local. O servidor
+le o arquivo local limitado a 4096 bytes e exibe apenas valores conhecidos.
+Observacao futura, invalida ou ausente nao confirma saude; uma observacao
+mais antiga que duas vezes o intervalo mais um minuto e indicada como
+vencida. A observacao nao e prova de disponibilidade continua.
+
+Para habilitar na instalacao principal, apos a homologacao:
+1. Confirme o ID da organizacao autorizada e configure
+   AUTOFLOW_INFRA_REPORT_ORG_ID no .env com esse ID (nao assumir 1).
+   Recrie o container para carregar a configuracao em janela segura.
+2. Use -ShareReport no monitor ou no instalador da tarefa recorrente.
+   A tarefa existente nao e sobrescrita; revise antes de mudar o modo.
+3. Consulte /supervisao no grupo autorizado. O resumo diario inclui
+   a mesma observacao quando a categoria daily estiver habilitada.
+
+Planejar sem instalar:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-docker-monitor-task.ps1 -PlanOnly -ShareReport
+```
+
+Para desabilitar o compartilhamento, retire a opcao da tarefa e limpe
+AUTOFLOW_INFRA_REPORT_ORG_ID no ambiente do servidor. Desativar a opcao
+de escrita sozinho nao apaga a observacao anterior, que pode aparecer
+ate vencer. Os dados de infraestrutura sao do host inteiro, portanto
+somente uma organizacao explicitamente autorizada pode consulta-los.
+A resposta continua visivel ao grupo Telegram configurado.
+
+O bot depende da API/servidor em funcionamento: nao envia alerta durante
+uma queda total do Docker ou com PC desligado. Nao ha envio externo a
+partir do monitor Windows nesta etapa. Sem nova observacao, o relatorio
+nao deduz a causa da falha. Testes offline nao enviam Telegram real.
+
+Testes: npm run test:infrastructure-report, npm run test:telegram-commander,
+npm run test:telegram-monitor e os testes PowerShell da etapa 5.
