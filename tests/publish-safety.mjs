@@ -508,6 +508,64 @@ try {
     assert.equal(duplicate.idempotent, true)
   }
 
+  // A delayed report of a click must not be silently acknowledged as a
+  // duplicate of a report that explicitly said no publication was attempted.
+  const replayVehicle = await createReadyVehicle(adminToken)
+  const replayJob = await call('/publications', adminToken, {
+    method: 'POST',
+    body: JSON.stringify({ vehicleId: replayVehicle.id, accountId: account.id }),
+  })
+  const replayPrepared = await call(`/extension/jobs/${replayJob.id}/prepare`, adminToken, {
+    method: 'POST',
+    body: JSON.stringify({ accountId: account.id, instanceId: 'reconciliation_replay' }),
+  })
+  const replay = body => call(`/extension/jobs/${replayJob.id}/fill-result`, adminToken, {
+    method: 'PATCH',
+    body: JSON.stringify({ leaseToken: replayPrepared.leaseToken, ...body }),
+  })
+  await replay({ published: false, publishAttempted: false })
+  const beforeReplay = jobRow(replayJob.id)
+  assert.equal((await replay({ published: false, publishAttempted: false })).idempotent, true)
+  await expectStatus(409, () => replay({ published: false, publishAttempted: true }))
+  assert.deepEqual(jobRow(replayJob.id), beforeReplay)
+  assert.equal(testDb.prepare("SELECT COUNT(*) n FROM publication_job_events WHERE publication_job_id=? AND event_type='fill_result_conflict'").get(replayJob.id).n, 1)
+  await expectStatus(409, () => call(`/publications/${replayJob.id}`, adminToken, {
+    method: 'PATCH',
+    body: JSON.stringify({ status: 'pending', confirmNoPublication: true }),
+  }))
+
+  // A contradictory report cannot replace a late recovery snapshot, and a
+  // later positive result must not silently override an open conflict.
+  const lateConflictVehicle = await createReadyVehicle(adminToken)
+  const lateConflictJob = await call('/publications', adminToken, {
+    method: 'POST',
+    body: JSON.stringify({ vehicleId: lateConflictVehicle.id, accountId: account.id }),
+  })
+  const lateConflictPrepared = await call(`/extension/jobs/${lateConflictJob.id}/prepare`, adminToken, {
+    method: 'POST',
+    body: JSON.stringify({ accountId: account.id, instanceId: 'reconciliation_late_conflict' }),
+  })
+  await call(`/extension/jobs/${lateConflictJob.id}/publish-check`, adminToken, {
+    method: 'POST',
+    body: JSON.stringify({ leaseToken: lateConflictPrepared.leaseToken }),
+  })
+  await call(`/extension/jobs/${lateConflictJob.id}/publish-started`, adminToken, {
+    method: 'POST',
+    body: JSON.stringify({ leaseToken: lateConflictPrepared.leaseToken, report: { publishAttempted: true } }),
+  })
+  backdateStuck(lateConflictJob.id)
+  await runHealthCheck(testDb, { autoRecover: true })
+  const beforeLateConflict = jobRow(lateConflictJob.id)
+  assert.equal(beforeLateConflict.status, 'awaiting_confirmation')
+  const lateConflictResult = body => call(`/extension/jobs/${lateConflictJob.id}/fill-result`, adminToken, {
+    method: 'PATCH',
+    body: JSON.stringify({ leaseToken: lateConflictPrepared.leaseToken, published: true, publishAttempted: true, ...body }),
+  })
+  await expectStatus(409, () => lateConflictResult({ error: 'Contradictory result' }))
+  assert.deepEqual(jobRow(lateConflictJob.id), beforeLateConflict)
+  await expectStatus(409, () => lateConflictResult({ resultUrl: 'https://www.facebook.com/marketplace/item/7654321' }))
+  assert.deepEqual(jobRow(lateConflictJob.id), beforeLateConflict)
+
   // A positive report contradicting an already acknowledged non-publication is not idempotent.
   const conflictVehicle=await createReadyVehicle(adminToken)
   const conflictJob=await call('/publications',adminToken,{method:'POST',body:JSON.stringify({vehicleId:conflictVehicle.id,accountId:account.id})})
@@ -1086,6 +1144,7 @@ try {
         idempotentFillResult: true,
         invalidResultFencesPublication: true,
         autoRetryPreservesPausesAndEvidence: true,
+        contradictoryLateEvidencePreserved: true,
         stalledConflictRemainsQuarantined: true,
         staleRecoveryRequiresConfirmation: true,
         safeRecoveryRespectsMaxRetries: true,
