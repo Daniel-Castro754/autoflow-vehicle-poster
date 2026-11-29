@@ -36,7 +36,7 @@ $source=Get-Content -LiteralPath (Join-Path (Join-Path $root 'scripts') 'backup-
 $backupRoot=Join-Path $project 'backups with spaces'
 $actual=@(Get-AutoFlowBackupDockerArgs $project $backupRoot)
 $expected=@('--context','desktop-linux','compose','-f',(Join-Path $project 'compose.yaml'),
-    '--project-directory',$project,'run','--rm','--no-deps','--no-build','--pull','never','-T',
+    '--project-directory',$project,'run','--rm','--no-deps','--pull','never','-T',
     '-v',"$($backupRoot):/app/backups",'--entrypoint','node','app','scripts/backup.mjs','create-json','/app/backups')
 if ($actual.Count -ne $expected.Count) { throw 'Quantidade inesperada de argumentos Docker.' }
 for ($i=0;$i -lt $expected.Count;$i++) {
