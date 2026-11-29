@@ -1,5 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { operationalRecommendations } from './operational-recommendations.ts'
+import { profileSupervisionReport } from './profile-supervision.ts'
+import { readInfrastructureReport } from './infrastructure-report.ts'
 
 const labels: Record<string,string> = {
   open_result_conflict:'Conflitos de resultado', publication_uncertain:'Publicação incerta',
@@ -17,15 +19,41 @@ const priorities={review:'Revisão',attention:'Atenção',waiting:'Espera'}
 
 // Fixed guidance and identifiers only; no model call, secret or arbitrary
 // description. The daily report and on-demand command share the same logic.
-export function supervisorReport(db:DatabaseSync,org:number,compact=false) {
+const profileLabels:Record<string,string>={
+  execution_or_review:'Execução/revisão',server_paused:'Pausa no servidor',
+  presence_unconfirmed:'Presença não confirmada',session_check:'Verificar sessão AutoFlow',
+  facebook_check:'Verificar Facebook',consumer_paused:'Pausa local',
+  consumer_unknown:'Consumo não confirmado',operational_check:'Verificar operação',
+  waiting:'Aguardando fila/regras',presence_confirmed:'Presença recente',
+}
+export function supervisorProfileLines(db:DatabaseSync,org:number,compact=false,now=Date.now()){
+  const report=profileSupervisionReport(db,org,now)
+  const counts=new Map<string,number>()
+  for(const p of report.profiles)counts.set(p.state,(counts.get(p.state)||0)+1)
+  const lines=['Perfis supervisionados: '+report.profiles.length+(report.truncated?' (limite da consulta)':'')+'.']
+  for(const [state,label] of Object.entries(profileLabels)){
+    const n=counts.get(state)||0
+    if(n)lines.push(label+': '+n)
+  }
+  if(!compact){
+    const relevant=report.profiles.filter(p=>!['waiting','presence_confirmed'].includes(p.state))
+    for(const p of relevant.slice(0,5))lines.push('Perfil #'+p.id+': '+(profileLabels[p.state]||'Verificar')+'. '+p.guidance)
+    if(relevant.length>5)lines.push('Outros perfis a verificar: '+(relevant.length-5)+'.')
+  }
+  lines.push('Presença não confirma login Facebook.')
+  return lines
+}
+export function supervisorReport(db:DatabaseSync,org:number,compact=false,now=Date.now()) {
   const snapshot=operationalRecommendations(db,org,3)
   const maximum=compact?3:6
   const findings=snapshot.recommendations.slice(0,maximum)
   const lines=[
     '🔎 AutoFlow — supervisão operacional',
+    readInfrastructureReport(org,now),
     'Piloto recorrente: '+(snapshot.recurringEnabled?'ativado':'desativado'),
     'Perfis elegíveis: '+snapshot.eligibleProfiles,
     'Veículos prontos: '+snapshot.readyVehicles+' · passam nas verificações iniciais: '+snapshot.passingInitialChecks,
+    ...supervisorProfileLines(db,org,compact,now),
     ...(findings.length?[]:['Nenhum dos gargalos monitorados foi identificado nesta consulta.']),
   ]
   for(const finding of findings){

@@ -1,6 +1,6 @@
 #requires -version 5.1
 [CmdletBinding()]
-param([switch]$Status,[ValidateRange(1,65535)][int]$Port=3333,[ValidateRange(2,60)][int]$IntervalMinutes=2,[switch]$RecoverEngine)
+param([switch]$Status,[ValidateRange(1,65535)][int]$Port=3333,[ValidateRange(2,60)][int]$IntervalMinutes=2,[switch]$RecoverEngine,[switch]$ShareReport)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'docker-startup-policy.ps1')
@@ -90,6 +90,11 @@ try {
     $record | Add-Member -NotePropertyName recovery -NotePropertyValue $decision
     $json=$record | ConvertTo-Json -Compress
     Save-AutoFlowJsonAtomic $path $json
+    if ($ShareReport) {
+        # Only fixed observation metadata; no paths, credentials or CLI output.
+        $shared=[pscustomobject]@{version=1;state=$state;checkedAt=$record.checkedAt;intervalMinutes=$IntervalMinutes;recovery=$decision}
+        Save-AutoFlowJsonAtomic (Join-Path $root 'data\docker-monitor-report.json') ($shared | ConvertTo-Json -Compress)
+    }
     if ($null -eq $previous -or $previous.state -cne $state -or $null -eq $previous.PSObject.Properties['recovery'] -or $previous.recovery -cne $decision) {
         if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -ge 262144) {
             Move-Item -LiteralPath $log -Destination ($log+'.1') -Force

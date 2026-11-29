@@ -126,7 +126,7 @@ function callbackReply(db:DatabaseSync,row:Row,c:Credentials,username:string,bot
   if(!item)return null
   if('question' in item)return {question:item.question,userId:user}
   if(item.action==='status')return statusText(db,row.organization_id,now)
-  if(item.action==='supervisao')return supervisorReport(db,row.organization_id)
+  if(item.action==='supervisao')return supervisorReport(db,row.organization_id,false,now)
   if(item.action==='help')return helpText(username)
   if(item.action==='memory')return 'Memória de referências: '+(row.memory_enabled?'ativada (até 30 dias).':'desativada.')+'\nPara limpar somente suas referências, use /limpar_memoria@'+username+'. Nenhuma alteração foi feita.'
   if(item.action==='chat')return '💬 Envie sua pergunta usando Responder nesta mensagem, ou /ia@'+username+' seguido da pergunta.'
@@ -198,7 +198,7 @@ function replyFor(db:DatabaseSync,row:Row,c:Credentials,username:string,botId:nu
   }
   if(command==='menu')return {menu:true,userId:user,text:'🤖 AutoFlow — central de operações\nSelecione uma consulta abaixo. Menu válido por 5 minutos e reservado a quem o solicitou. Respostas aparecem no grupo.\n'+(row.ai_enabled?'Consultas de IA usam o limite diário.':'DeepSeek desativado. Consultas básicas disponíveis.')+'\nOperações reais exigem comandos explícitos e confirmação individual.'}
   if(command==='ajuda')return helpText(username)
-  if(command==='supervisao')return supervisorReport(db,row.organization_id)
+  if(command==='supervisao')return supervisorReport(db,row.organization_id,false,now)
   return statusText(db,row.organization_id,now)
 }
 
