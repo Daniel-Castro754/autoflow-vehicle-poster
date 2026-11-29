@@ -746,6 +746,18 @@ const migrations: Migration[] = [
         INSERT OR IGNORE INTO autonomy_policies(organization_id) VALUES(NEW.id);
       END;`,
   },
+  {
+    version: 40,
+    columns: [['autonomy_policies','central_managed','INTEGER NOT NULL DEFAULT 0 CHECK(central_managed IN (0,1))']],
+    sql: `CREATE TRIGGER IF NOT EXISTS autonomy_managed_no_fallback
+      BEFORE UPDATE OF central_managed ON autonomy_policies
+      WHEN OLD.central_managed=1 AND NEW.central_managed!=1
+      BEGIN SELECT RAISE(ABORT,'Central autonomy cannot fall back to legacy mode'); END;
+    CREATE TRIGGER IF NOT EXISTS autonomy_managed_revision
+      AFTER UPDATE OF central_managed ON autonomy_policies
+      WHEN OLD.central_managed!=NEW.central_managed
+      BEGIN UPDATE autonomy_policies SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE organization_id=NEW.organization_id; END;`,
+  },
 ]
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {
