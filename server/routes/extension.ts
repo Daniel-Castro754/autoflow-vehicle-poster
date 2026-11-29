@@ -860,7 +860,7 @@ export async function handleExtensionRoute(
     const job = db
       .prepare(
         `SELECT j.id,j.status,j.vehicle_id vehicleId,j.social_account_id accountId,j.publish_attempt_at publishAttemptAt,j.lease_token leaseToken,j.last_lease_token lastLeaseToken,j.lease_expires_at leaseExpiresAt,j.execution_tab_id executionTabId,j.execution_document executionDocument,j.execution_document_id executionDocumentId,j.fill_report fillReport,
-        j.attempt_count attemptCount,COALESCE(j.max_retries,3) maxRetries,j.retry_count retryCount,COALESCE(a.label,'Perfil não definido') accountLabel
+        j.attempt_count attemptCount,COALESCE(j.max_retries,3) maxRetries,j.retry_count retryCount,j.paused,j.extension_visible extensionVisible,a.automation_paused accountPaused,COALESCE(a.label,'Perfil não definido') accountLabel
         FROM publication_jobs j LEFT JOIN social_accounts a ON a.id=j.social_account_id
         WHERE j.id=? AND j.organization_id=?`,
       )
@@ -881,6 +881,9 @@ export async function handleExtensionRoute(
           attemptCount?: number
           maxRetries?: number
           retryCount?: number
+          paused: number
+          extensionVisible: number
+          accountPaused: number | null
           accountLabel?: string
         }
       | undefined
@@ -945,6 +948,9 @@ export async function handleExtensionRoute(
       return send(res, 200, { ok: true, status: 'awaiting_confirmation' })
     }
     if (error) {
+      // An unresolved conflict fences recovery even when this result has a valid lease.
+      if (openResultConflict(db, auth.organizationId, job.id))
+        return rejectResult('result_conflict')
       const orgSettings = db
         .prepare(
           'SELECT auto_retry autoRetry, max_retries maxRetries FROM organization_settings WHERE organization_id=?',
@@ -955,7 +961,7 @@ export async function handleExtensionRoute(
             maxRetries?: number
           }
         | undefined
-      if (publicationMayExist(job)) {
+      if (publicationMayExist(job) || b.publishAttempted === true || b.published === true) {
         const report = {
           ...previousReport,
           error,
@@ -983,7 +989,11 @@ export async function handleExtensionRoute(
       const maxRetries = Math.max(1, Number(job.maxRetries || orgSettings?.maxRetries || 3))
       const retriesUsed = Number(job.retryCount || 0)
 
-      if (autoRetryActive && failure.retryable && retriesUsed < maxRetries) {
+      if (
+        autoRetryActive && failure.retryable && retriesUsed < maxRetries &&
+        activeLease && job.paused === 0 && job.extensionVisible === 1 && job.accountPaused === 0 &&
+        !jobsIncludeSoldVehicle([job.id], auth.organizationId)
+      ) {
         const delayMs = calculateBackoff(retriesUsed + 1, 60000, 600000, true)
         const nextScheduledAt = new Date(Date.now() + delayMs).toISOString()
         // A partir da 2ª falha consecutiva, considera mover para uma conta mais saudável em vez
@@ -1008,7 +1018,7 @@ export async function handleExtensionRoute(
         }
         if (nextPriority !== null) {
           db.prepare(
-            `UPDATE publication_jobs SET status='pending',paused=0,extension_visible=1,scheduled_at=?,error_code=?,retry_count=retry_count+1,extension_version=?,last_lease_token=?,publish_attempt_at=NULL,social_account_id=?,queue_priority=?,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
+            `UPDATE publication_jobs SET status='pending',scheduled_at=?,error_code=?,retry_count=retry_count+1,extension_version=?,last_lease_token=?,publish_attempt_at=NULL,social_account_id=?,queue_priority=?,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
           ).run(
             nextScheduledAt,
             error,
@@ -1035,7 +1045,7 @@ export async function handleExtensionRoute(
           )
         } else {
           db.prepare(
-            `UPDATE publication_jobs SET status='pending',paused=0,extension_visible=1,scheduled_at=?,error_code=?,retry_count=retry_count+1,extension_version=?,last_lease_token=?,publish_attempt_at=NULL,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
+            `UPDATE publication_jobs SET status='pending',scheduled_at=?,error_code=?,retry_count=retry_count+1,extension_version=?,last_lease_token=?,publish_attempt_at=NULL,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
           ).run(
             nextScheduledAt,
             error,

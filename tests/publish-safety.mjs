@@ -946,6 +946,60 @@ try {
   if (noAlternative.accountId !== account.id)
     throw new Error('Sem conta alternativa disponível, o job deveria permanecer na mesma conta.')
 
+  // Automatic retry must respect operator state and incoming publication evidence.
+  const retryGuardAccount = await call('/social-accounts', adminToken, {
+    method: 'POST',
+    body: JSON.stringify({
+      userId: (await call('/team', adminToken)).users[0].id,
+      label: 'Retry Guard Test',
+      browserProfile: 'Brave Retry Guard',
+    }),
+  })
+  await call(`/extension/queue?accountId=${retryGuardAccount.id}`, adminToken)
+  for (const mode of ['job_pause', 'job_hidden', 'account_pause', 'attempted', 'published']) {
+    const vehicle = await createReadyVehicle(adminToken)
+    const job = await call('/publications', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({ vehicleId: vehicle.id, accountId: retryGuardAccount.id }),
+    })
+    const reservation = await call(`/extension/jobs/${job.id}/prepare`, adminToken, {
+      method: 'POST',
+      body: JSON.stringify({ accountId: retryGuardAccount.id, instanceId: 'retry_guard_test' }),
+    })
+    if (mode === 'job_pause')
+      testDb.prepare('UPDATE publication_jobs SET paused=1 WHERE id=?').run(job.id)
+    if (mode === 'job_hidden')
+      testDb.prepare('UPDATE publication_jobs SET extension_visible=0 WHERE id=?').run(job.id)
+    if (mode === 'account_pause')
+      testDb.prepare('UPDATE social_accounts SET automation_paused=1 WHERE id=?').run(retryGuardAccount.id)
+    const before = jobRow(job.id)
+    const result = await call(`/extension/jobs/${job.id}/fill-result`, adminToken, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        leaseToken: reservation.leaseToken,
+        error: 'Transient fixture',
+        failureCode: 'marketplace_form_timeout',
+        ...(mode === 'attempted' ? { publishAttempted: true } : {}),
+        ...(mode === 'published' ? { published: true } : {}),
+      }),
+    })
+    const after = jobRow(job.id)
+    assert.equal(after.retryCount, before.retryCount, mode)
+    assert.notEqual(result.autoRetry, true, mode)
+    assert.equal(after.paused, before.paused, mode)
+    assert.equal(testDb.prepare('SELECT extension_visible FROM publication_jobs WHERE id=?').get(job.id).extension_visible, mode === 'job_hidden' ? 0 : 1, mode)
+    if (mode === 'attempted' || mode === 'published') {
+      assert.equal(result.status, 'awaiting_confirmation', mode)
+      assert.equal(result.publishResultUnknown, true, mode)
+      assert.equal(JSON.parse(after.fillReport).publishAttempted, true, mode)
+    } else {
+      assert.equal(result.status, 'error', mode)
+    }
+    assert.equal(testDb.prepare('SELECT automation_paused FROM social_accounts WHERE id=?').get(retryGuardAccount.id).automation_paused, mode === 'account_pause' ? 1 : 0, mode)
+    if (mode === 'account_pause')
+      testDb.prepare('UPDATE social_accounts SET automation_paused=0 WHERE id=?').run(retryGuardAccount.id)
+  }
+
   // An invalid fill result must quarantine a live job rather than let its
   // legitimate worker reach the publication checkpoint. Use a separate fixture
   // so that the normal queue lifecycle does not depend on bypassing a conflict.
@@ -977,6 +1031,19 @@ try {
     )
   }
   assert.equal(jobRow(fencedJob.id).publishAttemptAt, null)
+
+  const beforeConflictingRetry = jobRow(fencedJob.id)
+  await expectStatus(409, () =>
+    call(`/extension/jobs/${fencedJob.id}/fill-result`, adminToken, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        leaseToken: fencedPrepared.leaseToken,
+        error: 'Timeout after conflict',
+        failureCode: 'marketplace_form_timeout',
+      }),
+    }),
+  )
+  assert.deepEqual(jobRow(fencedJob.id), beforeConflictingRetry)
 
   // An expired execution with an open conflict must not become retryable,
   // even without the publication checkpoint on the current lease.
@@ -1018,6 +1085,7 @@ try {
         ok: true,
         idempotentFillResult: true,
         invalidResultFencesPublication: true,
+        autoRetryPreservesPausesAndEvidence: true,
         stalledConflictRemainsQuarantined: true,
         staleRecoveryRequiresConfirmation: true,
         safeRecoveryRespectsMaxRetries: true,
