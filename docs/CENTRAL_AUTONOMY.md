@@ -182,6 +182,46 @@ não há publicação automática, remoção remota de pausa local, confirmaçã
 de aplicação vinculada a sessão ou execução manual gerenciada nesta fase.
 Sem nova migration. Testes em banco temporário e navegador simulado.
 
+## Entrega agrupada B.5 / B.6–B.7 (diagnóstico) / C — aplicação e painel
+
+O heartbeat pode enviar autonomyApplication:{instanceId,revision,running}
+somente após uma consulta válida à fila gerenciada e atualização local
+de autoRun. O worker mantém o relatório em memória por no máximo 60 s;
+falha de comunicação, novo ciclo de recuperação, revisão diferente e
+mudança de estado invalidam o relatório. Recibo de política não equivale
+à aplicação. A pausa local nunca é liberada por esse mecanismo.
+
+O servidor aceita o relatório junto a um recibo protocolo 2 da mesma
+requisição e valida conta, organização, sessão autenticada ativa,
+instância, revisão vigente, coerência com autoRun, política e pausa.
+A leitura administrativa revalida a sessão e a política. A aplicação
+reportada expira em 90 s e não sobrevive ao restart do servidor; ausência
+de relatório nunca vira confirmação positiva. O último sinal válido não
+comprova exclusividade da instância nem login Facebook. Relatórios
+não são autorização operacional e não modificam a barreira de reserva.
+application contém revision, running e reportedAt; acknowledgedRevision
+é nulo quando a aplicação não foi confirmada. IDs de sessão e instância
+não são retornados ao painel. O recibo de compatibilidade continua com
+TTL de cinco minutos. Nenhuma nova migration.
+
+A tela Saúde e autonomia inclui Central de autonomia para administrador:
+pré-requisitos da migração, ativação parada com confirmação explícita,
+seleção coletiva e individual, autorização supervisionada/desautorização,
+autorização global e pausa global, estado desejado/recebido/reportado,
+pausas e trabalhos em revisão. Consulta a cada 20 s e descarta resposta
+antiga sobreposta por mutação. Cada alteração usa revisão esperada;
+mudança concorrente exige nova consulta. A pausa global impede novas
+reservas, não cancela trabalhos ativos. O painel não publica nem modifica
+a configuração legada automaticamente. Não há implantação automática.
+
+Ainda pendentes: liberação remota explícita e segura de pausas voluntárias,
+reassociação de instalações, abertura manual gerenciada, confirmação
+operacional em navegador real, integração com inicialização e Telegram.
+A execução gerenciada continua supervisionada mesmo se o modo desejado
+for full. A tela deve ser validada visualmente após build, além dos
+testes de contrato e wiring. Não ativar a migração na instalação real
+antes da homologação integrada e backup verificado.
+
 ## Próximas fases (não implementadas aqui)
 
 B: separar pausa voluntária, emergência e bloqueios de segurança; protocolo
