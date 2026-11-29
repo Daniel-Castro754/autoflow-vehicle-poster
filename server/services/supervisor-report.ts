@@ -1,3 +1,4 @@
+import { autonomyPolicyReport } from './autonomy-policy.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { operationalRecommendations } from './operational-recommendations.ts'
 import { profileSupervisionReport } from './profile-supervision.ts'
@@ -43,6 +44,29 @@ export function supervisorProfileLines(db:DatabaseSync,org:number,compact=false,
   lines.push('Presença não confirma login Facebook.')
   return lines
 }
+export function centralAutonomyLines(db:DatabaseSync,org:number,compact=false,now=Date.now()){
+  const policy=db.prepare('SELECT central_managed managed,enabled,revision FROM autonomy_policies WHERE organization_id=?').get(org)
+  if(!policy)return ['Controle central: indisponível.']
+  if(policy.managed!==1)return ['Controle central: migração não ativada.']
+  const report=autonomyPolicyReport(db,org)
+  const wanted=report.profiles.filter(p=>p.desiredAutomaticConsumption)
+  const applied=report.profiles.filter(p=>p.application?.running&&Date.parse(p.application.reportedAt)<=now&&now-Date.parse(p.application.reportedAt)<=90000)
+  const lines=['Controle central: '+(policy.enabled===1?'autorizado':'pausado')+' · revisão '+policy.revision+'.',
+    'Consumo desejado: '+wanted.length+' · aplicação ativa reportada: '+applied.length+(report.truncated?' (lista parcial)':'')+'.']
+  if(!compact){
+    for(const p of report.profiles.slice(0,12)){
+      const state=p.observed?.state==='execution_or_review'?'execução/revisão':
+        p.observed?.state==='server_paused'?'pausa no servidor':
+        p.synchronization.localPause&&p.synchronization.localPause!=='none'?'pausa local ('+p.synchronization.localPause+')':
+        applied.some(x=>x.accountId===p.accountId)?'consumo autorizado reportado':
+        p.application?'consumo parado reportado':p.synchronization.state==='not_reported'?'sem sinal recente':'aplicação não confirmada'
+      lines.push('Perfil #'+p.accountId+': '+(p.desiredAutomaticConsumption?'desejado consumir':'desejado parado')+' · '+state+'.')
+    }
+    if(report.profiles.length>12)lines.push('Outros perfis: '+(report.profiles.length-12)+'. Consulte o painel.')
+  }
+  lines.push('Modo supervisionado; não comprova login ou publicação.')
+  return lines
+}
 export function supervisorReport(db:DatabaseSync,org:number,compact=false,now=Date.now()) {
   const snapshot=operationalRecommendations(db,org,3)
   const maximum=compact?3:6
@@ -53,6 +77,7 @@ export function supervisorReport(db:DatabaseSync,org:number,compact=false,now=Da
     'Piloto recorrente: '+(snapshot.recurringEnabled?'ativado':'desativado'),
     'Perfis elegíveis: '+snapshot.eligibleProfiles,
     'Veículos prontos: '+snapshot.readyVehicles+' · passam nas verificações iniciais: '+snapshot.passingInitialChecks,
+    ...centralAutonomyLines(db,org,true,now),
     ...supervisorProfileLines(db,org,compact,now),
     ...(findings.length?[]:['Nenhum dos gargalos monitorados foi identificado nesta consulta.']),
   ]
