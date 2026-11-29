@@ -27,9 +27,14 @@ try {
     $deadline=[DateTime]::UtcNow.AddSeconds($WaitSeconds)
     $engine=Invoke-LocalDocker 'info --format "{{.ServerVersion}}"'
     if (-not $engine.Ok -and -not $CheckOnly) {
+        if (Test-Path -LiteralPath (Join-Path $logDir 'docker-maintenance.flag')) {
+            Write-StartupLog 'Manutencao ativa; inicio do Docker Desktop suspenso.'
+            exit 2
+        }
         $desktop=Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
         if (-not (Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue)) {
             if (-not (Test-Path -LiteralPath $desktop -PathType Leaf)) { throw 'Docker Desktop nao encontrado no caminho padrao.' }
+            if (Test-Path -LiteralPath (Join-Path $logDir 'docker-maintenance.flag')) { exit 2 }
             Start-Process -FilePath $desktop | Out-Null
             Write-StartupLog 'Docker Desktop solicitado.'
         }

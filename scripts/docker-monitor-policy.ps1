@@ -8,10 +8,17 @@ function Get-AutoFlowInfrastructureState {
     return $state
 }
 function New-AutoFlowMonitorRecord {
-    param([string]$State,$Previous,[DateTime]$Now)
+    param([string]$State,$Previous,[DateTime]$Now,[ValidateRange(2,60)][int]$IntervalMinutes=2)
     $allowed=@('ready','waiting','stopped','unhealthy','unexpected_container','engine_unavailable','container_unavailable','api_unavailable')
     if ($State -cnotin $allowed) { throw 'Estado de monitoramento invalido.' }
     $same=$null -ne $Previous -and $Previous.state -ceq $State
+    if ($same) {
+        try {
+            $last=[DateTimeOffset]::Parse([string]$Previous.checkedAt).UtcDateTime
+            $gap=($Now.ToUniversalTime()-$last).TotalMinutes
+            if ($gap -lt 0 -or $gap -gt (2*$IntervalMinutes+1)) { $same=$false }
+        } catch { $same=$false }
+    }
     $count=1
     $since=$Now.ToUniversalTime().ToString('o')
     if ($same) {
