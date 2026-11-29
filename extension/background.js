@@ -327,7 +327,7 @@ function classifiedLocalPause(state) {
 function stagedObservation(state) {
   if (typeof state.instanceId !== 'string' || !/^[a-zA-Z0-9_-]{1,120}$/.test(state.instanceId)) return undefined
   const receipt = stagedPolicyReceipt
-  return { protocol:1, instanceId:state.instanceId,
+  return { protocol:/^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId) ? 2 : 1, instanceId:state.instanceId,
     receivedRevision:receipt?.accountId === state.activeAccountId && receipt?.instanceId === state.instanceId ? receipt.revision : null,
     localPause:classifiedLocalPause(state) }
 }
