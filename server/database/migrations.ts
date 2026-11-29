@@ -689,6 +689,44 @@ const migrations: Migration[] = [
     CREATE INDEX idx_commander_requests_scope ON commander_action_requests(organization_id,telegram_user_id,status,created_at);
     CREATE INDEX idx_commander_requests_age ON commander_action_requests(created_at);`,
   },
+  {
+    version: 39,
+    columns: [],
+    sql: `CREATE TABLE IF NOT EXISTS autonomy_policies (
+      organization_id INTEGER PRIMARY KEY REFERENCES organizations(id),
+      enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+      revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0),
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS autonomy_profile_policies (
+      account_id INTEGER PRIMARY KEY REFERENCES social_accounts(id) ON DELETE CASCADE,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      owner_user_id INTEGER NOT NULL,
+      browser_profile TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'disabled' CHECK(mode IN ('disabled','manual','supervised','full')),
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_autonomy_profile_org ON autonomy_profile_policies(organization_id,account_id);
+    CREATE TABLE IF NOT EXISTS autonomy_policy_audit (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      actor_user_id INTEGER NOT NULL,
+      revision INTEGER NOT NULL,
+      before_enabled INTEGER NOT NULL CHECK(before_enabled IN (0,1)),
+      after_enabled INTEGER NOT NULL CHECK(after_enabled IN (0,1)),
+      changes TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(organization_id,revision)
+    );
+    CREATE INDEX IF NOT EXISTS idx_autonomy_audit_org ON autonomy_policy_audit(organization_id,id DESC);
+    CREATE TRIGGER IF NOT EXISTS invalidate_autonomy_profile_identity
+      AFTER UPDATE OF user_id,browser_profile,organization_id,platform ON social_accounts
+      WHEN OLD.user_id IS NOT NEW.user_id OR OLD.browser_profile IS NOT NEW.browser_profile
+        OR OLD.organization_id IS NOT NEW.organization_id OR OLD.platform IS NOT NEW.platform
+      BEGIN
+        DELETE FROM autonomy_profile_policies WHERE account_id=OLD.id;
+      END;`,
+  },
 ]
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {
