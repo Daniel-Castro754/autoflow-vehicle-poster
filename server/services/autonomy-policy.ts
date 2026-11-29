@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { profileSupervisionReport } from './profile-supervision.ts'
-import { stagedSynchronization } from './autonomy-sync.ts'
+import { stagedSynchronization, reportedApplication } from './autonomy-sync.ts'
 
 const modes = ['disabled', 'manual', 'supervised', 'full'] as const
 type Mode = (typeof modes)[number]
@@ -94,7 +94,12 @@ export function autonomyPolicyReport(db: DatabaseSync, org: number) {
   return {
     ...common(p), truncated: rows.length > 250, existingAutomation: existing ?? null,
     activationReadiness: managementReadiness(db,org,p,rows),
-    profiles: rows.slice(0,250).map(row => ({ ...viewProfile(row,Boolean(p.enabled)), observed: observed.get(row.id) ?? null, synchronization: stagedSynchronization(db,org,row.id,p.revision) })),
+    profiles: rows.slice(0,250).map(row => {
+      const application=reportedApplication(db,org,row.id,p.revision)
+      return { ...viewProfile(row,Boolean(p.enabled)), observed: observed.get(row.id) ?? null,
+        synchronization: stagedSynchronization(db,org,row.id,p.revision), application,
+        acknowledgedRevision:application?.revision ?? null }
+    }),
   }
 }
 export function autonomyProfilePolicy(db: DatabaseSync, org: number, accountId: number) {
