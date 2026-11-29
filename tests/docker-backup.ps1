@@ -31,5 +31,28 @@ $rejected=$false
 try { ConvertFrom-AutoFlowBackupReceipt ($valid|ConvertTo-Json -Compress) | Out-Null } catch { $rejected=$true }
 if (-not $rejected) { throw 'Identificador inseguro aceito.' }
 $source=Get-Content -LiteralPath (Join-Path (Join-Path $root 'scripts') 'backup-docker.ps1') -Raw
-if ($source -notmatch "'create-json'" -or $source -match "'(stop|restart|up|restore|start)'") { throw 'Comando Docker inesperado.' }
+# Verify the real argument vector, not arbitrary strings such as
+# $ErrorActionPreference='Stop' (PowerShell regex matching ignores case).
+$backupRoot=Join-Path $project 'backups with spaces'
+$actual=@(Get-AutoFlowBackupDockerArgs $project $backupRoot)
+$expected=@('--context','desktop-linux','compose','-f',(Join-Path $project 'compose.yaml'),
+    '--project-directory',$project,'run','--rm','--no-deps','--no-build','--pull','never','-T',
+    '-v',"$($backupRoot):/app/backups",'--entrypoint','node','app','scripts/backup.mjs','create-json','/app/backups')
+if ($actual.Count -ne $expected.Count) { throw 'Quantidade inesperada de argumentos Docker.' }
+for ($i=0;$i -lt $expected.Count;$i++) {
+    if ($actual[$i] -cne $expected[$i]) { throw ('Argumento Docker inesperado na posicao '+$i) }
+}
+# Check that the wrapper invokes the tested builder and splats its result.
+if ($source -notmatch '(?m)^\s*\$argsForDocker=Get-AutoFlowBackupDockerArgs \$ProjectRoot \$BackupRoot\s*$' -or
+    $source -notmatch '(?m)^\s*\$output=& \$docker\.Source @argsForDocker\s*$') {
+    throw 'O script nao usa os argumentos Docker testados.'
+}
+$tokens=$null; $parseErrors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$parseErrors)
+$probes=@($ast.FindAll({param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-LocalDocker'},$true))
+if ($probes.Count -ne 2 -or $probes[0].CommandElements.Count -ne 2 -or
+    $probes[1].CommandElements.Count -ne 2 -or $probes[0].CommandElements[1].Value -cnotmatch '^info --format ' -or
+    $probes[1].CommandElements[1].Value -cnotmatch '^inspect --format .* autoflow-vehicle-poster$') {
+    throw 'Sondagem Docker inesperada.'
+}
 Write-Host 'OK: online backup syntax, safe destination, verified receipt and no stop/restart/restore command.'
