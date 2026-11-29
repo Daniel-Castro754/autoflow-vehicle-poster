@@ -54,3 +54,10 @@ for(const fragment of ['expectedRevision:report.revision',"confirm:'activate_man
   assert(autonomy.includes(fragment),'Central autonomy panel missing: '+fragment)
 assert(!autonomy.includes('/extension/jobs/'),'Panel must not dispatch jobs or publish')
 console.log('✓ Central autonomy panel: revision-bound actions, confirmation, batch selection and status wiring.')
+
+for(const fragment of ['const controller=new AbortController()','window.setTimeout(refresh,0)',
+  'window.setInterval(refresh,20000)','controller.abort()','window.clearTimeout(initial)',
+  'window.clearInterval(timer)','!signal?.aborted&&id===sequence.current&&!mutation.current'])
+  assert(autonomy.includes(fragment),'Autonomy polling lifecycle missing: '+fragment)
+assert(!autonomy.includes('window.clearInterval(timer);sequence.current++'))
+console.log('✓ Central autonomy polling: deferred initial read, cleanup and stale response fences.')
