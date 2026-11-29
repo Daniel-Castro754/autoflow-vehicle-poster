@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url'
 import { JWT } from 'google-auth-library'
 import { sheetStockSnapshot, stockSheetUrl } from './stock-sheet-lib.mjs'
 import { readDriveManifest, readDrivePhoto, planDriveUploads } from './stock-drive-lib.mjs'
+import { readRealStockSnapshot } from './stock-real-template.mjs'
 
 async function boundedJson(response,limit){
   if(!response.ok)throw new Error('HTTP '+response.status)
@@ -29,6 +30,9 @@ export async function runStockSheet(args=[]){
   const apply=args.includes('--apply-drafts')
   const upload=args.includes('--upload-photos')
   const driveRoot=process.env.AUTOFLOW_STOCK_DRIVE_FOLDER_ID
+  const layout=process.env.AUTOFLOW_STOCK_LAYOUT??'canonical'
+  if(!['canonical','veiculos'].includes(layout))throw new Error('Layout de estoque inválido.')
+  if(layout==='veiculos'&&(apply||upload||!driveRoot))throw new Error('Layout Veiculos: configure a pasta Drive e use somente prévia.')
   if(upload&&!driveRoot)throw new Error('Configure AUTOFLOW_STOCK_DRIVE_FOLDER_ID para importar fotos.')
   const url=stockSheetUrl(process.env.AUTOFLOW_STOCK_SHEET_ID,process.env.AUTOFLOW_STOCK_SHEET_TAB)
   const base=new URL(process.env.AUTOFLOW_BRIDGE_API_BASE||'http://127.0.0.1:3333')
@@ -54,9 +58,12 @@ export async function runStockSheet(args=[]){
     sheet=await boundedJson(await fetch(url,{headers:{Authorization:'Bearer '+googleToken},
       redirect:'error',signal:AbortSignal.timeout(30000)}),2*1024*1024)
   }catch{throw new Error('Leitura Google Sheets falhou ou excedeu os limites. Nenhuma aplicação solicitada.')}
-  const snapshot=sheetStockSnapshot(sheet.values)
-  let manifest
-  if(driveRoot){
+  let snapshot,manifest,template
+  if(layout==='veiculos'){
+    try{({snapshot,template}=await readRealStockSnapshot(sheet.values,driveRoot,googleToken))}
+    catch{throw new Error('Prévia Veiculos interrompida: confira cabeçalhos, linhas selecionadas, pasta e arquivos. Nenhuma aplicação solicitada.')}
+  }else snapshot=sheetStockSnapshot(sheet.values)
+  if(driveRoot&&layout==='canonical'){
     try{manifest=await readDriveManifest(snapshot,driveRoot,googleToken)}
     catch{throw new Error('Leitura Google Drive não confirmada: confira pasta, identidade, permissões e limites. Nenhuma aplicação solicitada.')}
     snapshot.photos=manifest.photos
@@ -101,7 +108,7 @@ export async function runStockSheet(args=[]){
     return {mode:'PREVIEW_ONLY',sourceRows:result.sourceRows,counts:result.counts,
       validation:{complete:result.validation?.completeSourceFields,incomplete:result.validation?.incompleteSourceFields},
       explicitSaleSignals:result.commercialReview?.explicitSaleSignals,requiresReview:result.commercialReview?.requiresReview,
-      photos:result.photoPreview?.counts}
+      photos:result.photoPreview?.counts,...(template?{template}:{})}
   }
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
