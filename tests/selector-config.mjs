@@ -171,3 +171,48 @@ assert.equal(await advanceContext.advance(async () => { repairCalls++; return fa
 assert.equal(advanceClicks, 1)
 assert.equal(repairCalls, 1)
 console.log('✓ Localização: cidade/UF exatas, seleção obrigatória e avanço interrompido sem repetição.')
+
+// The form preflight must not turn an unexecuted callback into a false
+// transmission-selector failure. It must also distinguish a local block
+// from a navigation attempt, without allowing either case to publish.
+const preflightStart = content.indexOf('    if (automation.autoAdvance) {', content.indexOf('    const verifyLocation ='))
+const preflightEnd = content.indexOf('      if (advanced && automation.fillGroups)', preflightStart)
+assert(preflightStart >= 0 && preflightEnd > preflightStart)
+async function inspectFailedPreflight(locationReady, controlFound, observed) {
+  const resultMap = new Map([['Localização', ['Localização', locationReady]]])
+  const flowIssues = []
+  const diagnostics = []
+  let navigationCalls = 0
+  const context = {
+    resultMap, flowIssues,
+    automation: { autoAdvance: true },
+    vehicle: { transmission: 'Automático' },
+    findTransmissionControl: () => controlFound ? {} : null,
+    transmissionKind: () => 'automatic',
+    transmissionObservation: () => observed,
+    verifyLocation: () => locationReady,
+    advanceToGroups: async () => { navigationCalls++; return false },
+    repairFields: async () => {},
+    trace: (code, details) => diagnostics.push({ code, ...details }),
+  }
+  vm.runInNewContext('this.run = async () => { let advanced = false;\n' +
+    content.slice(preflightStart, preflightEnd) + '\n} return advanced }', context)
+  const advanced = await context.run()
+  return { advanced, navigationCalls, transmission: [...resultMap.get('Câmbio')], flowIssues, diagnostics }
+}
+const blockedByLocation = await inspectFailedPreflight(false, true, 'automatic')
+assert.equal(blockedByLocation.advanced, false)
+assert.equal(blockedByLocation.navigationCalls, 0)
+assert.deepEqual(blockedByLocation.transmission, ['Câmbio', true, false])
+assert(blockedByLocation.flowIssues.some(issue => issue.startsWith('Localização não confirmada')))
+assert(!blockedByLocation.flowIssues.some(issue => issue.startsWith('O Facebook não liberou')))
+assert(blockedByLocation.diagnostics.some(entry => entry.code === 'transmission_checked' && entry.matched === 1))
+const absentTransmission = await inspectFailedPreflight(false, false, '')
+assert.deepEqual(absentTransmission.transmission, ['Câmbio', false, true])
+assert.equal(absentTransmission.navigationCalls, 0)
+const failedNavigation = await inspectFailedPreflight(true, true, 'automatic')
+assert.equal(failedNavigation.advanced, false)
+assert.equal(failedNavigation.navigationCalls, 1)
+assert.deepEqual(failedNavigation.transmission, ['Câmbio', true, false])
+assert(failedNavigation.flowIssues.some(issue => issue.startsWith('O Facebook não liberou')))
+console.log('✓ Pré-validação: diagnóstico independente de câmbio e bloqueio de localização preservado.')
