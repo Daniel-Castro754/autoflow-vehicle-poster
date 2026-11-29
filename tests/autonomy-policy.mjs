@@ -174,7 +174,7 @@ try {
   assert.deepEqual((await api(base+'/audit')).events[0].changes,[{kind:'management_activated',before:'staged_only',after:'managed_guard'}])
   await expectStatus(activate({...activation,expectedRevision:cutover.revision}),409)
   assert.equal(centralReservationGuard(db,owner.org,c.id,job,{protocol:2,revision:cutover.revision}).reason,'central_disabled')
-  const managed=await patch({expectedRevision:cutover.revision,enabled:true})
+  let managed=await patch({expectedRevision:cutover.revision,enabled:true})
   assert.equal(managed.revision,cutover.revision+1)
   // The publication fence must remain effective even if legacy settings are later enabled.
   db.prepare('UPDATE organization_settings SET auto_publish=1 WHERE organization_id=?').run(owner.org)
@@ -213,6 +213,52 @@ try {
   await reportApplication(api,{autonomyApplication:undefined})
   assert.equal((await currentProfile()).application,null)
   console.log('OK: scoped application report, stale/foreign instance rejection, revoked session, server pause and legacy invalidation.')
+  // Remote release requires an explicit, fresh, exact voluntary generation.
+  const pauseId='voluntary_pause_001'
+  const reportPause=(revision,code='operator_pause',id=pauseId,client=api)=>reportApplication(client,{
+    autoRun:false,autonomyApplication:undefined,
+    autonomySync:{protocol:2,instanceId,receivedRevision:revision,localPause:code},
+    autonomyPause:{instanceId,pauseId:id,revision},
+  })
+  const resume=(body,client=api)=>client(base+'/resume',{method:'POST',body:JSON.stringify(body)})
+  const requestRelease=(revision,id=pauseId)=>({expectedRevision:revision,confirm:'release_voluntary_pauses',profiles:[{accountId:c.id,pauseId:id}]})
+  await reportPause(managed.revision,'emergency_pause')
+  assert.equal((await currentProfile()).pauseRelease.eligible,false)
+  await expectStatus(resume(requestRelease(managed.revision)),409)
+  await reportPause(managed.revision)
+  assert.equal((await currentProfile()).pauseRelease.eligible,true)
+  await expectStatus(resume(requestRelease(managed.revision),seller),403)
+  await expectStatus(resume(requestRelease(managed.revision-1)),409)
+  await expectStatus(resume(requestRelease(managed.revision,'different_pause_001')),409)
+  await expectStatus(resume({...requestRelease(managed.revision),profiles:[...requestRelease(managed.revision).profiles,{accountId:foreign,pauseId}]}),409)
+  assert.equal((await api(base)).revision,managed.revision)
+  db.prepare("UPDATE publication_jobs SET status='awaiting_confirmation' WHERE id=?").run(job)
+  await expectStatus(resume(requestRelease(managed.revision)),409)
+  db.prepare("UPDATE publication_jobs SET status='pending' WHERE id=?").run(job)
+  const releaseSnapshot=snapshot()
+  const oldRevision=managed.revision
+  managed=await resume(requestRelease(oldRevision))
+  assert.equal(managed.revision,oldRevision+1)
+  assert.equal(managed.profiles.find(p=>p.accountId===c.id).pauseRelease.pending,true)
+  assert.deepEqual(snapshot(),releaseSnapshot)
+  assert.deepEqual((await api(base+'/audit')).events[0].changes,[{kind:'voluntary_pause_release_requested',accountId:c.id}])
+  assert.equal((await reportPause(oldRevision)).autonomyRelease,undefined)
+  const delivery=await reportPause(managed.revision)
+  assert.equal(delivery.autonomyRelease.pauseId,pauseId)
+  assert.equal(delivery.autonomyRelease.instanceId,instanceId)
+  assert.equal(delivery.autonomyRelease.revision,managed.revision)
+  assert.equal((await reportPause(managed.revision)).autonomyRelease,undefined)
+  // A changed pause generation cannot receive the previous command.
+  managed=await resume(requestRelease(managed.revision))
+  assert.equal((await reportPause(managed.revision,'operator_pause','different_pause_001')).autonomyRelease,undefined)
+  assert.equal((await reportPause(managed.revision)).autonomyRelease,undefined)
+  // Revoking the requesting administrator's session cancels an undelivered command.
+  const thirdLogin=await anon('/auth/login',{method:'POST',body:JSON.stringify({email:server.email,password:server.password})})
+  const thirdClient=createApiClient(server.base,thirdLogin.token)
+  managed=await resume(requestRelease(managed.revision),thirdClient)
+  await thirdClient('/auth/logout',{method:'POST'})
+  assert.equal((await reportPause(managed.revision)).autonomyRelease,undefined)
+  console.log('OK: voluntary release generation, admin and session scope, atomic batch, revision, one-shot delivery and safety pause preservation.')
   const proof={protocol:2,revision:managed.revision}
   const prepare=(centralAuthorization)=>api('/extension/jobs/'+job+'/prepare',{method:'POST',body:JSON.stringify({
     accountId:c.id,instanceId:'managed_fixture_01',tabId:101,document:'/marketplace/create/vehicle',centralAuthorization

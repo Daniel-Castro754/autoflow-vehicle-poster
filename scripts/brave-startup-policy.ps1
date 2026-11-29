@@ -1,7 +1,7 @@
 #requires -version 5.1
 # Pure validation and planning. No browser state or account is mutated.
 function Get-AutoFlowBravePlan {
-    param($Config,$LocalState,$Snapshot)
+    param($Config,$LocalState,$Snapshot,[switch]$Recovery)
     if ($Config.version -ne 1 -or ($Config.organizationId -isnot [int] -and $Config.organizationId -isnot [long]) -or $Config.organizationId -lt 1 -or
         $Config.profiles -isnot [array] -or $Config.profiles.Count -lt 1 -or $Config.profiles.Count -gt 4) {
         throw 'Configuracao Brave invalida.'
@@ -9,6 +9,11 @@ function Get-AutoFlowBravePlan {
     if ($Snapshot.organizationCount -ne 1 -or $Snapshot.organizationId -ne $Config.organizationId -or
         $Snapshot.accounts -isnot [array] -or $Snapshot.accounts.Count -gt 250) {
         throw 'Organizacao ou inventario de contas nao confirmado.'
+    }
+    if ($null -eq $Snapshot.PSObject.Properties['policy'] -or $null -eq $Snapshot.policy -or
+        $Snapshot.policy.managed -notin @(0,1) -or $Snapshot.policy.enabled -notin @(0,1) -or
+        ($Snapshot.policy.revision -isnot [int] -and $Snapshot.policy.revision -isnot [long]) -or $Snapshot.policy.revision -lt 0) {
+        throw 'Politica central nao confirmada.'
     }
     $ids=@{}; $dirs=@{}
     foreach ($p in $Config.profiles) {
@@ -29,7 +34,24 @@ function Get-AutoFlowBravePlan {
             $account[0].browserProfile -cne $p.name -or $account[0].platform -cne 'facebook') { $state='mapping_unconfirmed' }
         elseif ($account[0].active -ne 0 -or $account[0].review -ne 0) { $state='execution_or_review' }
         elseif ($account[0].paused -ne 0) { $state='server_paused' }
+        elseif ($Recovery -and $Snapshot.policy.managed -ne 1) { $state='central_management_required' }
+        elseif ($Snapshot.policy.managed -eq 1 -and $Snapshot.policy.enabled -ne 1) { $state='central_disabled' }
+        elseif ($Snapshot.policy.managed -eq 1 -and ($account[0].ownerActive -ne 1 -or $account[0].mode -cnotin @('supervised','full'))) { $state='central_profile_disabled' }
         elseif ($account[0].status -cne 'connected') { $state='connection_unconfirmed' }
         [pscustomobject]@{id=$p.id;directory=$p.directory;state=$state}
     }
+}
+
+
+# A recovery attempt is charged before launching any window. Invalid, future
+# or unreadable local state blocks automated recovery instead of resetting it.
+function Get-AutoFlowBraveRecoveryState {
+    param($Previous,[DateTime]$Now,[int]$CooldownMinutes=20)
+    if ($null -eq $Previous) { return 'eligible' }
+    if ($Previous.version -ne 1 -or $Previous.attemptAt -isnot [string]) { return 'recovery_state_invalid' }
+    $last=[DateTimeOffset]::MinValue
+    if (-not [DateTimeOffset]::TryParse($Previous.attemptAt,[ref]$last)) { return 'recovery_state_invalid' }
+    if ($last.UtcDateTime -gt $Now) { return 'recovery_state_invalid' }
+    if (($Now-$last.UtcDateTime).TotalMinutes -lt $CooldownMinutes) { return 'recovery_cooldown' }
+    return 'eligible'
 }

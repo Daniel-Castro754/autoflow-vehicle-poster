@@ -222,6 +222,65 @@ for full. A tela deve ser validada visualmente após build, além dos
 testes de contrato e wiring. Não ativar a migração na instalação real
 antes da homologação integrada e backup verificado.
 
+## Pacote 2 — retomada voluntária e recuperação do host
+
+A pausa voluntária nova (operator_pause) criada no modo legado contém
+identificador de geração local. O botão gerenciado cria emergency_pause,
+que não é elegível para retomada remota. Pausas históricas sem geração,
+manutenção, autenticação, Marketplace indisponível, falha, conflito e
+motivos ambíguos não são liberados pelo painel.
+
+POST /api/operations/autonomy/resume recebe exatamente
+{expectedRevision,confirm:"release_voluntary_pauses",profiles:[{accountId,pauseId}]}.
+Exige admin ativo, gerenciamento e autorização global ligados, revisão
+atual e, para cada perfil selecionado, oferta recente (90 s) da pausa
+voluntária exata vinculada à conta, instância e sessão ativa. Perfil
+precisa estar autorizado, associado, não pausado no servidor e sem
+execução, revisão ou reserva vigente. Validação em transação; toda a
+solicitação falha se qualquer alvo estiver inválido. A revisão avança
+uma vez e o audit registra a solicitação (não a confirmação de entrega).
+
+O comando fica em memória por até 180 s, vinculado ao administrador
+solicitante, sua sessão, sessão/instância de destino e nova revisão.
+Somente um heartbeat que confirme a nova revisão e a mesma geração
+recebe o comando, uma única vez. Revisão alterada, revogação, mudança
+da pausa ou bloqueio cancela a entrega. Reiniciar o servidor perde
+comandos pendentes: não existe retry automático. Se o retorno se perder,
+é necessário revisar e solicitar novamente. O painel mostra solicitação
+pendente, não promete execução.
+
+A extensão verifica a resposta da política, a oferta, geração, escopo,
+validade, autenticação e evidências locais antes de gravar somente
+releasedVoluntaryPause. Esse marcador persistente não apaga a pausa
+original e não libera uma pausa posterior ou de outro tipo. Consumo
+continua exigindo política atual da fila e reserva transacional. A pausa
+de emergência tem revisão explícita local no popup e marcador distinto;
+o servidor nunca escreve esse marcador. Não limpar storage para forçar
+retomada. A aplicação continua apenas supervisionada.
+
+A Central de autonomia permite selecionar perfis e solicitar retomada
+das pausas voluntárias elegíveis, congelando os identificadores na
+confirmação. Diagnóstico inclui orientação de supervisão; nenhuma ação
+administrativa de retomada é executada automaticamente.
+
+A inicialização Brave consulta snapshot SQLite somente leitura, com
+política central e associação válidas, além do opt-in local existente.
+Em modo gerenciado, não inicia perfis desautorizados, pausados ou com
+trabalhos em execução/revisão. O modo legado mantém o plano de login
+existente. O novo modo -Recovery exige gerenciamento central autorizado.
+A tarefa opcional só tenta abrir Brave se nenhum processo Brave existir,
+sem fechar ou reiniciar processos nem alterar login/pausas. Intervalo
+de 5 minutos, cooldown persistente de 20 minutos entre tentativas, prazo
+de agendamento de 365 dias, mesma sessão Windows interativa. Manutenção
+local ou API indisponível impede tentativa. Fechar Brave voluntariamente
+com a tarefa ativa pode causar reabertura: use brave-maintenance.flag
+para manutenção. Não instala tarefa nem amplia a lista local de perfis.
+A presença da extensão continua sendo o sinal de comunicação; o status
+de recuperação fica em brave-recovery-status.json local, sem prova de
+login ou janela individual. Não recupera perfil isolado com Brave aberto.
+A validação do plano e sintaxe não prova recuperação real no Windows.
+Sem migration; a nova consulta do host exige schema 40.
+
 ## Próximas fases (não implementadas aqui)
 
 B: separar pausa voluntária, emergência e bloqueios de segurança; protocolo

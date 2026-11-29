@@ -61,3 +61,13 @@ for(const fragment of ['const controller=new AbortController()','window.setTimeo
   assert(autonomy.includes(fragment),'Autonomy polling lifecycle missing: '+fragment)
 assert(!autonomy.includes('window.clearInterval(timer);sequence.current++'))
 console.log('✓ Central autonomy polling: deferred initial read, cleanup and stale response fences.')
+
+for(const fragment of ['release_voluntary_pauses','Retomar pausas voluntárias','resumeTargets',
+  "p.pauseRelease?.eligible&&p.pauseRelease.pauseId===t.pauseId","action==='resume'?'/resume'",
+  'Pausa de emergência — revisão local obrigatória','Retomada voluntária solicitada'])
+  assert(autonomy.includes(fragment),'Voluntary resume panel missing: '+fragment)
+const popup=readFileSync('extension/popup.js','utf8')
+for(const fragment of ["centralManagedSeen?'emergency_pause':'operator_pause'",'releasedEmergencyPause',
+  'window.confirm(', 'Revisar pausa de emergência'])
+  assert(popup.includes(fragment),'Emergency review control missing: '+fragment)
+console.log('✓ Voluntary release UI: explicit confirmation, selected generations and separate emergency review.')
