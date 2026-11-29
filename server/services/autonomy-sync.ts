@@ -43,3 +43,7 @@ export function stagedSynchronization(db: DatabaseSync, org: number, account: nu
     observedAt:new Date(entry.observedAt).toISOString(), applied:false,
   }
 }
+
+export function forgetStagedObservation(db: DatabaseSync, org: number, account: number) {
+  observations.get(db)?.delete(org+':'+account)
+}
