@@ -896,7 +896,9 @@ export async function handleExtensionRoute(
       String(job.executionDocument) === String(b.document || '') &&
       String(job.executionDocumentId) === String(b.documentId || '')
     const latePublished =
-      Boolean(b.published) &&
+      b.published === true &&
+      !String(b.error || '').trim() &&
+      Boolean(incomingLeaseToken) &&
       job.status === 'awaiting_confirmation' &&
       publicationMayExist(job) &&
       job.lastLeaseToken === incomingLeaseToken &&
@@ -908,6 +910,10 @@ export async function handleExtensionRoute(
     }
     if (incomingLeaseToken && job.lastLeaseToken === incomingLeaseToken && identityMatches && !latePublished) {
       if (b.published === true && !(previousReport.published === true && ['completed','removed'].includes(job.status)))
+        return rejectResult('result_conflict')
+      // A replay with newly reported click evidence is not the same result.
+      // Preserve the acknowledged report and fence further execution.
+      if (b.publishAttempted === true && !publicationMayExist(job))
         return rejectResult('result_conflict')
       return send(res, 200, { ok: true, status: job.status, idempotent: true })
     }
@@ -928,6 +934,10 @@ export async function handleExtensionRoute(
       const knownLease = Boolean(incomingLeaseToken) && (job.leaseToken===incomingLeaseToken || job.lastLeaseToken===incomingLeaseToken)
       return rejectResult(!knownLease?'lease_mismatch':!identityMatches?'identity_mismatch':job.status==='filling'?'lease_expired':'status_changed')
     }
+    // A late confirmation can reconcile only a non-conflicting execution.
+    // Never overwrite a separate unresolved report from another execution.
+    if (latePublished && openResultConflict(db, auth.organizationId, job.id))
+      return rejectResult('result_conflict')
     const diagnostics = sanitizeExecutionDiagnostics(b.diagnostics)
     if (diagnostics.length) {
       recordJobEvent(auth.organizationId, job.id, 'execution_diagnostics', null, {
@@ -966,6 +976,7 @@ export async function handleExtensionRoute(
           ...previousReport,
           error,
           publishAttempted: true,
+          publishNotClicked: false,
           published: false,
           publishPhase: 'result_unknown',
         }
