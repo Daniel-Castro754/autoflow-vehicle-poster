@@ -1,3 +1,4 @@
+import { EXPECTED_SCHEMA_VERSIONS } from './helpers/schema-checkpoint.mjs'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import sharp from 'sharp'
@@ -80,9 +81,9 @@ const db = new DatabaseSync(':memory:')
 try {
   initializeBaseSchema(db)
   applyMigrations(db)
-  // Check the complete migration sequence, including Commander operational actions (v38).
+  // Check the complete migration sequence against the independent test checkpoint.
   const versions = db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-  assert.deepEqual(versions.map(row => row.version), Array.from({ length: 38 }, (_, i) => i + 1))
+  assert.deepEqual(versions.map(row => row.version), EXPECTED_SCHEMA_VERSIONS)
   db.exec(`
     INSERT INTO organizations(id,name) VALUES(1,'Test'),(2,'Other');
     INSERT INTO users(id,organization_id,name,email,password_hash) VALUES
