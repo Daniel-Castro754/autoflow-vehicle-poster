@@ -1,7 +1,6 @@
 import { CentralAutonomyPanel } from './CentralAutonomyPanel'
 import { useCallback, useEffect, useState } from 'react'
 import {
-  Activity,
   ArrowRight,
   ChevronDown,
   ClipboardCheck,
@@ -10,10 +9,14 @@ import {
   RefreshCcw,
   RotateCcw,
   ShieldCheck,
+  Wrench,
 } from 'lucide-react'
+import type {
+  ReadinessCheck,
+  ReadinessSection,
+  ReadinessStatus,
+} from './central-autonomy-view-model'
 
-type Status = 'ok' | 'attention' | 'inactive' | 'unknown'
-type Section = 'security' | 'integrations' | 'automation'
 type BackupEntry = { id: string; createdAt: string }
 type VerifiedBackup = {
   id: string
@@ -46,14 +49,6 @@ type RestoredBackupTest = {
   temporaryRemoved: true
 }
 
-type ReadinessCheck = {
-  id: string
-  section: Section
-  title: string
-  status: Status
-  detail: string
-  page: string
-}
 type GuidedAction = {
   id: string
   checkId: string
@@ -96,19 +91,21 @@ type Report = {
   }
 }
 
-const textByStatus: Record<Status, string> = {
-  ok: 'Configurado / condições básicas',
-  attention: 'Precisa de atenção',
-  inactive: 'Desativado ou aguardando',
+const textByStatus: Record<ReadinessStatus, string> = {
+  ok: 'Configurado',
+  attention: 'Atenção',
+  inactive: 'Desativado',
   unknown: 'Não verificado',
 }
-const colorByStatus: Record<Status, string> = {
-  ok: '#217c59',
-  attention: '#b36b2d',
-  inactive: '#66768b',
-  unknown: '#60768d',
+
+const pillByStatus: Record<ReadinessStatus, string> = {
+  ok: 'sa-pill sa-pill--ok',
+  attention: 'sa-pill sa-pill--warning',
+  inactive: 'sa-pill',
+  unknown: 'sa-pill',
 }
-const sections: Array<{ id: Section; title: string }> = [
+
+const sectionTitles: Array<{ id: ReadinessSection; title: string }> = [
   { id: 'security', title: 'Segurança e recuperação' },
   { id: 'integrations', title: 'Integrações externas' },
   { id: 'automation', title: 'Autonomia e publicações' },
@@ -136,8 +133,10 @@ export function ReadinessDashboard({
   const [report, setReport] = useState<Report | null>(null)
   const [error, setError] = useState('')
   const [refreshing, setRefreshing] = useState(false)
+  const [refreshSignal, setRefreshSignal] = useState(0)
   const [expandedGuide, setExpandedGuide] = useState<string | null>(null)
   const [reviewed, setReviewed] = useState<Record<string, boolean>>({})
+  const [integrationsExpanded, setIntegrationsExpanded] = useState<boolean | null>(null)
   const [backupCopies, setBackupCopies] = useState<BackupEntry[] | null>(null)
   const [backupListError, setBackupListError] = useState('')
   const [backupResult, setBackupResult] = useState<VerifiedBackup | null>(null)
@@ -145,6 +144,7 @@ export function ReadinessDashboard({
   const [backupLoading, setBackupLoading] = useState(false)
   const [restoring, setRestoring] = useState<string | null>(null)
   const [restoredResult, setRestoredResult] = useState<RestoredBackupTest | null>(null)
+
   async function listBackups() {
     setBackupLoading(true)
     setBackupListError('')
@@ -222,6 +222,7 @@ export function ReadinessDashboard({
 
   const load = useCallback(async () => {
     setRefreshing(true)
+    setRefreshSignal((count) => count + 1)
     try {
       const response = await api<Report>('/health/readiness')
       setReport(response)
@@ -232,6 +233,7 @@ export function ReadinessDashboard({
       setRefreshing(false)
     }
   }, [api])
+
   useEffect(() => {
     let active = true
     let timer: ReturnType<typeof setTimeout>
@@ -257,373 +259,366 @@ export function ReadinessDashboard({
     }
   }, [api])
 
-  return (
-    <section className="content readiness-dashboard" aria-label="Saúde e autonomia">
-      <div className="title-row">
-        <div>
-          <span className="page-kicker">DIAGNÓSTICO DE CONFIGURAÇÃO</span>
-          <h1>Saúde e autonomia</h1>
-          <p>Verifique integrações, segurança e prontidão básica antes de executar automações.</p>
-        </div>
-        <button
-          className="readiness-button readiness-button--outline"
-          type="button"
-          disabled={refreshing}
-          onClick={() => void load()}
-        >
-          <RefreshCcw size={16} aria-hidden="true" />{' '}
-          {refreshing ? 'Atualizando...' : 'Atualizar diagnóstico'}
-        </button>
-      </div>
-      <CentralAutonomyPanel api={api} />
-      {error && (
-        <p role="status" className="health-error">
-          {error}
+  const criticalChecks =
+    report?.checks.filter(
+      (item) => item.status === 'attention' && (item.id === 'vault' || item.id === 'jobs'),
+    ) ?? []
+  const attentionChecksCount = report?.summary.attention ?? 0
+  const criticalGuidesCount =
+    report?.guides.filter((g) => g.priority === 'critical' || g.priority === 'high').length ?? 0
+
+  const renderBackupTools = () => (
+    <div className="readiness-backup-panel" style={{ marginBottom: 0 }}>
+      <h3 className="readiness-backup-heading">
+        <DatabaseBackup size={16} aria-hidden="true" />
+        Verificação e ensaio de restauração de backups
+      </h3>
+      <p className="health-note" style={{ marginBlock: '6px 10px' }}>
+        Valida integridade de hashes, SQLite, fotos e cofre sem alterar dados em uso. O ensaio
+        isolado restaura em pasta temporária somente leitura e remove a cópia após o teste.
+      </p>
+      <button
+        className="readiness-button readiness-button--outline sa-button-compact"
+        type="button"
+        disabled={backupLoading || Boolean(backupVerifying) || Boolean(restoring)}
+        onClick={() => void listBackups()}
+      >
+        <FolderSearch size={15} aria-hidden="true" />
+        {backupLoading ? 'Buscando cópias...' : 'Localizar cópias disponíveis'}
+      </button>
+      {backupListError && (
+        <p role="status" className="health-note" style={{ marginTop: 8, marginBottom: 0 }}>
+          {backupListError}
         </p>
       )}
-      {report ? (
-        <>
-          <article className="module-card" aria-label="Resumo do diagnóstico">
-            <div className="module-head">
-              <div>
-                <h2>
-                  <Activity size={18} /> Resumo do ambiente
-                </h2>
-                <span>Última leitura: {displayMoment(report.generatedAt)}</span>
+      {backupCopies && (
+        <div className="readiness-backup-list">
+          {!backupCopies.length && <p>Nenhum backup reconhecido na pasta configurada.</p>}
+          {backupCopies.map((backup) => (
+            <div key={backup.id} className="readiness-backup-row">
+              <div className="readiness-backup-info">
+                <strong>{displayMoment(backup.createdAt)}</strong>
+                <small>{backup.id}</small>
               </div>
-              <span
-                className={'health-badge ' + (report.status === 'ready' ? 'healthy' : 'attention')}
-              >
-                {report.status === 'attention'
-                  ? 'Requer revisão'
-                  : report.status === 'ready'
-                    ? 'Pré-condições presentes'
-                    : 'Aguardando condições'}
-              </span>
+              <div className="readiness-backup-actions">
+                <button
+                  className="readiness-button readiness-button--outline sa-button-compact"
+                  type="button"
+                  disabled={Boolean(backupVerifying) || Boolean(restoring)}
+                  onClick={() => void verifyBackup(backup.id)}
+                >
+                  <ClipboardCheck size={15} aria-hidden="true" />
+                  {backupVerifying === backup.id ? 'Verificando...' : 'Verificar integridade'}
+                </button>
+                <button
+                  type="button"
+                  className="readiness-button readiness-button--primary sa-button-compact"
+                  disabled={Boolean(backupVerifying) || Boolean(restoring)}
+                  onClick={() => void restoreTest(backup.id)}
+                >
+                  <DatabaseBackup size={15} aria-hidden="true" />
+                  {restoring === backup.id
+                    ? 'Testando restauração...'
+                    : 'Ensaiar restauração isolada'}
+                </button>
+              </div>
             </div>
-            <dl className="health-counts">
+          ))}
+        </div>
+      )}
+      {restoredResult && (
+        <p role="status" className="health-note" style={{ marginTop: 10, marginBottom: 0 }}>
+          Cópia restaurada em ambiente temporário em {displayMoment(restoredResult.testedAt)}. Banco
+          SQLite aberto, {restoredResult.vehicleCount} veículo(s), {restoredResult.accountCount}{' '}
+          usuário(s), {restoredResult.imageCount} imagem(ns). Arquivos temporários removidos em modo
+          somente leitura, sem trabalhadores de fundo.
+        </p>
+      )}
+      {backupResult && (
+        <p role="status" className="health-note" style={{ marginTop: 10, marginBottom: 0 }}>
+          Integridade conferida em {displayMoment(backupResult.verifiedAt)}:{' '}
+          {backupResult.imageCount} imagem(ns), banco de{' '}
+          {backupResult.databaseBytes.toLocaleString('pt-BR')} bytes, cofre{' '}
+          {backupResult.vaultIncluded ? 'incluído' : 'não incluído'}.
+        </p>
+      )}
+    </div>
+  )
+
+  return (
+    <section className="content readiness-dashboard" aria-label="Saúde e autonomia">
+      {/* 1. Cabeçalho compacto */}
+      <header className="sa-header">
+        <div className="sa-header-copy">
+          <span className="page-kicker">PAINEL OPERACIONAL</span>
+          <h1>Saúde e autonomia</h1>
+          <p>Acompanhe a orquestração central, os perfis executores e as pendências da operação.</p>
+        </div>
+        <div className="sa-header-actions">
+          {report && (
+            <span className="sa-meta-stamp">Leitura: {displayMoment(report.generatedAt)}</span>
+          )}
+          <button
+            className="readiness-button readiness-button--outline sa-button-compact"
+            type="button"
+            disabled={refreshing}
+            onClick={() => void load()}
+          >
+            <RefreshCcw size={15} aria-hidden="true" />{' '}
+            {refreshing ? 'Atualizando...' : 'Atualizar tudo'}
+          </button>
+        </div>
+      </header>
+
+      {/* 2. Indicadores operacionais, 3. Controle central, 4. Perfis executores, 5. Pendências prioritárias, [children = 6 & 7], 8. Histórico */}
+      <CentralAutonomyPanel
+        api={api}
+        readinessReport={report}
+        readinessError={error}
+        navigate={navigate}
+        refreshSignal={refreshSignal}
+      >
+        {/* 6. Integrações, segurança e recuperação (expansível sem esconder alertas críticos) */}
+        <details
+          className={'sa-collapsible' + (criticalChecks.length > 0 ? ' sa-collapsible--alert' : '')}
+          open={integrationsExpanded ?? criticalChecks.length > 0}
+          onToggle={(event) => setIntegrationsExpanded(event.currentTarget.open)}
+          aria-label="Integrações, segurança e recuperação"
+        >
+          <summary className="sa-collapsible-summary">
+            <div className="sa-collapsible-title">
+              <ShieldCheck size={16} aria-hidden="true" />
               <div>
-                <dt>Precisam de atenção</dt>
-                <dd>{report.summary.attention}</dd>
+                <strong>Integrações, segurança e recuperação</strong>
+                <small>Backups, cofre de credenciais, banco, grupos e integrações externas</small>
               </div>
-              <div>
-                <dt>Condições básicas</dt>
-                <dd>{report.summary.configured}</dd>
-              </div>
-              <div>
-                <dt>Inativos / aguardando</dt>
-                <dd>{report.summary.inactive}</dd>
-              </div>
-              <div>
-                <dt>Sem verificação</dt>
-                <dd>{report.summary.unverified}</dd>
-              </div>
-            </dl>
-            <p className="health-note">
-              <ShieldCheck size={16} /> {report.evidence}
-            </p>
-            <p className="health-note">
-              Modo autônomo: <strong>{report.automation.enabled ? 'ligado' : 'desligado'}</strong>.{' '}
-              Publicação automática:{' '}
-              <strong>{report.automation.autoPublish ? 'ligada' : 'desligada'}</strong>. Veículos
-              candidatos: <strong>{report.automation.basicCandidates}</strong>. Extensões recentes:{' '}
-              <strong>
-                {report.automation.recentProfiles}/{report.automation.totalProfiles}
-              </strong>
-              .
-            </p>
-          </article>
-          <article className="module-card" aria-label="Assistente de correção guiada">
-            <div className="module-head">
-              <div>
-                <h2>
-                  <ShieldCheck size={18} /> Assistente de correção guiada
-                </h2>
-                <span>
-                  {report.guides.length
-                    ? report.guides.length +
-                      ' roteiro(s) para revisão manual, em ordem de prioridade.'
-                    : 'Nenhuma pendência com roteiro disponível no diagnóstico atual.'}
+            </div>
+            <div className="sa-collapsible-meta">
+              {criticalChecks.length > 0 && (
+                <span className="sa-pill sa-pill--danger">
+                  {criticalChecks.length} alerta(s) crítico(s)
                 </span>
+              )}
+              {report && attentionChecksCount > 0 && (
+                <span className="sa-pill sa-pill--warning">{attentionChecksCount} atenção</span>
+              )}
+              {report && (
+                <span className="sa-pill sa-pill--ok">{report.summary.configured} ok</span>
+              )}
+              <ChevronDown size={16} aria-hidden="true" />
+            </div>
+          </summary>
+          <div className="sa-collapsible-body">
+            {error && (
+              <p role="status" className="health-error" style={{ margin: 0 }}>
+                {error}
+              </p>
+            )}
+            {report ? (
+              <>
+                <p className="health-note" style={{ margin: 0 }}>
+                  {report.evidence} · Veículos candidatos:{' '}
+                  <strong>{report.automation.basicCandidates}</strong> · Extensões recentes:{' '}
+                  <strong>
+                    {report.automation.recentProfiles}/{report.automation.totalProfiles}
+                  </strong>
+                  .
+                </p>
+                {sectionTitles.map(({ id, title }) => {
+                  const checks = report.checks.filter((item) => item.section === id)
+                  if (!checks.length) return null
+                  return (
+                    <div key={id} className="sa-pending-group">
+                      <h3 className="sa-pending-group-title">{title}</h3>
+                      <div className="sa-checks-grid">
+                        {checks.map((item) => (
+                          <div key={item.id} className="sa-check-card">
+                            <div className="sa-check-head">
+                              <strong>{item.title}</strong>
+                              <span className={pillByStatus[item.status]}>
+                                {textByStatus[item.status]}
+                              </span>
+                            </div>
+                            <p>{item.detail}</p>
+                            {item.page && item.page !== 'Saúde e autonomia' && (
+                              <div>
+                                <button
+                                  type="button"
+                                  className="readiness-button readiness-button--quiet sa-button-compact"
+                                  onClick={() => navigate(item.page)}
+                                >
+                                  Abrir {item.page} <ArrowRight size={14} aria-hidden="true" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )
+                })}
+                {renderBackupTools()}
+              </>
+            ) : !error ? (
+              <p role="status" className="health-note" style={{ margin: 0 }}>
+                Consultando indicadores do ambiente...
+              </p>
+            ) : null}
+          </div>
+        </details>
+
+        {/* 7. Assistente de correção guiada (expansível sem esconder alertas críticos) */}
+        <details
+          className={'sa-collapsible' + (criticalGuidesCount > 0 ? ' sa-collapsible--alert' : '')}
+          aria-label="Assistente de correção guiada"
+        >
+          <summary className="sa-collapsible-summary">
+            <div className="sa-collapsible-title">
+              <Wrench size={16} aria-hidden="true" />
+              <div>
+                <strong>Assistente de correção guiada</strong>
+                <small>
+                  Roteiros manuais passo a passo sem alterações automáticas de configuração
+                </small>
               </div>
+            </div>
+            <div className="sa-collapsible-meta">
+              {criticalGuidesCount > 0 && (
+                <span className="sa-pill sa-pill--warning">
+                  {criticalGuidesCount} prioritário(s)
+                </span>
+              )}
+              <span className="sa-pill">{report?.guides.length ?? 0} roteiro(s)</span>
+              <ChevronDown size={16} aria-hidden="true" />
+            </div>
+          </summary>
+          <div className="sa-collapsible-body">
+            <div className="sa-control-actions">
+              <p className="health-note" style={{ margin: 0, flex: '1 1 320px' }}>
+                Cada roteiro orienta a revisão manual. Marcar uma etapa apenas registra conferência
+                nesta tela e não altera configurações, credenciais ou publicações.
+              </p>
               {Object.values(reviewed).some(Boolean) && (
                 <button
-                  className="readiness-button readiness-button--quiet"
+                  className="readiness-button readiness-button--quiet sa-button-compact"
                   type="button"
                   onClick={() => setReviewed({})}
                 >
-                  <RotateCcw size={15} aria-hidden="true" /> Limpar marcações
+                  <RotateCcw size={14} aria-hidden="true" /> Limpar marcações
                 </button>
               )}
             </div>
-            <p className="health-note">
-              Este assistente explica como verificar e corrigir problemas. Ele não altera
-              configurações, credenciais, grupos ou publicações. Marcar um passo significa apenas
-              que você o conferiu; não comprova que o problema foi resolvido.
-            </p>
-            <div style={{ display: 'grid', gap: 12 }}>
-              {report.guides.map((guide, index) => {
-                const opened = expandedGuide === guide.id
-                const checked = guide.steps.filter(
-                  (_, step) => reviewed[guide.id + ':' + step],
-                ).length
-                return (
-                  <div
-                    key={guide.id}
-                    className={'readiness-guide' + (opened ? ' readiness-guide--open' : '')}
-                  >
-                    <button
-                      type="button"
-                      className="readiness-guide-trigger"
-                      aria-expanded={opened}
-                      aria-controls={'remediation-detail-' + guide.id}
-                      onClick={() => setExpandedGuide(opened ? null : guide.id)}
-                    >
-                      <span className="readiness-guide-index" aria-hidden="true">
-                        {String(index + 1).padStart(2, '0')}
-                      </span>
-                      <span className="readiness-guide-copy">
-                        <strong>{guide.title}</strong>
-                        <small>{guide.summary}</small>
-                      </span>
-                      <span
-                        className={
-                          'readiness-guide-priority readiness-guide-priority--' + guide.priority
-                        }
-                      >
-                        {guidancePriority[guide.priority]}
-                      </span>
-                      <ChevronDown
-                        className="readiness-guide-chevron"
-                        size={19}
-                        aria-hidden="true"
-                      />
-                    </button>
-                    {opened && (
-                      <div id={'remediation-detail-' + guide.id} className="readiness-guide-detail">
-                        <p>
-                          <strong>Por que revisar:</strong> {guide.reason}
-                        </p>
-                        <ol style={{ display: 'grid', gap: 10, paddingLeft: 22 }}>
-                          {guide.steps.map((step, i) => (
-                            <li key={guide.id + ':' + i}>
-                              <label
-                                style={{
-                                  display: 'flex',
-                                  gap: 9,
-                                  alignItems: 'flex-start',
-                                  cursor: 'pointer',
-                                }}
-                              >
-                                <input
-                                  type="checkbox"
-                                  aria-label={'Etapa ' + (i + 1) + ': ' + step}
-                                  checked={Boolean(reviewed[guide.id + ':' + i])}
-                                  onChange={(e) => {
-                                    const value = e.target.checked
-                                    setReviewed((current) => ({
-                                      ...current,
-                                      [guide.id + ':' + i]: value,
-                                    }))
-                                  }}
-                                />
-                                <span>{step}</span>
-                              </label>
-                            </li>
-                          ))}
-                        </ol>
-                        <p className="health-note">
-                          {checked} de {guide.steps.length} etapas conferidas nesta tela.
-                        </p>
-                        <p className="health-note">
-                          <strong>Limite de segurança:</strong> {guide.safety}
-                        </p>
-                        {guide.checkId === 'backup' && (
-                          <div className="readiness-backup-panel">
-                            <h3 className="readiness-backup-heading">
-                              <DatabaseBackup size={18} aria-hidden="true" />
-                              Verificação e ensaio de restauração de backups
-                            </h3>
-                            <p className="health-note">
-                              Procura somente na pasta de backups do servidor. A verificação confere
-                              hashes, SQLite, fotos e cofre. O ensaio separado copia o backup para
-                              uma pasta temporária, abre o banco restaurado e apaga a cópia de
-                              teste. Não confirma que o servidor inicia, que a extensão funciona ou
-                              que o DPAPI pode ser aberto em outro usuário Windows.
-                            </p>
-                            <button
-                              className="readiness-button readiness-button--outline"
-                              type="button"
-                              disabled={
-                                backupLoading || Boolean(backupVerifying) || Boolean(restoring)
-                              }
-                              onClick={() => void listBackups()}
-                            >
-                              <FolderSearch size={16} aria-hidden="true" />
-                              {backupLoading
-                                ? 'Buscando cópias...'
-                                : 'Localizar cópias disponíveis'}
-                            </button>
-                            {backupListError && (
-                              <p role="status" style={{ marginTop: 10 }}>
-                                {backupListError}
-                              </p>
-                            )}
-                            {backupCopies && (
-                              <div className="readiness-backup-list">
-                                {!backupCopies.length && (
-                                  <p>Nenhum backup reconhecido na pasta configurada.</p>
-                                )}
-                                {backupCopies.map((backup) => (
-                                  <div key={backup.id} className="readiness-backup-row">
-                                    <div className="readiness-backup-info">
-                                      <strong>{displayMoment(backup.createdAt)}</strong>
-                                      <small>{backup.id}</small>
-                                    </div>
-                                    <div className="readiness-backup-actions">
-                                      <button
-                                        className="readiness-button readiness-button--outline"
-                                        type="button"
-                                        disabled={Boolean(backupVerifying) || Boolean(restoring)}
-                                        onClick={() => void verifyBackup(backup.id)}
-                                      >
-                                        <ClipboardCheck size={16} aria-hidden="true" />
-                                        {backupVerifying === backup.id
-                                          ? 'Verificando...'
-                                          : 'Verificar integridade'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="readiness-button readiness-button--primary"
-                                        disabled={Boolean(backupVerifying) || Boolean(restoring)}
-                                        onClick={() => void restoreTest(backup.id)}
-                                      >
-                                        <DatabaseBackup size={16} aria-hidden="true" />
-                                        {restoring === backup.id
-                                          ? 'Testando restauração...'
-                                          : 'Ensaiar restauração isolada'}
-                                      </button>
-                                    </div>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                            {restoredResult && (
-                              <p role="status" className="health-note" style={{ marginTop: 12 }}>
-                                Cópia restaurada em ambiente temporário em{' '}
-                                {displayMoment(restoredResult.testedAt)}. Banco SQLite aberto,{' '}
-                                {restoredResult.vehicleCount} veículo(s),{' '}
-                                {restoredResult.accountCount} usuário(s),{' '}
-                                {restoredResult.imageCount} imagem(ns). Arquivos temporários
-                                removidos. A inicialização de diagnóstico do AutoFlow foi aprovada
-                                em modo somente leitura, na interface local restrita, sem iniciar
-                                trabalhadores de fundo. A aplicação completa, suas migrações e o
-                                DPAPI não foram testados neste ensaio.
-                              </p>
-                            )}
-                            {backupResult && (
-                              <p role="status" className="health-note" style={{ marginTop: 12 }}>
-                                Integridade conferida em {displayMoment(backupResult.verifiedAt)}:{' '}
-                                {backupResult.imageCount} imagem(ns), banco de{' '}
-                                {backupResult.databaseBytes.toLocaleString('pt-BR')} bytes, cofre{' '}
-                                {backupResult.vaultIncluded ? 'incluído' : 'não incluído'}. A
-                                restauração continua não testada.
-                              </p>
-                            )}
-                          </div>
-                        )}
-                        <div className="readiness-guide-actions">
-                          <button
-                            type="button"
-                            className="readiness-button readiness-button--primary"
-                            onClick={() => navigate(guide.destination)}
-                          >
-                            {guide.destinationLabel} <ArrowRight size={16} aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            className="readiness-button readiness-button--outline"
-                            disabled={refreshing}
-                            onClick={() => void load()}
-                          >
-                            <RefreshCcw size={15} aria-hidden="true" /> Reavaliar diagnóstico
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-              {!report.guides.length && (
-                <p className="health-note">
-                  As condições básicas não mostraram alertas cobertos por roteiros. Integrações
-                  externas e backups continuam exigindo validação independente.
-                </p>
-              )}
-            </div>
-          </article>
-          {sections.map(({ id, title }) => (
-            <article className="module-card" key={id} aria-label={title}>
-              <div className="module-head">
-                <div>
-                  <h2>{title}</h2>
-                  <span>O diagnóstico não altera configurações nem agenda trabalhos.</span>
-                </div>
-              </div>
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit,minmax(260px,1fr))',
-                  gap: 12,
-                }}
-              >
-                {report.checks
-                  .filter((item) => item.section === id)
-                  .map((item) => (
+
+            {report && report.guides.length > 0 ? (
+              <div style={{ display: 'grid', gap: 8 }}>
+                {report.guides.map((guide, index) => {
+                  const opened = expandedGuide === guide.id
+                  const checked = guide.steps.filter(
+                    (_, step) => reviewed[guide.id + ':' + step],
+                  ).length
+                  return (
                     <div
-                      key={item.id}
-                      style={{
-                        border: '1px solid var(--line, #dce5e4)',
-                        borderRadius: 12,
-                        padding: 16,
-                      }}
+                      key={guide.id}
+                      className={'readiness-guide' + (opened ? ' readiness-guide--open' : '')}
                     >
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'flex-start',
-                          gap: 8,
-                        }}
-                      >
-                        <strong>{item.title}</strong>
-                        <span
-                          style={{
-                            color: colorByStatus[item.status],
-                            fontWeight: 650,
-                            fontSize: 12,
-                          }}
-                        >
-                          {textByStatus[item.status]}
-                        </span>
-                      </div>
-                      <p style={{ marginTop: 10, marginBottom: 14, fontSize: 14 }}>{item.detail}</p>
                       <button
                         type="button"
-                        className="readiness-button readiness-button--quiet"
-                        onClick={() => navigate(item.page)}
+                        className="readiness-guide-trigger"
+                        aria-expanded={opened}
+                        aria-controls={'remediation-detail-' + guide.id}
+                        onClick={() => setExpandedGuide(opened ? null : guide.id)}
                       >
-                        Ver {item.page.toLowerCase()} <ArrowRight size={16} aria-hidden="true" />
+                        <span className="readiness-guide-index" aria-hidden="true">
+                          {String(index + 1).padStart(2, '0')}
+                        </span>
+                        <span className="readiness-guide-copy">
+                          <strong>{guide.title}</strong>
+                          <small>{guide.summary}</small>
+                        </span>
+                        <span
+                          className={
+                            'readiness-guide-priority readiness-guide-priority--' + guide.priority
+                          }
+                        >
+                          {guidancePriority[guide.priority]}
+                        </span>
+                        <ChevronDown
+                          className="readiness-guide-chevron"
+                          size={18}
+                          aria-hidden="true"
+                        />
                       </button>
+                      {opened && (
+                        <div
+                          id={'remediation-detail-' + guide.id}
+                          className="readiness-guide-detail"
+                        >
+                          <p style={{ marginTop: 0 }}>
+                            <strong>Por que revisar:</strong> {guide.reason}
+                          </p>
+                          <ol style={{ display: 'grid', gap: 8, paddingLeft: 20 }}>
+                            {guide.steps.map((step, i) => (
+                              <li key={guide.id + ':' + i}>
+                                <label
+                                  style={{
+                                    display: 'flex',
+                                    gap: 8,
+                                    alignItems: 'flex-start',
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    aria-label={'Etapa ' + (i + 1) + ': ' + step}
+                                    checked={Boolean(reviewed[guide.id + ':' + i])}
+                                    onChange={(e) => {
+                                      const value = e.target.checked
+                                      setReviewed((current) => ({
+                                        ...current,
+                                        [guide.id + ':' + i]: value,
+                                      }))
+                                    }}
+                                  />
+                                  <span>{step}</span>
+                                </label>
+                              </li>
+                            ))}
+                          </ol>
+                          <p className="health-note">
+                            {checked} de {guide.steps.length} etapas conferidas ·{' '}
+                            <strong>Limite de segurança:</strong> {guide.safety}
+                          </p>
+                          <div className="readiness-guide-actions">
+                            <button
+                              type="button"
+                              className="readiness-button readiness-button--primary sa-button-compact"
+                              onClick={() => navigate(guide.destination)}
+                            >
+                              {guide.destinationLabel} <ArrowRight size={15} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className="readiness-button readiness-button--outline sa-button-compact"
+                              disabled={refreshing}
+                              onClick={() => void load()}
+                            >
+                              <RefreshCcw size={14} aria-hidden="true" /> Reavaliar diagnóstico
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  ))}
+                  )
+                })}
               </div>
-            </article>
-          ))}
-        </>
-      ) : !error ? (
-        <p role="status">Consultando indicadores locais...</p>
-      ) : null}
+            ) : (
+              <p className="health-note" style={{ margin: 0 }}>
+                Nenhum roteiro de correção pendente no diagnóstico atual.
+              </p>
+            )}
+          </div>
+        </details>
+      </CentralAutonomyPanel>
     </section>
   )
 }
