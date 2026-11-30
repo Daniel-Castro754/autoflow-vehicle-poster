@@ -772,6 +772,91 @@ const migrations: Migration[] = [
       WHEN OLD.central_managed!=NEW.central_managed
       BEGIN UPDATE autonomy_policies SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE organization_id=NEW.organization_id; END;`,
   },
+  {
+    version: 41,
+    columns: [],
+    sql: `CREATE TABLE IF NOT EXISTS central_execution_commands (
+      id INTEGER PRIMARY KEY,
+      command_uid TEXT NOT NULL UNIQUE,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      social_account_id INTEGER NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+      publication_job_id INTEGER NOT NULL REFERENCES publication_jobs(id) ON DELETE CASCADE,
+      authorized_instance_id TEXT NOT NULL,
+      authorized_session_id TEXT NOT NULL,
+      authorized_user_id INTEGER NOT NULL REFERENCES users(id),
+      policy_revision INTEGER NOT NULL,
+      autonomy_mode TEXT NOT NULL CHECK(autonomy_mode IN ('manual','supervised','full')),
+      auto_publish INTEGER NOT NULL CHECK(auto_publish IN (0,1)),
+      trigger_source TEXT NOT NULL DEFAULT 'orchestrator' CHECK(trigger_source IN ('orchestrator','manual_operator')),
+      reservation_token TEXT NOT NULL UNIQUE,
+      delivery_state TEXT NOT NULL DEFAULT 'issued' CHECK(delivery_state IN ('issued','delivered','acknowledged','started','completed','expired','revoked','rejected')),
+      ack_state TEXT NOT NULL DEFAULT 'pending' CHECK(ack_state IN ('pending','acknowledged','rejected')),
+      delivery_attempts INTEGER NOT NULL DEFAULT 0,
+      expires_at TEXT NOT NULL,
+      delivered_at TEXT,
+      acknowledged_at TEXT,
+      started_at TEXT,
+      completed_at TEXT,
+      execution_tab_id INTEGER,
+      execution_document TEXT NOT NULL DEFAULT '',
+      execution_document_id TEXT NOT NULL DEFAULT '',
+      decision_reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_central_cmd_active_job
+      ON central_execution_commands(publication_job_id)
+      WHERE delivery_state IN ('issued','delivered','acknowledged','started');
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_central_cmd_active_account
+      ON central_execution_commands(organization_id,social_account_id)
+      WHERE delivery_state IN ('issued','delivered','acknowledged','started');
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_central_cmd_active_instance
+      ON central_execution_commands(organization_id,authorized_instance_id)
+      WHERE delivery_state IN ('issued','delivered','acknowledged','started');
+    CREATE INDEX IF NOT EXISTS idx_central_cmd_org_account
+      ON central_execution_commands(organization_id,social_account_id,id DESC);
+    CREATE INDEX IF NOT EXISTS idx_central_cmd_job
+      ON central_execution_commands(organization_id,publication_job_id,id DESC);
+    CREATE INDEX IF NOT EXISTS idx_central_cmd_expires
+      ON central_execution_commands(delivery_state,expires_at);
+    CREATE TABLE IF NOT EXISTS central_orchestrator_decisions (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      social_account_id INTEGER,
+      publication_job_id INTEGER,
+      command_uid TEXT NOT NULL DEFAULT '',
+      decision TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      policy_revision INTEGER,
+      autonomy_mode TEXT NOT NULL DEFAULT '',
+      details TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_central_decisions_org_time
+      ON central_orchestrator_decisions(organization_id,id DESC);
+    CREATE INDEX IF NOT EXISTS idx_central_decisions_account
+      ON central_orchestrator_decisions(organization_id,social_account_id,id DESC);
+    CREATE TABLE IF NOT EXISTS central_executor_presence (
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      account_id INTEGER NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+      instance_id TEXT NOT NULL,
+      session_id TEXT NOT NULL DEFAULT '',
+      user_id INTEGER,
+      protocol INTEGER NOT NULL CHECK(protocol IN (1,2,3)),
+      received_revision INTEGER,
+      applied_revision INTEGER,
+      applied_running INTEGER,
+      local_pause TEXT NOT NULL DEFAULT 'none',
+      facebook_ready INTEGER,
+      facebook_reason TEXT NOT NULL DEFAULT '',
+      last_error TEXT NOT NULL DEFAULT '',
+      observed_at INTEGER NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (organization_id,account_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_central_presence_org_obs
+      ON central_executor_presence(organization_id,observed_at DESC);`,
+  },
 ]
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {

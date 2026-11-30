@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { AutopilotResult } from './ai-agent.ts'
 import { logger } from '../lib/logger.ts'
+import { centralAutomationActive } from './autonomy-guard.ts'
 import { autopilotDiagnostics, summarizeAutopilotDiagnostics } from './autopilot-diagnostics.ts'
 
 export function skippedAutopilot(message: string): AutopilotResult {
@@ -36,7 +37,10 @@ export async function coordinateAutopilot(
         `SELECT next_run_at IS NOT NULL AND datetime(next_run_at)>CURRENT_TIMESTAMP waiting FROM autopilot_state WHERE organization_id=?`,
       )
       .get(organizationId) as { waiting: number } | undefined
-    if (!settings || (automatic && (!settings.enabled || state?.waiting))) {
+    if (
+      !settings ||
+      (automatic && (!centralAutomationActive(db, organizationId) || state?.waiting))
+    ) {
       db.exec('COMMIT')
       return skippedAutopilot('Agendamento recorrente desligado ou aguardando a próxima rodada.')
     }
@@ -61,12 +65,12 @@ export async function coordinateAutopilot(
     Boolean(
       db
         .prepare(
-          `SELECT 1 FROM autopilot_state a JOIN organization_settings s ON s.organization_id=a.organization_id
-    WHERE a.organization_id=? AND a.lease_owner=? AND datetime(a.lease_expires_at)>CURRENT_TIMESTAMP
-      AND (?=0 OR s.autopilot_enabled=1)`,
+          `SELECT 1 FROM autopilot_state a
+    WHERE a.organization_id=? AND a.lease_owner=? AND datetime(a.lease_expires_at)>CURRENT_TIMESTAMP`,
         )
-        .get(organizationId, owner, automatic ? 1 : 0),
-    )
+        .get(organizationId, owner),
+    ) &&
+    (!automatic || centralAutomationActive(db, organizationId))
   const heartbeat = setInterval(() => {
     try {
       // An expired lease cannot be revived by a late timer.

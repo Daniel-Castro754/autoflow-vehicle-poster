@@ -354,9 +354,12 @@ try {
   await presence(1, configuredC.revision)
   assert((await api(base)).activationReadiness.blockers.includes('compatible_extension_required'))
   await expectStatus(activate(activation), 409)
-  await presence(2, configuredC.revision - 1)
-  await expectStatus(activate(activation), 409)
   await presence(2, configuredC.revision)
+  assert((await api(base)).activationReadiness.blockers.includes('compatible_extension_required'))
+  await expectStatus(activate(activation), 409)
+  await presence(3, configuredC.revision - 1)
+  await expectStatus(activate(activation), 409)
+  await presence(3, configuredC.revision)
   assert.equal((await api(base)).activationReadiness.ready, true)
   db.prepare("UPDATE publication_jobs SET status='filling' WHERE id=?").run(job)
   await expectStatus(activate(activation), 409)
@@ -536,7 +539,7 @@ try {
   console.log(
     'OK: voluntary release generation, admin and session scope, atomic batch, revision, one-shot delivery and safety pause preservation.',
   )
-  const proof = { protocol: 2, revision: managed.revision }
+  const oldProof = { protocol: 2, revision: managed.revision }
   const prepare = (centralAuthorization) =>
     api('/extension/jobs/' + job + '/prepare', {
       method: 'POST',
@@ -551,19 +554,19 @@ try {
   const blocked = (promise, reason) =>
     assert.rejects(promise, (e) => e.status === 409 && e.body.centralBlock === reason)
   await blocked(prepare(undefined), 'protocol_required')
-  await blocked(prepare({ ...proof, revision: proof.revision - 1 }), 'revision_required')
-  await blocked(prepare({ ...proof, extra: true }), 'revision_required')
+  await blocked(prepare(oldProof), 'protocol_upgrade_required')
+  await blocked(
+    prepare({
+      protocol: 3,
+      revision: managed.revision - 1,
+      commandUid: 'missing_command_0001',
+      reservationToken: '0'.repeat(48),
+    }),
+    'command_invalid',
+  )
   assert.equal(
     db.prepare('SELECT status FROM publication_jobs WHERE id=?').get(job).status,
     'pending',
-  )
-  assert.equal(
-    centralReservationGuard(db, owner.org, b.id, job, proof).reason,
-    'profile_unavailable',
-  )
-  assert.equal(
-    centralReservationGuard(db, owner.org, a.id, job, proof).reason,
-    'profile_unavailable',
   )
   const reviewVehicle = Number(
     db
@@ -579,18 +582,55 @@ try {
       )
       .run(owner.org, reviewVehicle, c.id).lastInsertRowid,
   )
-  await blocked(prepare(proof), 'unresolved_work')
+  const blockedPoll = await api('/extension/commands/poll', {
+    method: 'POST',
+    body: JSON.stringify({
+      accountId: c.id,
+      instanceId: 'managed_fixture_01',
+      protocol: 3,
+      receivedRevision: managed.revision,
+      localPause: 'none',
+      autoRun: true,
+    }),
+  })
+  assert.equal(blockedPoll.decision, 'blocked_unresolved_work')
+  assert.equal(blockedPoll.command, null)
   db.prepare('DELETE FROM publication_jobs WHERE id=?').run(review)
   const queue = await api('/extension/queue?accountId=' + c.id)
   assert.equal(queue.centralPolicy.enforcement, 'managed_guard')
   assert.equal(queue.automation.autoPublish, false)
   assert.equal(queue.automation.autonomousMode, false)
+  const polled = await api('/extension/commands/poll', {
+    method: 'POST',
+    body: JSON.stringify({
+      accountId: c.id,
+      instanceId: 'managed_fixture_01',
+      protocol: 3,
+      receivedRevision: managed.revision,
+      localPause: 'none',
+      autoRun: true,
+    }),
+  })
+  assert.equal(polled.decision, 'dispatched')
+  assert.equal(polled.command.jobId, job)
+  assert.equal(polled.command.mode, 'supervised')
+  assert.equal(polled.command.autoPublish, false)
+  const proof = {
+    protocol: 3,
+    revision: polled.command.policyRevision,
+    commandUid: polled.command.commandUid,
+    reservationToken: polled.command.reservationToken,
+  }
+  assert.equal(centralReservationGuard(db, owner.org, b.id, job, proof).reason, 'command_invalid')
   const prepared = await prepare(proof)
   assert.equal(prepared.automation.autoPublish, false)
   assert.deepEqual(prepared.centralReservation, {
-    protocol: 2,
+    protocol: 3,
+    commandUid: polled.command.commandUid,
     revision: managed.revision,
     mode: 'supervised',
+    autoPublish: false,
+    triggerSource: 'orchestrator',
   })
   assert.equal(
     db.prepare('SELECT status FROM publication_jobs WHERE id=?').get(job).status,
@@ -601,6 +641,9 @@ try {
     tabId: prepared.tabId,
     document: prepared.document,
     documentId: prepared.documentId,
+    commandUid: polled.command.commandUid,
+    instanceId: 'managed_fixture_01',
+    policyRevision: managed.revision,
   }
   for (const action of ['publish-check', 'publish-started']) {
     await blocked(
@@ -622,7 +665,7 @@ try {
     'filling',
   )
   console.log(
-    'OK: managed reservation guard, no legacy fallback, stale revision, unresolved work, supervised payload and publication fencing.',
+    'OK: managed reservation guard, protocol 3 command dispatch, no legacy fallback, stale revision, unresolved work, supervised payload and publication fencing.',
   )
 } finally {
   db.close()

@@ -3,7 +3,19 @@ import type { DatabaseSync } from 'node:sqlite'
 import { randomBytes } from 'node:crypto'
 import { logger } from '../lib/logger.ts'
 import { autonomyProfilePolicy } from '../services/autonomy-policy.ts'
-import { centralManaged, centralReservationGuard } from '../services/autonomy-guard.ts'
+import {
+  centralManaged,
+  centralPublishGuard,
+  centralReservationGuard,
+} from '../services/autonomy-guard.ts'
+import {
+  acknowledgeExecutionCommand,
+  bindCommandDocument,
+  CentralCommandError,
+  completeExecutionCommand,
+  pollExecutionCommand,
+  startExecutionCommand,
+} from '../services/central-orchestrator.ts'
 import {
   recordStagedObservation,
   forgetStagedObservation,
@@ -90,7 +102,16 @@ export function isExtensionRoute(req: IncomingMessage, url: URL) {
     return true
   if (
     req.method === 'POST' &&
-    ['/api/extension/presence', '/api/extension/conflicts/status'].includes(url.pathname)
+    [
+      '/api/extension/presence',
+      '/api/extension/conflicts/status',
+      '/api/extension/commands/poll',
+    ].includes(url.pathname)
+  )
+    return true
+  if (
+    req.method === 'POST' &&
+    /^\/api\/extension\/commands\/[a-zA-Z0-9_-]{12,120}\/(?:ack|start)$/.test(url.pathname)
   )
     return true
   const routes: Record<string, string[]> = {
@@ -134,6 +155,70 @@ export async function handleExtensionRoute(
     imageVariantSecret,
   }: Dependencies,
 ): Promise<void> {
+  if (req.method === 'POST' && url.pathname === '/api/extension/commands/poll') {
+    res.setHeader('Cache-Control', 'no-store')
+    try {
+      const raw = await jsonBody(req, 65536)
+      return send(
+        res,
+        200,
+        pollExecutionCommand(db, auth, raw, {
+          allowedExtensionAccount,
+          jobsIncludeSoldVehicle,
+          publicationDuplicateRisk,
+          recordJobEvent,
+        }),
+      )
+    } catch (error) {
+      if (error instanceof CentralCommandError)
+        return send(res, error.status, {
+          error: error.message,
+          code: error.code,
+          ...(error.extra || {}),
+        })
+      throw error
+    }
+  }
+  const commandAction = url.pathname.match(
+    /^\/api\/extension\/commands\/([a-zA-Z0-9_-]{12,120})\/(ack|start)$/,
+  )
+  if (req.method === 'POST' && commandAction) {
+    res.setHeader('Cache-Control', 'no-store')
+    try {
+      const raw = await jsonBody(req, 16384)
+      if (commandAction[2] === 'ack') {
+        return send(
+          res,
+          200,
+          acknowledgeExecutionCommand(db, auth, commandAction[1], raw, {
+            allowedExtensionAccount,
+          }),
+        )
+      }
+      return send(
+        res,
+        200,
+        startExecutionCommand(db, auth, commandAction[1], raw, {
+          allowedExtensionAccount,
+          jobsIncludeSoldVehicle,
+          publicationDuplicateRisk,
+          recordJobEvent,
+          marketplaceGroups,
+          groupTarget,
+          imageBaseUrl,
+          imageVariantSecret,
+        }),
+      )
+    } catch (error) {
+      if (error instanceof CentralCommandError)
+        return send(res, error.status, {
+          error: error.message,
+          code: error.code,
+          ...(error.extra || {}),
+        })
+      throw error
+    }
+  }
   if (req.method === 'POST' && url.pathname === '/api/extension/conflicts/status') {
     const body = (await jsonBody(req, 4096)) as Record<string, unknown>
     const id = Number(body?.conflictId),
@@ -232,6 +317,7 @@ export async function handleExtensionRoute(
             current.revision,
             body.autonomySync,
             now,
+            { userId: auth.userId, sessionId: auth.sessionId },
           )
         ) {
           recordApplication(
@@ -525,12 +611,57 @@ export async function handleExtensionRoute(
       accountId,
       job.id,
       b.centralAuthorization,
+      { instanceId, sessionId: auth.sessionId },
     )
     if (!preflight.allowed)
       return send(res, 409, {
         error: 'Reserva bloqueada pela política central de autonomia.',
         centralBlock: preflight.reason,
       })
+    if (preflight.managed) {
+      try {
+        const centralAuth = b.centralAuthorization as {
+          commandUid: string
+          reservationToken: string
+          revision: number
+        }
+        return send(
+          res,
+          200,
+          startExecutionCommand(
+            db,
+            auth,
+            centralAuth.commandUid,
+            {
+              accountId,
+              instanceId,
+              tabId,
+              document,
+              reservationToken: centralAuth.reservationToken,
+              policyRevision: centralAuth.revision,
+            },
+            {
+              allowedExtensionAccount,
+              jobsIncludeSoldVehicle,
+              publicationDuplicateRisk,
+              recordJobEvent,
+              marketplaceGroups,
+              groupTarget,
+              imageBaseUrl,
+              imageVariantSecret,
+            },
+          ),
+        )
+      } catch (error) {
+        if (error instanceof CentralCommandError)
+          return send(res, error.status, {
+            error: error.message,
+            code: error.code,
+            ...(error.extra || {}),
+          })
+        throw error
+      }
+    }
     if (jobsIncludeSoldVehicle([job.id], auth.organizationId))
       return send(res, 409, { error: 'Veículos vendidos não podem ser publicados.' })
     if (openResultConflict(db, auth.organizationId, job.id))
@@ -654,6 +785,7 @@ export async function handleExtensionRoute(
         accountId,
         job.id,
         b.centralAuthorization,
+        { instanceId, sessionId: auth.sessionId },
       )
       if (!guard.allowed) {
         db.exec('ROLLBACK')
@@ -822,6 +954,15 @@ export async function handleExtensionRoute(
       Number(b.tabId),
       String(b.document || ''),
     )
+    bindCommandDocument(
+      db,
+      auth.organizationId,
+      Number(bindExecutionDocument[1]),
+      String(b.leaseToken || ''),
+      Number(b.tabId),
+      String(b.document || ''),
+      documentId,
+    )
     return send(res, 200, { ok: true, documentId })
   }
   const publishCheck = url.pathname.match(/^\/api\/extension\/jobs\/(\d+)\/publish-check$/)
@@ -853,10 +994,20 @@ export async function handleExtensionRoute(
       return send(res, 409, {
         error: 'Esta execução não está mais autorizada a publicar nesta aba.',
       })
-    if (centralManaged(db, auth.organizationId))
+    const publishGuard = centralPublishGuard(db, auth.organizationId, job.id, {
+      leaseToken: String(b.leaseToken || ''),
+      tabId: Number(b.tabId),
+      document: String(b.document || ''),
+      documentId: String(b.documentId || ''),
+      ...(typeof b.commandUid === 'string' ? { commandUid: b.commandUid } : {}),
+      ...(typeof b.instanceId === 'string' ? { instanceId: b.instanceId } : {}),
+      ...(typeof b.policyRevision === 'number' ? { policyRevision: b.policyRevision } : {}),
+      sessionId: auth.sessionId,
+    })
+    if (!publishGuard.allowed)
       return send(res, 409, {
-        error: 'Publicação automática bloqueada nesta etapa do controle central.',
-        centralBlock: 'supervised_only',
+        error: 'Publicação automática bloqueada pela política central de autonomia.',
+        centralBlock: publishGuard.reason,
       })
     if (openResultConflict(db, auth.organizationId, job.id))
       return send(res, 409, { error: 'Resultado em conflito; revisão obrigatória.' })
@@ -919,11 +1070,21 @@ export async function handleExtensionRoute(
     }
     db.exec('BEGIN IMMEDIATE')
     try {
-      if (centralManaged(db, auth.organizationId)) {
+      const publishGuard = centralPublishGuard(db, auth.organizationId, job.id, {
+        leaseToken: String(b.leaseToken || ''),
+        tabId: Number(b.tabId),
+        document: String(b.document || ''),
+        documentId: String(b.documentId || ''),
+        ...(typeof b.commandUid === 'string' ? { commandUid: b.commandUid } : {}),
+        ...(typeof b.instanceId === 'string' ? { instanceId: b.instanceId } : {}),
+        ...(typeof b.policyRevision === 'number' ? { policyRevision: b.policyRevision } : {}),
+        sessionId: auth.sessionId,
+      })
+      if (!publishGuard.allowed) {
         db.exec('ROLLBACK')
         return send(res, 409, {
-          error: 'Publicação automática bloqueada nesta etapa do controle central.',
-          centralBlock: 'supervised_only',
+          error: 'Publicação automática bloqueada pela política central de autonomia.',
+          centralBlock: publishGuard.reason,
         })
       }
       if (openResultConflict(db, auth.organizationId, job.id)) {
@@ -1194,6 +1355,14 @@ export async function handleExtensionRoute(
           error,
           publishAttempted: true,
         })
+        completeExecutionCommand(
+          db,
+          auth.organizationId,
+          job.id,
+          incomingLeaseToken,
+          'fenced',
+          'publish_result_unknown',
+        )
         return send(res, 200, {
           ok: true,
           status: 'awaiting_confirmation',
@@ -1289,6 +1458,14 @@ export async function handleExtensionRoute(
           extensionVersion: String(b.extensionVersion || '').slice(0, 30),
           rerouted: nextPriority !== null,
         })
+        completeExecutionCommand(
+          db,
+          auth.organizationId,
+          job.id,
+          incomingLeaseToken,
+          'retry_scheduled',
+          failureCode || 'transient_retry',
+        )
         return send(res, 200, {
           ok: true,
           status: 'pending',
@@ -1311,6 +1488,14 @@ export async function handleExtensionRoute(
         extensionVersion: String(b.extensionVersion || '').slice(0, 30),
         retriesExhausted: retriesUsed >= maxRetries,
       })
+      completeExecutionCommand(
+        db,
+        auth.organizationId,
+        job.id,
+        incomingLeaseToken,
+        'error',
+        failureCode || 'fill_error',
+      )
       void sendCriticalAlert(
         {
           jobId: job.id,
@@ -1470,6 +1655,14 @@ export async function handleExtensionRoute(
             extensionVersion: String(b.extensionVersion || '').slice(0, 30),
           },
         )
+        completeExecutionCommand(
+          db,
+          auth.organizationId,
+          job.id,
+          incomingLeaseToken,
+          'completed',
+          latePublished ? 'late_publish_confirmed' : 'published',
+        )
         db.exec('COMMIT')
       } catch (error) {
         db.exec('ROLLBACK')
@@ -1509,6 +1702,14 @@ export async function handleExtensionRoute(
       flowIssues: report.flowIssues,
       extensionVersion: String(b.extensionVersion || '').slice(0, 30),
     })
+    completeExecutionCommand(
+      db,
+      auth.organizationId,
+      job.id,
+      incomingLeaseToken,
+      'awaiting_confirmation',
+      reviewKind || 'awaiting_confirmation',
+    )
     return send(res, 200, { ok: true, status: 'awaiting_confirmation', reviewKind })
   }
 }

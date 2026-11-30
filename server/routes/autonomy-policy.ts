@@ -9,6 +9,10 @@ import {
   updateAutonomyPolicy,
   requestVoluntaryPauseRelease,
 } from '../services/autonomy-policy.ts'
+import {
+  issueManualExecutionCommand,
+  listCentralOrchestratorHistory,
+} from '../services/central-orchestrator.ts'
 
 type Auth = { userId: number; organizationId: number; sessionId?: string }
 type Dependencies = {
@@ -18,6 +22,12 @@ type Dependencies = {
   isAdmin: (auth: Auth) => boolean
   activeSession: () => boolean
   allowedExtensionAccount: (accountId: number, auth: Auth) => unknown
+  jobsIncludeSoldVehicle: (ids: number[], organizationId: number) => boolean
+  publicationDuplicateRisk: (
+    organizationId: number,
+    vehicleId: number,
+    excludeJobId?: number,
+  ) => (Record<string, unknown> & { message: string }) | null
 }
 
 export async function handleAutonomyPolicyRoute(
@@ -25,12 +35,31 @@ export async function handleAutonomyPolicyRoute(
   res: ServerResponse,
   url: URL,
   auth: Auth,
-  { db, send, jsonBody, isAdmin, activeSession, allowedExtensionAccount }: Dependencies,
+  {
+    db,
+    send,
+    jsonBody,
+    isAdmin,
+    activeSession,
+    allowedExtensionAccount,
+    jobsIncludeSoldVehicle,
+    publicationDuplicateRisk,
+  }: Dependencies,
 ) {
   const path = url.pathname
   const base = '/api/operations/autonomy'
   const extensionPath = '/api/extension/autonomy-policy'
-  if (![base, base + '/audit', base + '/activate', base + '/resume', extensionPath].includes(path))
+  if (
+    ![
+      base,
+      base + '/audit',
+      base + '/activate',
+      base + '/resume',
+      base + '/dispatch',
+      base + '/history',
+      extensionPath,
+    ].includes(path)
+  )
     return false
   res.setHeader('Cache-Control', 'no-store')
   try {
@@ -90,6 +119,48 @@ export async function handleAutonomyPolicyRoute(
           auth.sessionId,
           raw,
           () => activeSession() && isAdmin(auth),
+        ),
+      )
+      return true
+    }
+    if (path === base + '/dispatch') {
+      if (req.method !== 'POST') {
+        send(res, 405, { error: 'Método não permitido.' })
+        return true
+      }
+      const raw = await jsonBody(req, 4096)
+      if (!activeSession()) {
+        send(res, 401, { error: 'Sessão encerrada ou revogada.' })
+        return true
+      }
+      send(
+        res,
+        200,
+        issueManualExecutionCommand(
+          db,
+          auth.organizationId,
+          auth.userId,
+          auth.sessionId,
+          raw,
+          () => activeSession() && isAdmin(auth),
+          { jobsIncludeSoldVehicle, publicationDuplicateRisk },
+        ),
+      )
+      return true
+    }
+    if (path === base + '/history') {
+      if (req.method !== 'GET') {
+        send(res, 405, { error: 'Método não permitido.' })
+        return true
+      }
+      const limit = Number(url.searchParams.get('limit') || 40)
+      send(
+        res,
+        200,
+        listCentralOrchestratorHistory(
+          db,
+          auth.organizationId,
+          Number.isFinite(limit) ? limit : 40,
         ),
       )
       return true

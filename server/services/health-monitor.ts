@@ -11,6 +11,7 @@ import { pruneCommanderMemory } from './commander-memory.ts'
 import { pruneConsumerHistory } from './consumer-history.ts'
 import { runTelegramMonitor } from './telegram-monitor.ts'
 import { runCommanderIncidentDiagnostics } from './commander-incident-diagnostics.ts'
+import { completeExecutionCommand, expireStaleExecutionCommands } from './central-orchestrator.ts'
 
 export interface HealthStatusReport {
   timestamp: string
@@ -29,6 +30,15 @@ export async function runHealthCheck(
 ): Promise<HealthStatusReport> {
   const timestamp = new Date().toISOString()
   let recoveredCount = 0
+
+  if (options.autoRecover) {
+    try {
+      const expired = expireStaleExecutionCommands(db)
+      recoveredCount += expired.expiredCount
+    } catch {
+      // Table may not exist in older upgrade fixtures.
+    }
+  }
 
   // 1. Identificar trabalhos travados em 'filling' com lease expirado além do timeout
   const stuckRows = db
@@ -141,6 +151,15 @@ export async function runHealthCheck(
               }),
             )
             recordOperationalSignal(db, job.organizationId, job.id, 'stalled_publish_ambiguous')
+            if (job.leaseToken)
+              completeExecutionCommand(
+                db,
+                job.organizationId,
+                job.id,
+                job.leaseToken,
+                'fenced',
+                conflictingResult ? 'open_result_conflict' : 'publication_uncertain',
+              )
 
             db.exec('COMMIT')
             recoveredCount++
@@ -245,6 +264,15 @@ export async function runHealthCheck(
               }),
             )
             recordOperationalSignal(db, job.organizationId, job.id, 'stalled_exhausted')
+            if (job.leaseToken)
+              completeExecutionCommand(
+                db,
+                job.organizationId,
+                job.id,
+                job.leaseToken,
+                'error',
+                'stalled_exhausted',
+              )
           } else {
             const updated = db
               .prepare(
@@ -284,6 +312,15 @@ export async function runHealthCheck(
               }),
             )
             recordOperationalSignal(db, job.organizationId, job.id, 'stalled_recovered')
+            if (job.leaseToken)
+              completeExecutionCommand(
+                db,
+                job.organizationId,
+                job.id,
+                job.leaseToken,
+                'retry_scheduled',
+                'stalled_recovered',
+              )
           }
 
           db.exec('COMMIT')

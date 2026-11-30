@@ -1,5 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { consumerRoutingEligible, findBestAccountForVehicle } from '../modules/accounts.ts'
+import {
+  centralAutomationActive,
+  centralManagedIfConfigured,
+  centralProfileEligibleForRouting,
+} from './autonomy-guard.ts'
 import { publicationDuplicateRisk, publicationReadinessIssues } from './publication-policy.ts'
 import { profileCapacity } from './profile-capacity.ts'
 import { publicationReviewKind } from './publication-evidence.ts'
@@ -48,6 +53,7 @@ export function autopilotDiagnostics(db: DatabaseSync, org: number, automatic = 
     recent: number
   }>
   const routingMode = automatic ? 'autopilot_recurring' : 'autopilot_manual'
+  const managed = centralManagedIfConfigured(db, org)
   const profiles = accounts.map((a) => {
     const c = profileCapacity(db, org, a.id)
     const reasons: Reason[] = []
@@ -58,20 +64,30 @@ export function autopilotDiagnostics(db: DatabaseSync, org: number, automatic = 
     if (!a.recent)
       reasons.push({ code: 'profile_stale', message: 'Sem comunicação nos últimos cinco minutos.' })
     const consumer = consumerState(db, org, a.id)
-    if (!consumerRoutingEligible(consumer.state, routingMode))
-      reasons.push({
-        code: consumer.state === 'paused' ? 'consumer_paused' : 'consumer_unknown',
-        message:
-          consumer.state === 'paused'
-            ? 'Consumo pausado na extensão.'
-            : 'Aguardando confirmação recente de consumo ativo.',
-      })
-    const operationalBlock = consumerOperationalBlock(db, org, a.id)
-    if (operationalBlock)
-      reasons.push({
-        code: 'consumer_operational_block',
-        message: 'Último diagnóstico do consumidor indica falha operacional: ' + operationalBlock,
-      })
+    if (managed) {
+      const central = centralProfileEligibleForRouting(db, org, a.id)
+      if (!central.eligible) {
+        reasons.push({
+          code: `central_${central.reason}`,
+          message: `Bloqueado pela Central de Autonomia (${central.reason}).`,
+        })
+      }
+    } else {
+      if (!consumerRoutingEligible(consumer.state, routingMode))
+        reasons.push({
+          code: consumer.state === 'paused' ? 'consumer_paused' : 'consumer_unknown',
+          message:
+            consumer.state === 'paused'
+              ? 'Consumo pausado na extensão.'
+              : 'Aguardando confirmação recente de consumo ativo.',
+        })
+      const operationalBlock = consumerOperationalBlock(db, org, a.id)
+      if (operationalBlock)
+        reasons.push({
+          code: 'consumer_operational_block',
+          message: 'Último diagnóstico do consumidor indica falha operacional: ' + operationalBlock,
+        })
+    }
     if (c.queuedToday >= c.dailyLimit)
       reasons.push({
         code: 'queue_daily_limit',
@@ -167,7 +183,7 @@ export function autopilotDiagnostics(db: DatabaseSync, org: number, automatic = 
       .length,
     vehicles,
     profiles,
-    recurringEnabled: Boolean(settings?.enabled),
+    recurringEnabled: managed ? centralAutomationActive(db, org) : Boolean(settings?.enabled),
     nextRunAt: state?.nextRunAt ?? null,
     lastStatus: state?.lastStatus ?? null,
     lastJobsCreated: state?.lastJobsCreated ?? null,

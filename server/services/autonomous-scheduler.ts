@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { runAutopilotPipeline } from './ai-agent.ts'
+import { expireStaleExecutionCommands } from './central-orchestrator.ts'
 import { logger } from '../lib/logger.ts'
 
 // Keep AI provider/network pressure bounded while allowing independent tenants to progress.
@@ -29,27 +30,79 @@ export function createAutonomousScheduler(
     running = true
     const sweepGeneration = generation
     try {
-      const organizations = db
-        .prepare(
-          `SELECT s.organization_id id FROM organization_settings s
-        LEFT JOIN autopilot_state a ON a.organization_id=s.organization_id
-        WHERE s.autopilot_enabled=1 AND (a.next_run_at IS NULL OR datetime(a.next_run_at)<=CURRENT_TIMESTAMP)
-        AND (a.lease_expires_at IS NULL OR datetime(a.lease_expires_at)<=CURRENT_TIMESTAMP)
-        ORDER BY COALESCE(a.next_run_at,'') ASC,s.organization_id`,
-        )
-        .all() as Array<{ id: number }>
+      const hasAutonomyTables = Boolean(
+        db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='autonomy_policies'")
+          .get(),
+      )
+      try {
+        expireStaleExecutionCommands(db)
+      } catch (error) {
+        logger.warn('AutonomousScheduler', 'Falha ao expirar comandos centrais vencidos', { error })
+      }
+      const organizations = (
+        hasAutonomyTables
+          ? db
+              .prepare(
+                `SELECT s.organization_id id FROM organization_settings s
+              LEFT JOIN autopilot_state a ON a.organization_id=s.organization_id
+              LEFT JOIN autonomy_policies ap ON ap.organization_id=s.organization_id
+              WHERE (
+                (COALESCE(ap.central_managed,0)=0 AND s.autopilot_enabled=1)
+                OR (ap.central_managed=1 AND ap.enabled=1 AND EXISTS (
+                  SELECT 1 FROM autonomy_profile_policies app
+                  JOIN social_accounts sa ON sa.id=app.account_id AND sa.organization_id=app.organization_id
+                    AND sa.user_id=app.owner_user_id AND sa.browser_profile=app.browser_profile
+                  WHERE app.organization_id=s.organization_id AND app.mode IN ('supervised','full')
+                    AND sa.platform='facebook' AND COALESCE(sa.automation_paused,0)=0
+                ))
+              )
+              AND (a.next_run_at IS NULL OR datetime(a.next_run_at)<=CURRENT_TIMESTAMP)
+              AND (a.lease_expires_at IS NULL OR datetime(a.lease_expires_at)<=CURRENT_TIMESTAMP)
+              ORDER BY COALESCE(a.next_run_at,'') ASC,s.organization_id`,
+              )
+              .all()
+          : db
+              .prepare(
+                `SELECT s.organization_id id FROM organization_settings s
+              LEFT JOIN autopilot_state a ON a.organization_id=s.organization_id
+              WHERE s.autopilot_enabled=1
+              AND (a.next_run_at IS NULL OR datetime(a.next_run_at)<=CURRENT_TIMESTAMP)
+              AND (a.lease_expires_at IS NULL OR datetime(a.lease_expires_at)<=CURRENT_TIMESTAMP)
+              ORDER BY COALESCE(a.next_run_at,'') ASC,s.organization_id`,
+              )
+              .all()
+      ) as Array<{ id: number }>
       // Fixed-size pool: a slow AI request in one tenant must not stall all others.
       // No whole-pipeline automatic retry here: a failed run might already have created jobs.
       // A queued tenant may be disabled, rescheduled or claimed by another
       // process while waiting behind a slow tenant. The coordinator still
       // owns the final transactional claim; this is an early revalidation.
-      const due = db.prepare(
-        `SELECT 1 FROM organization_settings s
-        LEFT JOIN autopilot_state a ON a.organization_id=s.organization_id
-        WHERE s.organization_id=? AND s.autopilot_enabled=1
-        AND (a.next_run_at IS NULL OR datetime(a.next_run_at)<=CURRENT_TIMESTAMP)
-        AND (a.lease_expires_at IS NULL OR datetime(a.lease_expires_at)<=CURRENT_TIMESTAMP)`,
-      )
+      const due = hasAutonomyTables
+        ? db.prepare(
+            `SELECT 1 FROM organization_settings s
+            LEFT JOIN autopilot_state a ON a.organization_id=s.organization_id
+            LEFT JOIN autonomy_policies ap ON ap.organization_id=s.organization_id
+            WHERE s.organization_id=? AND (
+              (COALESCE(ap.central_managed,0)=0 AND s.autopilot_enabled=1)
+              OR (ap.central_managed=1 AND ap.enabled=1 AND EXISTS (
+                SELECT 1 FROM autonomy_profile_policies app
+                JOIN social_accounts sa ON sa.id=app.account_id AND sa.organization_id=app.organization_id
+                  AND sa.user_id=app.owner_user_id AND sa.browser_profile=app.browser_profile
+                WHERE app.organization_id=s.organization_id AND app.mode IN ('supervised','full')
+                  AND sa.platform='facebook' AND COALESCE(sa.automation_paused,0)=0
+              ))
+            )
+            AND (a.next_run_at IS NULL OR datetime(a.next_run_at)<=CURRENT_TIMESTAMP)
+            AND (a.lease_expires_at IS NULL OR datetime(a.lease_expires_at)<=CURRENT_TIMESTAMP)`,
+          )
+        : db.prepare(
+            `SELECT 1 FROM organization_settings s
+            LEFT JOIN autopilot_state a ON a.organization_id=s.organization_id
+            WHERE s.organization_id=? AND s.autopilot_enabled=1
+            AND (a.next_run_at IS NULL OR datetime(a.next_run_at)<=CURRENT_TIMESTAMP)
+            AND (a.lease_expires_at IS NULL OR datetime(a.lease_expires_at)<=CURRENT_TIMESTAMP)`,
+          )
       let nextIndex = 0
       const work = async () => {
         while (!stopped && sweepGeneration === generation) {
