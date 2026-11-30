@@ -21,12 +21,47 @@ import { findBestAccountForVehicle } from '../server/services/session-manager.ts
 import { recordConsumerState } from '../server/services/execution-diagnostics.ts'
 import { runHealthCheck } from '../server/services/health-monitor.ts'
 import { parseVehicleRawText } from '../server/services/ai-agent.ts'
-import { isRetryableExtensionFailureCode } from '../server/services/publication-policy.ts'
+import {
+  classifyExtensionFailure,
+  isRetryableExtensionFailureCode,
+} from '../server/services/publication-policy.ts'
 import { jpegBase64 } from './helpers/images.mjs'
 
 console.log('--- Iniciando Testes Unitários de Algoritmos Autônomos ---')
-assert.equal(isRetryableExtensionFailureCode('marketplace_form_timeout'), true)
-assert.equal(isRetryableExtensionFailureCode('unknown'), false)
+for (const transientCode of [
+  'api_temporarily_unavailable',
+  'browser_closed',
+  'extension_offline',
+  'form_unavailable',
+  'marketplace_form_timeout',
+  'marketplace_navigation_timeout',
+  'proven_transient_failure',
+]) {
+  const c = classifyExtensionFailure(transientCode)
+  assert.equal(c.retryable, true, `Transient code must be retryable: ${transientCode}`)
+  assert.equal(c.category, 'transient')
+  assert.equal(isRetryableExtensionFailureCode(transientCode), true)
+}
+for (const nonRetryable of [
+  ['credential_revoked', 'authentication'],
+  ['facebook_auth_required', 'authentication'],
+  ['facebook_checkpoint_required', 'authentication'],
+  ['operator_pause', 'pause'],
+  ['maintenance_pause', 'pause'],
+  ['emergency_pause', 'pause'],
+  ['selector_layout_drift', 'safety'],
+  ['photo_identity_unverified', 'safety'],
+  ['publish_outcome_unknown', 'safety'],
+  ['result_conflict', 'conflict'],
+  ['vehicle_data_invalid', 'validation'],
+  ['unknown', 'unknown'],
+]) {
+  const [code, expectedCategory] = nonRetryable
+  const c = classifyExtensionFailure(code)
+  assert.equal(c.retryable, false, `Non-transient code must never auto-retry: ${code}`)
+  assert.equal(c.category, expectedCategory)
+  assert.equal(isRetryableExtensionFailureCode(code), false)
+}
 console.log('✓ Somente falhas explicitamente transitórias entram na política de retry.')
 
 // Health-monitor alerts use the configuration of the affected organization.

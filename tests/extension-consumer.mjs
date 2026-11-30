@@ -211,12 +211,93 @@ async function runConsumer(queue, network = {}, settings = {}) {
         }),
       }
     }
-    if (String(url).includes('/publish-check')) {
+    if (String(url).includes('/extension/commands/poll')) {
+      const body = JSON.parse(options.body)
+      network.onPoll?.(stored, body)
+      if (network.pollOffline || network.queueOffline) throw new Error('offline')
+      if (network.pollStatus && network.pollStatus !== 200) {
+        return {
+          ok: false,
+          status: network.pollStatus,
+          json: async () => ({ error: 'unavailable' }),
+        }
+      }
+      const payload =
+        typeof network.pollResponse === 'function'
+          ? network.pollResponse(body)
+          : network.pollResponse || queue
+      return { ok: true, status: 200, json: async () => payload }
+    }
+    if (String(url).match(/\/extension\/commands\/[^/]+\/ack$/)) {
+      const body = JSON.parse(options.body)
+      network.onAck?.(stored, body)
+      if (network.ackStatus && network.ackStatus !== 200) {
+        return {
+          ok: false,
+          status: network.ackStatus,
+          json: async () => ({ error: 'ack rejected' }),
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          deliveryState: body.status === 'accepted' ? 'acknowledged' : 'rejected',
+        }),
+      }
+    }
+    if (String(url).match(/\/extension\/commands\/[^/]+\/start$/)) {
+      const body = JSON.parse(options.body)
+      network.onStart?.(stored, body)
+      if (network.startStatus === 409) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ error: 'Política alterada', centralBlock: 'revision_required' }),
+        }
+      }
+      const mode = network.startMode || 'supervised'
+      const expectedAutoPublish = mode === 'full'
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          jobId: network.startJobId || 22,
+          accountId: body.accountId,
+          commandUid: url.split('/commands/')[1].split('/start')[0],
+          leaseToken: body.reservationToken,
+          tabId: body.tabId,
+          document: body.document,
+          documentId: 'document-22',
+          automation: {
+            autoPublish:
+              network.unsafeManagedResponse === true ? !expectedAutoPublish : expectedAutoPublish,
+          },
+          ...(network.missingManagedReservation
+            ? {}
+            : {
+                centralReservation: {
+                  protocol: 3,
+                  commandUid: url.split('/commands/')[1].split('/start')[0],
+                  revision: body.policyRevision,
+                  mode,
+                  autoPublish:
+                    network.unsafeManagedResponse === true
+                      ? !expectedAutoPublish
+                      : expectedAutoPublish,
+                  triggerSource: mode === 'manual' ? 'manual_operator' : 'orchestrator',
+                },
+              }),
+        }),
+      }
+    }
+    if (String(url).includes('/publish-check') || String(url).includes('/publish-started')) {
       const status = network.publishStatus || 200
       return {
         ok: status === 200,
         status,
-        json: async () => ({ error: 'Publicação não autorizada' }),
+        json: async () => (status === 200 ? { ok: true } : { error: 'Publicação não autorizada' }),
       }
     }
     throw new Error(`Unexpected request ${url}`)
@@ -799,72 +880,241 @@ console.log('✓ Fechamento de aba preserva evidências e resultados; alarme ún
   assert.equal(result.stored.autoRunManuallyPaused, true)
 }
 
-// Managed mode never derives execution consent from the legacy local toggle.
-const managedQueue = (enabled = true, overrides = {}) => ({
-  centralPolicy: {
-    schemaVersion: 1,
-    enforcement: 'managed_guard',
-    revision: 12,
-    enabled,
-    profile: { accountId: 4, desiredMode: 'supervised', desiredAutomaticConsumption: enabled },
+// Managed mode (Protocol 3): server orchestrator selects jobs; extension is a subordinate executor.
+const managedPolicy = (enabled = true, mode = 'supervised', revision = 12, accountId = 4) => ({
+  schemaVersion: 1,
+  enforcement: 'managed_guard',
+  revision,
+  enabled,
+  profile: {
+    accountId,
+    desiredMode: mode,
+    desiredAutomaticConsumption: enabled && ['supervised', 'full'].includes(mode),
   },
-  automation: { autoPublish: false, autonomousMode: false },
-  jobs: [{ jobId: 22, jobStatus: 'pending', locked: false, publishUncertain: false }],
+})
+const managedCommand = (overrides = {}) => ({
+  protocol: 3,
+  commandId: 101,
+  commandUid: 'cmd_central_000001',
+  organizationId: 1,
+  accountId: 4,
+  jobId: 22,
+  instanceId: 'managed_worker_01',
+  policyRevision: 12,
+  mode: 'supervised',
+  autoPublish: false,
+  triggerSource: 'orchestrator',
+  reservationToken: '0123456789abcdef0123456789abcdef0123456789abcdef',
+  expiresAt: new Date(Date.now() + 120000).toISOString(),
+  deliveryState: 'delivered',
+  ackState: 'pending',
+  deliveryAttempts: 1,
+  tabId: null,
+  document: '',
+  documentId: '',
   ...overrides,
 })
-const managedSettings = { autoRun: false, instanceId: 'managed_worker_01', sync: true }
+const managedPoll = (enabled = true, mode = 'supervised', command = undefined, overrides = {}) => ({
+  managed: true,
+  protocol: 3,
+  centralPolicy: managedPolicy(enabled, mode, overrides.revision ?? 12),
+  decision: command ? 'dispatched' : enabled ? 'queue_empty' : 'blocked_policy',
+  reason: command ? 'Comando emitido' : 'Sem comando',
+  command:
+    command === undefined
+      ? enabled
+        ? managedCommand({ mode, autoPublish: mode === 'full' })
+        : null
+      : command,
+  ...overrides,
+})
+const managedSettings = {
+  autoRun: false,
+  instanceId: 'managed_worker_01',
+  centralManagedSeen: true,
+  sync: true,
+}
+const pollRequests = (result) =>
+  result.requests.filter((r) => r.url.includes('/extension/commands/poll'))
+const ackRequests = (result) =>
+  result.requests.filter((r) => /\/extension\/commands\/[^/]+\/ack$/.test(r.url))
+const startRequests = (result) =>
+  result.requests.filter((r) => /\/extension\/commands\/[^/]+\/start$/.test(r.url))
+const legacyQueueRequests = (result) =>
+  result.requests.filter((r) => r.url.includes('/extension/queue'))
 const prepareRequests = (result) => result.requests.filter((r) => r.url.includes('/prepare'))
+
+// 1. Supervised mode via Protocol 3: poll -> ack(accepted) -> start, ZERO /extension/queue or /prepare calls!
 {
-  const result = await runConsumer(managedQueue(), {}, managedSettings)
+  const result = await runConsumer(
+    {},
+    { pollResponse: managedPoll(true, 'supervised'), startMode: 'supervised' },
+    managedSettings,
+  )
   assert.equal(result.stored.centralManagedSeen, true)
   assert.equal(result.stored.autoRun, true)
+  assert.equal(
+    legacyQueueRequests(result).length,
+    0,
+    'Managed mode must never poll /extension/queue',
+  )
+  assert.equal(prepareRequests(result).length, 0, 'Managed mode must never call legacy /prepare')
+  assert.equal(pollRequests(result).length, 1)
+  assert.equal(ackRequests(result).length, 1)
+  assert.equal(JSON.parse(ackRequests(result)[0].options.body).status, 'accepted')
+  assert.equal(startRequests(result).length, 1)
   assert.equal(result.createdTabs.length, 1)
-  assert.deepEqual(JSON.parse(prepareRequests(result)[0].options.body).centralAuthorization, {
-    protocol: 2,
-    revision: 12,
-  })
+  assert.equal(result.stored.pendingJob.centralReservation.protocol, 3)
+  assert.equal(result.stored.pendingJob.centralReservation.mode, 'supervised')
   assert.equal(result.stored.pendingJob.automation.autoPublish, false)
+  // Local popup self-launch is blocked in managed mode.
+  const localLaunch = await new Promise((resolve) =>
+    result.listeners.message(
+      {
+        type: 'AUTOFLOW_START_MANUAL_JOB',
+        jobId: 22,
+        accountId: 4,
+        instanceId: 'managed_worker_01',
+      },
+      {},
+      resolve,
+    ),
+  )
+  assert.equal(localLaunch.ok, false)
+  assert.match(localLaunch.error, /Central de Autonomia/)
 }
+
+// 2. Full mode via Protocol 3: autoPublish=true + forwards commandUid, instanceId & policyRevision on publish-check/publish-started!
 {
-  const queue = managedQueue(false)
-  const result = await runConsumer(queue, {}, managedSettings)
+  const fullCmd = managedCommand({
+    commandUid: 'cmd_central_full_01',
+    mode: 'full',
+    autoPublish: true,
+  })
+  const result = await runConsumer(
+    {},
+    {
+      pollResponse: managedPoll(true, 'full', fullCmd),
+      startMode: 'full',
+      publishStatus: 200,
+    },
+    managedSettings,
+  )
+  assert.equal(startRequests(result).length, 1)
+  assert.equal(result.stored.pendingJob.centralReservation.mode, 'full')
+  assert.equal(result.stored.pendingJob.centralReservation.autoPublish, true)
+  assert.equal(result.stored.pendingJob.automation.autoPublish, true)
+  const sender = {
+    tab: { id: 1 },
+    frameId: 0,
+    url: 'https://www.facebook.com/marketplace/create/vehicle',
+    documentId: 'document-22',
+  }
+  const check = await new Promise((resolve) =>
+    result.listeners.message(
+      { type: 'AUTOFLOW_PUBLISH_CHECK', jobId: 22, documentId: 'document-22' },
+      sender,
+      resolve,
+    ),
+  )
+  assert.equal(check.ok, true)
+  const checkReq = result.requests.find((r) => r.url.includes('/publish-check'))
+  const checkBody = JSON.parse(checkReq.options.body)
+  assert.equal(checkBody.commandUid, 'cmd_central_full_01')
+  assert.equal(checkBody.instanceId, 'managed_worker_01')
+  assert.equal(checkBody.policyRevision, 12)
+
+  const started = await new Promise((resolve) =>
+    result.listeners.message(
+      {
+        type: 'AUTOFLOW_PUBLISH_STARTED',
+        jobId: 22,
+        document: '/marketplace/create/vehicle',
+        documentId: 'document-22',
+        report: { filledCount: 15 },
+      },
+      sender,
+      resolve,
+    ),
+  )
+  assert.equal(started.ok, true)
+  const startedReq = result.requests.find((r) => r.url.includes('/publish-started'))
+  const startedBody = JSON.parse(startedReq.options.body)
+  assert.equal(startedBody.commandUid, 'cmd_central_full_01')
+  assert.equal(startedBody.instanceId, 'managed_worker_01')
+  assert.equal(startedBody.policyRevision, 12)
+}
+
+// 3. Manual mode: waiting without command keeps autoRun=false; explicit operator command executes with autoPublish=false!
+{
+  const waiting = await runConsumer(
+    {},
+    { pollResponse: managedPoll(true, 'manual', null) },
+    managedSettings,
+  )
+  assert.equal(waiting.stored.autoRun, false)
+  assert.equal(waiting.createdTabs.length, 0)
+  assert.equal(startRequests(waiting).length, 0)
+
+  const manualCmd = managedCommand({
+    commandUid: 'cmd_central_man_01',
+    mode: 'manual',
+    autoPublish: false,
+    triggerSource: 'manual_operator',
+  })
+  const manualRun = await runConsumer(
+    {},
+    { pollResponse: managedPoll(true, 'manual', manualCmd), startMode: 'manual' },
+    managedSettings,
+  )
+  assert.equal(manualRun.stored.autoRun, false)
+  assert.equal(ackRequests(manualRun).length, 1)
+  assert.equal(startRequests(manualRun).length, 1)
+  assert.equal(manualRun.stored.pendingJob.centralReservation.mode, 'manual')
+  assert.equal(manualRun.stored.pendingJob.automation.autoPublish, false)
+}
+
+// 4. Central enable resumes without local popup click when transitioning from disabled -> enabled.
+{
+  let pollState = managedPoll(false, 'supervised', null)
+  const result = await runConsumer(
+    {},
+    { pollResponse: () => pollState, startMode: 'supervised' },
+    managedSettings,
+  )
   assert.equal(result.stored.autoRun, false)
   assert.equal(result.createdTabs.length, 0)
-  Object.assign(queue, managedQueue())
+  pollState = managedPoll(true, 'supervised')
   result.listeners.alarm({ name: 'autoflow-heartbeat' })
   for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve))
-  assert.equal(
-    prepareRequests(result).length,
-    1,
-    'Central enable should resume without local click',
-  )
+  assert.equal(startRequests(result).length, 1, 'Central enable should resume without local click')
 }
-for (const queue of [
-  managedQueue(false),
-  managedQueue(true, { automation: { autoPublish: true, autonomousMode: false } }),
-  managedQueue(true, {
-    centralPolicy: {
-      ...managedQueue().centralPolicy,
-      profile: { accountId: 99, desiredMode: 'supervised', desiredAutomaticConsumption: true },
-    },
-  }),
-  managedQueue(true, {
-    jobs: [{ jobId: 21, jobStatus: 'awaiting_confirmation' }, ...managedQueue().jobs],
-  }),
-  managedQueue(true, {
-    jobs: [{ jobId: 21, jobStatus: 'pending', publishUncertain: true }, ...managedQueue().jobs],
-  }),
-  { automation: { autonomousMode: true }, jobs: managedQueue().jobs },
+
+// 5. Tampered / expired / foreign / downgraded poll payloads are rejected without opening tabs.
+for (const invalidPoll of [
+  managedPoll(false, 'supervised', managedCommand()),
+  managedPoll(true, 'supervised', managedCommand({ autoPublish: true })),
+  managedPoll(true, 'supervised', managedCommand({ accountId: 99 })),
+  managedPoll(true, 'supervised', managedCommand({ instanceId: 'foreign_worker_99' })),
+  managedPoll(true, 'supervised', managedCommand({ policyRevision: 999 })),
+  managedPoll(
+    true,
+    'supervised',
+    managedCommand({ expiresAt: new Date(Date.now() - 5000).toISOString() }),
+  ),
+  { managed: false, protocol: 3, command: managedCommand() },
 ]) {
   const result = await runConsumer(
-    queue,
     {},
-    { ...managedSettings, centralManagedSeen: true, autoRun: true },
+    { pollResponse: invalidPoll },
+    { ...managedSettings, autoRun: true },
   )
   assert.equal(result.createdTabs.length, 0)
-  assert.equal(prepareRequests(result).length, 0)
+  assert.equal(startRequests(result).length, 0)
   assert.equal(result.stored.autoRun, false)
 }
+
+// 6. Local pauses always take precedence over central dispatch.
 for (const code of [
   'operator_pause',
   'maintenance_pause',
@@ -873,97 +1123,150 @@ for (const code of [
   'authentication_required',
   'facebook_not_ready',
   'dispatch_failed',
+  'emergency_pause',
 ]) {
   const result = await runConsumer(
-    managedQueue(),
-    { stagedPolicy: managedQueue().centralPolicy },
+    {},
+    { pollResponse: managedPoll(true, 'full'), stagedPolicy: managedPolicy(true, 'full') },
     {
       ...managedSettings,
-      centralManagedSeen: true,
       autoRunManuallyPaused: true,
       localPauseReason: { accountId: 4, code },
     },
   )
   assert.equal(result.createdTabs.length, 0)
+  assert.equal(startRequests(result).length, 0)
   assert.equal(result.stored.autoRunManuallyPaused, true)
 }
+
+// 7. Unresolved local result blocks command execution and sends ack(rejected).
 {
   const result = await runConsumer(
-    managedQueue(),
     {},
+    { pollResponse: managedPoll(true, 'supervised') },
     {
       ...managedSettings,
-      centralManagedSeen: true,
       pendingResults: { '21:old': { jobId: 21, rejectedAt: 1 } },
     },
   )
-  assert.equal(prepareRequests(result).length, 0)
+  assert.equal(startRequests(result).length, 0)
+  assert.equal(result.createdTabs.length, 0)
+  assert.equal(JSON.parse(ackRequests(result)[0].options.body).status, 'rejected')
 }
+
+// 8. Facebook not ready sends ack(rejected, facebook_not_ready), keeps tab open, pauses locally.
 {
-  const result = await runConsumer(managedQueue(), { prepareStatus: 409 }, managedSettings)
-  assert.equal(prepareRequests(result).length, 1)
-  assert.equal(result.stored.pendingJob, undefined)
+  const result = await runConsumer(
+    {},
+    {
+      pollResponse: managedPoll(true, 'supervised'),
+      marketplaceReady: false,
+      marketplaceBlocked: true,
+    },
+    managedSettings,
+  )
+  assert.equal(result.createdTabs.length, 1)
+  assert.equal(startRequests(result).length, 0)
+  assert.equal(result.stored.localPauseReason.code, 'facebook_not_ready')
+  const lastAck = JSON.parse(ackRequests(result).at(-1).options.body)
+  assert.equal(lastAck.status, 'rejected')
+  assert.equal(lastAck.reason, 'facebook_not_ready')
 }
+
+// 9. Start 409 rejection leaves pendingJob unset; tampered start response or pause mid-start preserves pendingJob & pauses!
 {
-  const result = await runConsumer(managedQueue(), { unsafeManagedResponse: true }, managedSettings)
-  assert.equal(result.stored.pendingJob.jobId, 22)
-  assert.equal(result.stored.autoRun, false)
-  assert.equal(result.stored.autoRunManuallyPaused, true)
+  const rejected = await runConsumer(
+    {},
+    { pollResponse: managedPoll(true, 'supervised'), startStatus: 409 },
+    managedSettings,
+  )
+  assert.equal(startRequests(rejected).length, 1)
+  assert.equal(rejected.stored.pendingJob, undefined)
+
+  const tampered = await runConsumer(
+    {},
+    {
+      pollResponse: managedPoll(true, 'supervised'),
+      startMode: 'supervised',
+      unsafeManagedResponse: true,
+    },
+    managedSettings,
+  )
+  assert.equal(tampered.stored.pendingJob.jobId, 22)
+  assert.equal(tampered.stored.autoRun, false)
+  assert.equal(tampered.stored.autoRunManuallyPaused, true)
+
   const missing = await runConsumer(
-    managedQueue(),
-    { missingManagedReservation: true },
+    {},
+    {
+      pollResponse: managedPoll(true, 'supervised'),
+      startMode: 'supervised',
+      missingManagedReservation: true,
+    },
     managedSettings,
   )
   assert.equal(missing.stored.pendingJob.jobId, 22)
   assert.equal(missing.stored.autoRun, false)
   assert.equal(missing.stored.autoRunManuallyPaused, true)
-}
-{
-  const result = await runConsumer(
-    managedQueue(),
+
+  const pausedMidStart = await runConsumer(
+    {},
     {
-      onPrepare: (stored) => {
+      pollResponse: managedPoll(true, 'supervised'),
+      startMode: 'supervised',
+      onStart: (stored) => {
         stored.autoRunManuallyPaused = true
       },
     },
     managedSettings,
   )
-  assert.equal(result.stored.pendingJob.jobId, 22)
-  assert.equal(result.stored.autoRun, false)
-  assert.equal(result.stored.autoRunManuallyPaused, true)
+  assert.equal(pausedMidStart.stored.pendingJob.jobId, 22)
+  assert.equal(pausedMidStart.stored.autoRun, false)
+  assert.equal(pausedMidStart.stored.autoRunManuallyPaused, true)
 }
+
+// 10. Temporary outage stops consumption without permanent pause; reconnect fetches fresh command.
 {
-  const network = { queueOffline: true }
-  const result = await runConsumer(managedQueue(), network, {
-    ...managedSettings,
-    centralManagedSeen: true,
-  })
-  assert.equal(prepareRequests(result).length, 0)
-  network.queueOffline = false
+  const network = {
+    pollOffline: true,
+    pollResponse: managedPoll(true, 'supervised'),
+    startMode: 'supervised',
+  }
+  const result = await runConsumer({}, network, managedSettings)
+  assert.equal(startRequests(result).length, 0)
+  assert.equal(result.stored.autoRunManuallyPaused, false)
+  network.pollOffline = false
   result.listeners.alarm({ name: 'autoflow-heartbeat' })
   for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve))
-  assert.equal(prepareRequests(result).length, 1, 'Reconnect must fetch fresh authorization')
+  assert.equal(startRequests(result).length, 1, 'Reconnect must fetch fresh central command')
 }
+
+// 11. Staged observation advertises protocol 3 before cutover without dispatching.
 {
-  const policy = { ...managedQueue(false).centralPolicy, enforcement: 'staged_only' }
+  const policy = { ...managedPolicy(false, 'supervised', 12), enforcement: 'staged_only' }
   const result = await runConsumer(
     { jobs: [] },
     { stagedPolicy: policy },
-    { ...managedSettings, autoRunManuallyPaused: true },
+    { ...managedSettings, centralManagedSeen: false, autoRunManuallyPaused: true },
   )
   result.listeners.startup()
   for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve))
   const receipts = result.requests
     .filter((r) => r.url.includes('/extension/presence'))
     .map((r) => JSON.parse(r.options.body).autonomySync)
-  assert(receipts.some((r) => r?.protocol === 2 && r.receivedRevision === 12))
+  assert(receipts.some((r) => r?.protocol === 3 && r.receivedRevision === 12))
   assert.equal(result.stored.autoRunManuallyPaused, true)
   assert.equal(result.createdTabs.length, 0)
 }
+
+// 12. Application reports reflect live policy, stop, offline invalidation and reconnection.
 {
-  const queue = managedQueue(true, { jobs: [] })
-  const network = { stagedPolicy: queue.centralPolicy }
-  const result = await runConsumer(queue, network, managedSettings)
+  let pollState = managedPoll(true, 'supervised', null)
+  const network = {
+    pollResponse: () => pollState,
+    stagedPolicy: pollState.centralPolicy,
+  }
+  const result = await runConsumer({}, network, managedSettings)
   const reports = () =>
     result.requests
       .filter((r) => r.url.includes('/extension/presence'))
@@ -978,18 +1281,17 @@ for (const code of [
       (r) => r.autonomyApplication?.revision === 12 && r.autonomyApplication.running === true,
     ),
   )
-  Object.assign(queue, managedQueue(false, { jobs: [] }))
-  queue.centralPolicy.revision = 13
-  network.stagedPolicy = queue.centralPolicy
+  pollState = managedPoll(false, 'supervised', null, { revision: 13 })
+  network.stagedPolicy = pollState.centralPolicy
   await tick()
   assert.equal(result.stored.autoRun, false)
   assert.equal(reports().at(-1).autonomyApplication.revision, 13)
   assert.equal(reports().at(-1).autonomyApplication.running, false)
-  network.queueOffline = true
+  network.pollOffline = true
   await tick()
   assert.equal(reports().at(-1).autonomyApplication, undefined)
   assert.equal(result.stored.autoRunManuallyPaused, false)
-  network.queueOffline = false
+  network.pollOffline = false
   await tick()
   assert.equal(reports().at(-1).autonomyApplication.revision, 13)
   assert.equal(result.createdTabs.length, 0)
@@ -997,18 +1299,17 @@ for (const code of [
     '✓ Application reports reflect current policy, stop, offline invalidation and reconnection.',
   )
 }
-// An administrative release is a generation-specific marker. It must not
-// clear safety flags, override a later emergency, or act as a queue grant.
+
+// 13. Administrative voluntary pause release preserves safety flags and emergency pause isolation.
 {
   const pauseId = 'voluntary_pause_001',
     instanceId = managedSettings.instanceId
   const settings = {
     ...managedSettings,
-    centralManagedSeen: true,
     autoRunManuallyPaused: true,
     localPauseReason: { accountId: 4, code: 'operator_pause', pauseId },
   }
-  const queue = managedQueue(true, { jobs: [] })
+  const poll = managedPoll(true, 'supervised', null)
   const command = {
     accountId: 4,
     instanceId,
@@ -1020,8 +1321,12 @@ for (const code of [
     result.listeners.alarm({ name: 'autoflow-heartbeat' })
     for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve))
   }
-  const network = { stagedPolicy: queue.centralPolicy, autonomyRelease: command }
-  const result = await runConsumer(queue, network, settings)
+  const network = {
+    pollResponse: poll,
+    stagedPolicy: poll.centralPolicy,
+    autonomyRelease: command,
+  }
+  const result = await runConsumer({}, network, settings)
   await tick(result)
   await tick(result)
   assert.equal(result.stored.releasedVoluntaryPause.pauseId, pauseId)
@@ -1044,8 +1349,8 @@ for (const code of [
     { ...command, accountId: 99 },
   ]) {
     const blocked = await runConsumer(
-      queue,
-      { stagedPolicy: queue.centralPolicy, autonomyRelease: invalid },
+      {},
+      { pollResponse: poll, stagedPolicy: poll.centralPolicy, autonomyRelease: invalid },
       settings,
     )
     await tick(blocked)
@@ -1053,14 +1358,14 @@ for (const code of [
     assert.equal(blocked.stored.releasedVoluntaryPause, undefined)
     assert.equal(blocked.stored.autoRun, false)
   }
-  const unresolved = await runConsumer(queue, network, {
+  const unresolved = await runConsumer({}, network, {
     ...settings,
     pendingResults: { '21:old': { jobId: 21, rejectedAt: 1 } },
   })
   await tick(unresolved)
   await tick(unresolved)
   assert.equal(unresolved.stored.releasedVoluntaryPause, undefined)
-  const emergency = await runConsumer(queue, network, {
+  const emergency = await runConsumer({}, network, {
     ...settings,
     localPauseReason: { accountId: 4, code: 'emergency_pause', pauseId },
   })
@@ -1068,7 +1373,7 @@ for (const code of [
   assert.equal(emergency.stored.releasedVoluntaryPause, undefined)
   assert.equal(emergency.stored.autoRun, false)
   const changed = await runConsumer(
-    queue,
+    {},
     {
       ...network,
       onPresence: (stored, body) => {
@@ -1086,12 +1391,16 @@ for (const code of [
   await tick(changed)
   assert.equal(changed.stored.releasedVoluntaryPause, undefined)
   const restored = await runConsumer(
-    queue,
-    { stagedPolicy: queue.centralPolicy },
+    {},
+    { pollResponse: poll, stagedPolicy: poll.centralPolicy },
     { ...settings, releasedVoluntaryPause: { accountId: 4, instanceId, pauseId } },
   )
   assert.equal(restored.stored.autoRun, true, 'Exact release persists after worker restart')
-  const stopped = await runConsumer(managedQueue(false, { jobs: [] }), network, settings)
+  const stopped = await runConsumer(
+    {},
+    { ...network, pollResponse: managedPoll(false, 'supervised', null) },
+    settings,
+  )
   await tick(stopped)
   await tick(stopped)
   assert.equal(stopped.stored.autoRun, false, 'Release is not a fresh queue grant')
@@ -1100,5 +1409,5 @@ for (const code of [
   )
 }
 console.log(
-  '✓ Managed consumer: central enable, disable, stale rejection, no fallback, pause preservation, supervised response and recovery.',
+  '✓ Managed Protocol 3 executor: server-decided dispatch (manual/supervised/full), publish guard forwarding, rejection of tampering/bypass, pause preservation and recovery.',
 )

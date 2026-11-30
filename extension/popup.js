@@ -248,24 +248,61 @@ setInterval(() => {
 }, 1000)
 setInterval(() => void loadCapacity(), 15000)
 
+function centralModeLabel(mode, enabled) {
+  if (!enabled) return 'Desativado (autorização global desligada)'
+  return (
+    {
+      disabled: 'Desativado',
+      manual: 'Manual (disparo pelo painel AutoFlow)',
+      supervised: 'Supervisionado (preenchimento automático)',
+      full: 'Autônomo completo (publicação autorizada)',
+    }[mode] || 'Gerenciado pela Central'
+  )
+}
 function loadQueue() {
   const seq = ++loadQueueSeq
   if (!activeAccountId) return
   void loadCapacity()
   $('queue').innerHTML = '<div class="empty">Carregando...</div>'
   request('/extension/queue?accountId=' + encodeURIComponent(activeAccountId))
-    .then(({ jobs, account, automation }) => {
+    .then(async ({ jobs, account, automation, centralPolicy }) => {
       if (seq !== loadQueueSeq) return
       if (account) updateProfileMeta({ ...account, status: 'connected' })
-      const steps = ['Preencher dados']
-      if (automation?.autoAdvance) steps.push('Avançar')
-      if (automation?.fillGroups) steps.push(`${automation.targetGroups?.length || 0} grupos`)
-      if (automation?.autoPublish) steps.push('Publicar')
-      $('automationTitle').textContent = automation?.autoPublish
-        ? 'Publicação automática ativa'
-        : 'Confirmação final manual'
-      $('automationSummary').textContent =
-        steps.join(' → ') + (automation?.autoPublish ? '' : ' → revisar e publicar manualmente')
+      const localState = await chrome.storage.local.get([
+        'centralManagedSeen',
+        'centralPolicySnapshot',
+      ])
+      if (seq !== loadQueueSeq) return
+      const managed = Boolean(
+        localState.centralManagedSeen || centralPolicy?.enforcement === 'managed_guard',
+      )
+      if (centralPolicy?.enforcement === 'managed_guard' && !localState.centralManagedSeen) {
+        await chrome.storage.local.set({ centralManagedSeen: true })
+        updateAutoRunButton()
+      }
+      const mode =
+        centralPolicy?.profile?.desiredMode || localState.centralPolicySnapshot?.mode || 'disabled'
+      const centralEnabled =
+        typeof centralPolicy?.enabled === 'boolean'
+          ? centralPolicy.enabled
+          : Boolean(localState.centralPolicySnapshot?.enabled)
+      const revision = centralPolicy?.revision ?? localState.centralPolicySnapshot?.revision
+      if (managed) {
+        $('automationTitle').textContent =
+          `Central de Autonomia · ${centralModeLabel(mode, centralEnabled)}`
+        $('automationSummary').textContent =
+          `Protocolo 3${Number.isSafeInteger(revision) ? ` · Revisão #${revision}` : ''} · O servidor decide o despacho e os modos de execução.`
+      } else {
+        const steps = ['Preencher dados']
+        if (automation?.autoAdvance) steps.push('Avançar')
+        if (automation?.fillGroups) steps.push(`${automation.targetGroups?.length || 0} grupos`)
+        if (automation?.autoPublish) steps.push('Publicar')
+        $('automationTitle').textContent = automation?.autoPublish
+          ? 'Publicação automática ativa'
+          : 'Confirmação final manual'
+        $('automationSummary').textContent =
+          steps.join(' → ') + (automation?.autoPublish ? '' : ' → revisar e publicar manualmente')
+      }
       $('queue').innerHTML = jobs.length
         ? ''
         : '<div class="empty">Nenhum trabalho pendente para este perfil.<br><small>No painel, use ⋯ → Adicionar à fila e escolha este perfil.</small></div>'
@@ -273,6 +310,7 @@ function loadQueue() {
         const card = document.createElement('div')
         const review = job.jobStatus === 'awaiting_confirmation'
         const locked = Boolean(job.locked || job.publishUncertain || review)
+        const managedDisabled = managed && !locked
         card.className = `vehicle ${locked ? 'locked-job' : job.jobStatus === 'error' ? 'error-job' : job.jobStatus === 'filling' ? 'filling-job' : job.jobStatus === 'awaiting_confirmation' ? 'filled-job' : ''}`
         const action = job.publishUncertain
           ? 'Resultado de publicação a confirmar'
@@ -280,12 +318,14 @@ function loadQueue() {
             ? 'Revisar resultado no painel'
             : locked
               ? 'Em uso em outra aba'
-              : job.jobStatus === 'pending'
-                ? 'Abrir e preencher'
-                : job.jobStatus === 'awaiting_confirmation'
-                  ? 'Preencher novamente'
-                  : 'Retomar preenchimento'
-        card.innerHTML = `<div class="vehicle-top"><strong>${Number(job.year)} ${escapeHtml(job.make)} ${escapeHtml(job.model)}</strong><span class="status ${locked ? 'locked' : escapeHtml(job.jobStatus)}">${job.publishUncertain ? 'Resultado incerto' : review ? (job.reviewKind === 'fill_incomplete' ? 'Preenchimento parcial' : job.reviewKind === 'manual_review' ? 'Revisão manual' : 'A revisar') : locked ? 'Em execução' : statusLabel(job.jobStatus)}</span></div><small>${Number(job.km).toLocaleString('pt-BR')} km · ${Number(job.price).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 })} · ${Number(job.imageCount || 0)} fotos</small><div class="job-meta">Trabalho #${Number(job.jobId)} · ${escapeHtml(job.accountLabel)}${job.errorCode ? ' · ' + escapeHtml(job.errorCode) : ''}</div><button data-id="${Number(job.jobId)}" ${locked ? 'disabled title="Resolva a pendência no painel antes de repetir."' : ''}>${action}</button>`
+              : managedDisabled
+                ? 'Controlado pela Central'
+                : job.jobStatus === 'pending'
+                  ? 'Abrir e preencher'
+                  : job.jobStatus === 'awaiting_confirmation'
+                    ? 'Preencher novamente'
+                    : 'Retomar preenchimento'
+        card.innerHTML = `<div class="vehicle-top"><strong>${Number(job.year)} ${escapeHtml(job.make)} ${escapeHtml(job.model)}</strong><span class="status ${locked ? 'locked' : escapeHtml(job.jobStatus)}">${job.publishUncertain ? 'Resultado incerto' : review ? (job.reviewKind === 'fill_incomplete' ? 'Preenchimento parcial' : job.reviewKind === 'manual_review' ? 'Revisão manual' : 'A revisar') : locked ? 'Em execução' : statusLabel(job.jobStatus)}</span></div><small>${Number(job.km).toLocaleString('pt-BR')} km · ${Number(job.price).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 })} · ${Number(job.imageCount || 0)} fotos</small><div class="job-meta">Trabalho #${Number(job.jobId)} · ${escapeHtml(job.accountLabel)}${job.errorCode ? ' · ' + escapeHtml(job.errorCode) : ''}</div><button data-id="${Number(job.jobId)}" ${locked || managedDisabled ? `disabled title="${managedDisabled ? 'Execução orquestrada pelo servidor na Central de Autonomia.' : 'Resolva a pendência no painel antes de repetir.'}"` : ''}>${action}</button>`
         const hide = document.createElement('button')
         hide.type = 'button'
         hide.className = 'hide-job'
@@ -297,7 +337,7 @@ function loadQueue() {
         hide.disabled = Boolean(job.locked || job.publishUncertain)
         hide.onclick = () => void hideQueueJob(job.jobId, activeAccountId, hide)
         card.querySelector('.vehicle-top').appendChild(hide)
-        if (!locked) {
+        if (!locked && !managedDisabled) {
           const button = card.querySelector('button[data-id]')
           button.dataset.jobAvailable = 'true'
           button.onclick = () => prepare(job.jobId)
@@ -336,7 +376,13 @@ function prepare(jobId) {
     alert('A identificação local da extensão ainda está carregando. Tente novamente.')
     return
   }
-  chrome.storage.local.get(['pendingJob'], (state) => {
+  chrome.storage.local.get(['pendingJob', 'centralManagedSeen'], (state) => {
+    if (state.centralManagedSeen) {
+      alert(
+        'Este perfil é controlado pela Central de Autonomia. Use o painel AutoFlow para disparar execuções.',
+      )
+      return
+    }
     if (state.pendingJob?.jobId) {
       chrome.tabs.get(state.pendingJob.tabId, (tab) => {
         if (!chrome.runtime.lastError && tab) {

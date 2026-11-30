@@ -11,7 +11,28 @@ import { pruneCommanderMemory } from './commander-memory.ts'
 import { pruneConsumerHistory } from './consumer-history.ts'
 import { runTelegramMonitor } from './telegram-monitor.ts'
 import { runCommanderIncidentDiagnostics } from './commander-incident-diagnostics.ts'
-import { completeExecutionCommand, expireStaleExecutionCommands } from './central-orchestrator.ts'
+import {
+  completeExecutionCommand,
+  expireStaleExecutionCommands,
+  recordOrchestratorDecision,
+} from './central-orchestrator.ts'
+import { centralManagedIfConfigured } from './autonomy-guard.ts'
+import { calculateBackoff } from '../lib/retry.ts'
+
+function isVehicleSoldForJob(db: DatabaseSync, organizationId: number, jobId: number): boolean {
+  try {
+    const row = db
+      .prepare(
+        `SELECT v.status, v.sold_at soldAt
+         FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id
+         WHERE j.id=? AND j.organization_id=?`,
+      )
+      .get(jobId, organizationId) as { status?: string; soldAt?: string | null } | undefined
+    return Boolean(row && (row.status === 'Vendido' || row.soldAt != null))
+  } catch {
+    return false
+  }
+}
 
 export interface HealthStatusReport {
   timestamp: string
@@ -160,6 +181,15 @@ export async function runHealthCheck(
                 'fenced',
                 conflictingResult ? 'open_result_conflict' : 'publication_uncertain',
               )
+            recordOrchestratorDecision(db, {
+              organizationId: job.organizationId,
+              accountId: job.accountId,
+              jobId: job.id,
+              decision: conflictingResult ? 'fenced_conflict' : 'fenced_uncertain',
+              reason: conflictingResult
+                ? `Trabalho #${job.id} travado com conflito de resultado aberto; mantido bloqueado para revisão.`
+                : `Trabalho #${job.id} travado com publicação incerta; nunca liberado por expiração.`,
+            })
 
             db.exec('COMMIT')
             recoveredCount++
@@ -196,6 +226,54 @@ export async function runHealthCheck(
           // the initial read. Keep the job fenced for the next monitor sweep.
           if (openResultConflict(db, job.organizationId, job.id)) {
             db.exec('ROLLBACK')
+            continue
+          }
+          if (isVehicleSoldForJob(db, job.organizationId, job.id)) {
+            const soldUpdated = db
+              .prepare(
+                `
+              UPDATE publication_jobs
+              SET status = 'awaiting_confirmation', paused = 1, extension_visible = 0,
+                error_code = 'Veículo marcado como vendido durante a execução.',
+                last_lease_token = COALESCE(lease_token,last_lease_token),
+                lease_token = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+              WHERE id = ? AND organization_id = ?
+                AND status='filling' AND lease_token IS ?
+                AND publish_attempt_at IS ? AND fill_report IS ?
+                AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
+            `,
+              )
+              .run(job.id, job.organizationId, job.leaseToken, job.publishAttemptAt, job.fillReport)
+            if (soldUpdated.changes !== 1) {
+              db.exec('ROLLBACK')
+              continue
+            }
+            db.prepare(
+              `INSERT INTO publication_job_events (organization_id, publication_job_id, event_type, created_by, details)
+               VALUES (?, ?, 'stalled_vehicle_sold', NULL, ?)`,
+            ).run(
+              job.organizationId,
+              job.id,
+              JSON.stringify({ elapsedMinutes, recoveredBy: 'health_monitor' }),
+            )
+            if (job.leaseToken)
+              completeExecutionCommand(
+                db,
+                job.organizationId,
+                job.id,
+                job.leaseToken,
+                'fenced',
+                'vehicle_sold',
+              )
+            recordOrchestratorDecision(db, {
+              organizationId: job.organizationId,
+              accountId: job.accountId,
+              jobId: job.id,
+              decision: 'fenced_uncertain',
+              reason: `Veículo vendido detectado ao recuperar trabalho #${job.id}; devolução à fila bloqueada.`,
+            })
+            db.exec('COMMIT')
+            recoveredCount++
             continue
           }
           // Retry budget and the original execution must still match the
@@ -274,21 +352,53 @@ export async function runHealthCheck(
                 'stalled_exhausted',
               )
           } else {
-            const updated = db
-              .prepare(
-                `
-              UPDATE publication_jobs
-              SET status = 'pending', error_code = NULL,
-                fill_report = '', started_at = NULL, filled_at = NULL, last_lease_token = NULL,
-                publish_attempt_at = NULL, retry_count = retry_count + 1, lease_token = NULL,
-                lease_owner = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
-              WHERE id = ? AND organization_id = ?
-                AND status='filling' AND lease_token IS ?
-                AND publish_attempt_at IS ? AND fill_report IS ?
-                AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
-            `,
-              )
-              .run(job.id, job.organizationId, job.leaseToken, job.publishAttemptAt, job.fillReport)
+            const managed = centralManagedIfConfigured(db, job.organizationId)
+            const delayMs = managed ? calculateBackoff(job.retryCount + 1, 60000, 600000, true) : 0
+            const nextScheduledAt = managed ? new Date(Date.now() + delayMs).toISOString() : null
+            const updated = managed
+              ? db
+                  .prepare(
+                    `
+                  UPDATE publication_jobs
+                  SET status = 'pending', error_code = NULL, scheduled_at = ?,
+                    fill_report = '', started_at = NULL, filled_at = NULL, last_lease_token = NULL,
+                    publish_attempt_at = NULL, retry_count = retry_count + 1, lease_token = NULL,
+                    lease_owner = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+                  WHERE id = ? AND organization_id = ?
+                    AND status='filling' AND lease_token IS ?
+                    AND publish_attempt_at IS ? AND fill_report IS ?
+                    AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
+                `,
+                  )
+                  .run(
+                    nextScheduledAt,
+                    job.id,
+                    job.organizationId,
+                    job.leaseToken,
+                    job.publishAttemptAt,
+                    job.fillReport,
+                  )
+              : db
+                  .prepare(
+                    `
+                  UPDATE publication_jobs
+                  SET status = 'pending', error_code = NULL,
+                    fill_report = '', started_at = NULL, filled_at = NULL, last_lease_token = NULL,
+                    publish_attempt_at = NULL, retry_count = retry_count + 1, lease_token = NULL,
+                    lease_owner = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+                  WHERE id = ? AND organization_id = ?
+                    AND status='filling' AND lease_token IS ?
+                    AND publish_attempt_at IS ? AND fill_report IS ?
+                    AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
+                `,
+                  )
+                  .run(
+                    job.id,
+                    job.organizationId,
+                    job.leaseToken,
+                    job.publishAttemptAt,
+                    job.fillReport,
+                  )
             if (updated.changes !== 1) {
               db.exec('ROLLBACK')
               continue
@@ -305,10 +415,14 @@ export async function runHealthCheck(
               JSON.stringify({
                 elapsedMinutes,
                 recoveredBy: 'health_monitor',
+                failureCategory: 'transient',
                 previousRetryCount: job.retryCount,
                 retryCount: job.retryCount + 1,
                 maxRetries: job.maxRetries,
                 remainingRetries: Math.max(0, job.maxRetries - job.retryCount - 1),
+                ...(managed
+                  ? { delaySeconds: Math.round(delayMs / 1000), scheduledAt: nextScheduledAt }
+                  : {}),
               }),
             )
             recordOperationalSignal(db, job.organizationId, job.id, 'stalled_recovered')
@@ -321,6 +435,19 @@ export async function runHealthCheck(
                 'retry_scheduled',
                 'stalled_recovered',
               )
+            if (managed)
+              recordOrchestratorDecision(db, {
+                organizationId: job.organizationId,
+                accountId: job.accountId,
+                jobId: job.id,
+                decision: 'recovered_transient',
+                reason: `Trabalho #${job.id} travado sem evidência de publicação reagendado com backoff (${Math.round(delayMs / 1000)}s).`,
+                details: {
+                  retryCount: job.retryCount + 1,
+                  maxRetries: job.maxRetries,
+                  nextScheduledAt,
+                },
+              })
           }
 
           db.exec('COMMIT')

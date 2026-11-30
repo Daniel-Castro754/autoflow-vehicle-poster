@@ -3,21 +3,33 @@ import { vehicleOptions } from './vehicle-input.ts'
 import { activeListingEvidence } from './publication-ledger.ts'
 
 type FailureDisposition = 'retry' | 'intervention' | 'terminal'
-type FailureCategory = 'transient' | 'authentication' | 'safety' | 'validation' | 'unknown'
+export type FailureCategory =
+  'transient' | 'authentication' | 'pause' | 'safety' | 'conflict' | 'validation' | 'unknown'
 
-// Only explicit, reviewed codes can trigger retries. Never infer retryability
-// from arbitrary Facebook text or from a failed publishing acknowledgement.
+// Only explicit, reviewed transient codes can trigger automatic retries.
+// Never infer retryability from arbitrary Facebook text, uncertain publications,
+// pauses, authentication/security challenges, layout drift or conflicts.
 const failurePolicy: Record<
   string,
   { category: FailureCategory; disposition: FailureDisposition }
 > = {
+  api_temporarily_unavailable: { category: 'transient', disposition: 'retry' },
+  browser_closed: { category: 'transient', disposition: 'retry' },
+  extension_offline: { category: 'transient', disposition: 'retry' },
+  form_unavailable: { category: 'transient', disposition: 'retry' },
   marketplace_form_timeout: { category: 'transient', disposition: 'retry' },
   marketplace_navigation_timeout: { category: 'transient', disposition: 'retry' },
+  proven_transient_failure: { category: 'transient', disposition: 'retry' },
+  credential_revoked: { category: 'authentication', disposition: 'intervention' },
   facebook_auth_required: { category: 'authentication', disposition: 'intervention' },
   facebook_checkpoint_required: { category: 'authentication', disposition: 'intervention' },
+  operator_pause: { category: 'pause', disposition: 'intervention' },
+  maintenance_pause: { category: 'pause', disposition: 'intervention' },
+  emergency_pause: { category: 'pause', disposition: 'intervention' },
   photo_identity_unverified: { category: 'safety', disposition: 'intervention' },
   selector_layout_drift: { category: 'safety', disposition: 'intervention' },
   publish_outcome_unknown: { category: 'safety', disposition: 'intervention' },
+  result_conflict: { category: 'conflict', disposition: 'intervention' },
   vehicle_data_invalid: { category: 'validation', disposition: 'terminal' },
 }
 
