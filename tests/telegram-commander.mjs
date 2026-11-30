@@ -272,9 +272,9 @@ assert.equal(messages.length, 2)
 assert(callbacks.at(-1).text.includes('vencido'))
 const escaped = formatCommanderReply(
   '**A < B & C** e <a href="https://example.test">link</a> e ' +
-  String.fromCharCode(96) +
-  'x>y' +
-  String.fromCharCode(96),
+    String.fromCharCode(96) +
+    'x>y' +
+    String.fromCharCode(96),
 )
 assert.equal(
   escaped.html,
@@ -352,8 +352,8 @@ assert.equal(messages.length, supervisorBefore + 1)
 const report = messages.at(-1).text
 assert(
   report.includes('supervisão operacional') &&
-  report.includes('Publicação incerta') &&
-  report.includes('trabalho(s) (#1)'),
+    report.includes('Publicação incerta') &&
+    report.includes('trabalho(s) (#1)'),
 )
 assert(report.includes('Orientação:') && report.includes('Nenhuma ação foi executada.'))
 assert(report.includes('Perfis supervisionados: 1'))
@@ -364,8 +364,8 @@ assert(report.includes('Presença não confirma login Facebook.'))
 assert(report.length <= 3900)
 assert(
   !report.includes('private-supervision-secret') &&
-  !report.includes('Foreign') &&
-  !report.includes('(#2)'),
+    !report.includes('Foreign') &&
+    !report.includes('(#2)'),
 )
 assert.deepEqual(
   db.prepare('SELECT id,status,paused,attempt_count FROM publication_jobs ORDER BY id').all(),
