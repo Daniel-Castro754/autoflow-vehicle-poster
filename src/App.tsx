@@ -12,9 +12,12 @@ import {
   CircleAlert,
   LayoutDashboard,
   Laptop,
+  LogOut,
   Menu,
   Moon,
   MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Pencil,
   Send,
@@ -26,6 +29,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
+import { formatSyncClock } from './ui/format'
 import { OverviewView, PublicationsView, ReportsView, SettingsView } from './Views'
 import { calculateTeamSummary } from './management-metrics'
 import { DrawerFocusGuard } from './DrawerFocusGuard'
@@ -180,15 +184,41 @@ async function request<T>(token: string, path: string, options: RequestInit = {}
     )
   return data as T
 }
-const nav = [
-  ['Visão geral', LayoutDashboard],
-  ['Central de IA', Bot],
-  ['Saúde e autonomia', ShieldCheck],
-  ['Veículos', Car],
-  ['Publicações', Send],
-  ['Equipe e contas', Users],
-  ['Relatórios', BarChart3],
+const navGroups = [
+  {
+    id: 'operation',
+    title: 'Operação',
+    items: [
+      ['Visão geral', LayoutDashboard],
+      ['Veículos', Car],
+      ['Publicações', Send],
+    ] as const,
+  },
+  {
+    id: 'automation',
+    title: 'Automação',
+    items: [
+      ['Central de IA', Bot],
+      ['Saúde e autonomia', ShieldCheck],
+    ] as const,
+  },
+  {
+    id: 'management',
+    title: 'Gestão',
+    items: [
+      ['Equipe e contas', Users],
+      ['Relatórios', BarChart3],
+      ['Configurações', Settings],
+    ] as const,
+  },
 ] as const
+
+function groupTitleForPage(page: string): string {
+  for (const group of navGroups) {
+    if (group.items.some(([label]) => label === page)) return group.title
+  }
+  return 'Operação'
+}
 
 function storedStringList(key: string) {
   try {
@@ -213,6 +243,12 @@ export default function App() {
     localStorage.getItem('autoflow_theme') === 'dark' ? 'dark' : 'light',
   )
   const [notificationsOpen, setNotificationsOpen] = useState(false)
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => localStorage.getItem('autoflow_sidebar_collapsed') === '1',
+  )
+  const [apiStatus, setApiStatus] = useState<'online' | 'degraded' | 'offline'>('online')
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const mobileMenuButtonRef = useRef<HTMLButtonElement>(null)
   const mobileSidebarRef = useRef<HTMLElement>(null)
@@ -287,14 +323,23 @@ export default function App() {
   const api = useCallback(
     async <T = Record<string, unknown>,>(path: string, options: RequestInit = {}): Promise<T> => {
       try {
-        return await request<T>(token, path, options)
+        const result = await request<T>(token, path, options)
+        setApiStatus('online')
+        setLastSyncedAt(Date.now())
+        return result
       } catch (error) {
         if (error instanceof ApiError && error.status === 401) {
           const message = 'Sua sessão expirou. Entre novamente.'
           clearSession(message)
           throw new Error(message, { cause: error })
         }
+        if (error instanceof ApiError && error.status === 0) {
+          setApiStatus('offline')
+        } else if (error instanceof ApiError && error.status >= 500) {
+          setApiStatus('degraded')
+        }
         if (error instanceof ApiError) throw Object.assign(error, { missing: error.missing })
+        setApiStatus('offline')
         console.error('AutoFlow: falha inesperada na API', {
           path: path.split('?')[0],
           type: error instanceof Error ? error.name : 'UnknownError',
@@ -366,13 +411,18 @@ export default function App() {
         const failures = [stock, stats, settings, teamData, me].filter(
           (result) => result.status === 'rejected',
         ) as PromiseRejectedResult[]
-        if (
+        if (failures.length === 0) {
+          setApiStatus('online')
+          setLastSyncedAt(Date.now())
+        } else if (
           failures.some(
             (result) => result.reason instanceof ApiError && result.reason.status === 401,
           )
         ) {
           clearSession('Sua sessão expirou. Entre novamente.')
         } else if (failures.length) {
+          setApiStatus(failures.length >= 5 ? 'offline' : 'degraded')
+          if (failures.length < 5) setLastSyncedAt(Date.now())
           const reason: unknown = failures[0]?.reason
           const detail = reason instanceof Error ? reason.message : 'Verifique a conexão da API.'
           setToast(`Alguns dados não foram carregados (${failures.length}/5). ${detail}`)
@@ -389,6 +439,14 @@ export default function App() {
   function changeTheme(next: 'light' | 'dark') {
     setTheme(next)
     localStorage.setItem('autoflow_theme', next)
+  }
+
+  function toggleSidebarCollapsed() {
+    setSidebarCollapsed((prev) => {
+      const next = !prev
+      localStorage.setItem('autoflow_sidebar_collapsed', next ? '1' : '0')
+      return next
+    })
   }
 
   const notifications = useMemo(() => {
@@ -662,8 +720,30 @@ export default function App() {
       </div>
     )
 
+  const userInitials = currentUser
+    ? currentUser.name
+        .split(' ')
+        .map((n) => n[0])
+        .slice(0, 2)
+        .join('')
+    : ''
+  const syncClock = formatSyncClock(lastSyncedAt)
+  const syncLabel =
+    apiStatus === 'offline'
+      ? 'API indisponível'
+      : apiStatus === 'degraded'
+        ? syncClock
+          ? `Parcial · ${syncClock}`
+          : 'Conexão parcial'
+        : syncClock
+          ? `Online · ${syncClock}`
+          : 'Conectado'
+  const activeGroup = groupTitleForPage(active)
+
   return (
-    <div className={`app-shell ${theme === 'dark' ? 'theme-dark' : ''}`}>
+    <div
+      className={`app-shell ${theme === 'dark' ? 'theme-dark' : ''} ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`.trim()}
+    >
       <aside
         ref={mobileSidebarRef}
         id="mobile-navigation"
@@ -674,9 +754,19 @@ export default function App() {
       >
         <div className="brand">
           <span className="brand-mark">
-            <Car size={22} />
+            <Car size={18} />
           </span>
-          <span>AutoFlow</span>
+          <span className="brand-label">AutoFlow</span>
+          <button
+            type="button"
+            className="sidebar-collapse-btn"
+            onClick={toggleSidebarCollapsed}
+            aria-label={sidebarCollapsed ? 'Expandir menu lateral' : 'Recolher menu lateral'}
+            aria-pressed={sidebarCollapsed}
+            title={sidebarCollapsed ? 'Expandir menu lateral' : 'Recolher menu lateral'}
+          >
+            {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+          </button>
           <button
             className="sidebar-close"
             type="button"
@@ -688,6 +778,10 @@ export default function App() {
         </div>
         <button
           className="workspace"
+          type="button"
+          title={organizationName}
+          data-tooltip={organizationName}
+          aria-label={`Empresa: ${organizationName}`}
           onClick={() => {
             setActive('Configurações')
             setMobileMenuOpen(false)
@@ -704,51 +798,46 @@ export default function App() {
             <small>Empresa</small>
             <strong>{organizationName}</strong>
           </div>
-          <ChevronDown size={16} />
+          <ChevronDown size={15} />
         </button>
         <nav aria-label="Páginas principais">
-          {nav
-            .filter(([label]) => label !== 'Saúde e autonomia' || currentUser?.role === 'admin')
-            .map(([label, Icon]) => (
-              <button
-                key={label}
-                className={active === label ? 'active' : ''}
-                aria-current={active === label ? 'page' : undefined}
-                onClick={() => {
-                  setActive(label)
-                  setMobileMenuOpen(false)
-                }}
-              >
-                <Icon size={19} />
-                {label}
-                {label === 'Publicações' && (operationalStats?.vehicles.ready || 0) > 0 && (
-                  <span className="count">{operationalStats?.vehicles.ready}</span>
-                )}
-              </button>
-            ))}
+          {navGroups.map((group) => {
+            const items = group.items.filter(
+              ([label]) => label !== 'Saúde e autonomia' || currentUser?.role === 'admin',
+            )
+            if (!items.length) return null
+            return (
+              <div className="nav-group" key={group.id}>
+                <span className="nav-group-label">{group.title}</span>
+                {items.map(([label, Icon]) => (
+                  <button
+                    key={label}
+                    type="button"
+                    className={active === label ? 'active' : ''}
+                    aria-current={active === label ? 'page' : undefined}
+                    aria-label={label}
+                    title={sidebarCollapsed ? label : undefined}
+                    data-tooltip={label}
+                    onClick={() => {
+                      setActive(label)
+                      setMobileMenuOpen(false)
+                      setAccountMenuOpen(false)
+                    }}
+                  >
+                    <Icon size={17} aria-hidden="true" />
+                    <span className="nav-label">{label}</span>
+                    {label === 'Publicações' && (operationalStats?.vehicles.ready || 0) > 0 && (
+                      <span className="count">{operationalStats?.vehicles.ready}</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )
+          })}
         </nav>
         <div className="sidebar-foot">
-          <button
-            className={active === 'Configurações' ? 'active' : ''}
-            aria-current={active === 'Configurações' ? 'page' : undefined}
-            onClick={() => {
-              setActive('Configurações')
-              setMobileMenuOpen(false)
-            }}
-          >
-            <Settings size={19} />
-            Configurações
-          </button>
           <div className="profile">
-            <span>
-              {currentUser
-                ? currentUser.name
-                    .split(' ')
-                    .map((n) => n[0])
-                    .slice(0, 2)
-                    .join('')
-                : ''}
-            </span>
+            <span aria-hidden="true">{userInitials}</span>
             <div>
               <strong>{currentUser?.name || 'Conta indisponível — tente recarregar'}</strong>
               <small>
@@ -759,8 +848,14 @@ export default function App() {
                     : ''}
               </small>
             </div>
-            <button className="logout" onClick={logout} title="Sair" aria-label="Sair da conta">
-              <MoreHorizontal size={18} />
+            <button
+              type="button"
+              className="logout"
+              onClick={logout}
+              title="Sair"
+              aria-label="Sair da conta"
+            >
+              <MoreHorizontal size={17} />
             </button>
           </div>
         </div>
@@ -784,36 +879,60 @@ export default function App() {
             aria-controls="mobile-navigation"
             aria-expanded={mobileMenuOpen}
           >
-            <Menu />
+            <Menu size={18} />
           </button>
-          <div className="crumb">
-            <span>AutoFlow</span>
-            <b>/</b>
-            <strong>{active}</strong>
+          <div className="crumb" aria-label="Localização atual">
+            <span className="crumb-brand">AutoFlow</span>
+            <b className="crumb-brand-sep">/</b>
+            <span className="crumb-group">{activeGroup}</span>
+            <b className="crumb-group-sep">/</b>
+            <strong title={active}>{active}</strong>
           </div>
           <div className="header-actions">
+            <span
+              className={`sync-pill sync-pill--${apiStatus}`}
+              role="status"
+              title={
+                apiStatus === 'offline'
+                  ? 'Sem resposta da API local. Verifique se o serviço está ativo.'
+                  : apiStatus === 'degraded'
+                    ? 'Alguns endpoints falharam na última consulta.'
+                    : syncClock
+                      ? `Comunicação confirmada com a API às ${syncClock}.`
+                      : 'Comunicação com a API ativa.'
+              }
+            >
+              <i aria-hidden="true" />
+              <span className="sync-pill-text">{syncLabel}</span>
+            </span>
             <button
+              type="button"
               className="theme-quick"
               onClick={() => changeTheme(theme === 'light' ? 'dark' : 'light')}
               aria-label={theme === 'light' ? 'Ativar tema escuro' : 'Ativar tema claro'}
               title={theme === 'light' ? 'Tema escuro' : 'Tema claro'}
             >
-              {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
+              {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
             </button>
             <div className="notification-wrap">
               <button
+                type="button"
                 className="icon-btn"
-                onClick={() => setNotificationsOpen((open) => !open)}
+                onClick={() => {
+                  setAccountMenuOpen(false)
+                  setNotificationsOpen((open) => !open)
+                }}
                 aria-label={notificationsOpen ? 'Fechar notificações' : 'Abrir notificações'}
                 aria-expanded={notificationsOpen}
               >
-                <Bell size={19} />
+                <Bell size={17} />
                 {unreadCount > 0 && <span className="notification-count">{unreadCount}</span>}
               </button>
               {notificationsOpen && (
                 <NotificationCenter
                   notifications={visibleNotifications}
                   readIds={readNotificationIds}
+                  syncClock={syncClock}
                   onClose={() => setNotificationsOpen(false)}
                   onReadAll={markAllNotificationsRead}
                   onDismiss={dismissNotification}
@@ -826,10 +945,65 @@ export default function App() {
                 />
               )}
             </div>
-            <span className="sync">
-              <i />
-              Sincronizado agora
-            </span>
+            <div className="af-account-wrap">
+              <button
+                type="button"
+                className="af-account-trigger"
+                aria-label="Menu da conta"
+                aria-expanded={accountMenuOpen}
+                onClick={() => {
+                  setNotificationsOpen(false)
+                  setAccountMenuOpen((open) => !open)
+                }}
+              >
+                <span className="af-account-avatar" aria-hidden="true">
+                  {userInitials || 'U'}
+                </span>
+                <span className="af-account-name">{currentUser?.name || 'Conta'}</span>
+                <ChevronDown size={14} aria-hidden="true" />
+              </button>
+              {accountMenuOpen && (
+                <div
+                  className="af-account-menu"
+                  role="menu"
+                  aria-label="Opções da conta"
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') {
+                      event.stopPropagation()
+                      setAccountMenuOpen(false)
+                    }
+                  }}
+                >
+                  <div className="af-account-menu__info">
+                    <strong>{currentUser?.name || 'Conta indisponível'}</strong>
+                    <small>{currentUser?.email || ''}</small>
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setActive('Configurações')
+                      setAccountMenuOpen(false)
+                    }}
+                  >
+                    <Settings size={15} aria-hidden="true" />
+                    Configurações
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="af-account-menu__danger"
+                    onClick={() => {
+                      setAccountMenuOpen(false)
+                      logout()
+                    }}
+                  >
+                    <LogOut size={15} aria-hidden="true" />
+                    Sair da conta
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </header>
         {active === 'Visão geral' ? (
@@ -901,6 +1075,7 @@ export default function App() {
 function NotificationCenter({
   notifications,
   readIds,
+  syncClock,
   onClose,
   onReadAll,
   onDismiss,
@@ -909,6 +1084,7 @@ function NotificationCenter({
 }: {
   notifications: { id: string; title: string; detail: string; page: string; tone: string }[]
   readIds: string[]
+  syncClock: string
   onClose: () => void
   onReadAll: () => void
   onDismiss: (id: string) => void
@@ -916,6 +1092,38 @@ function NotificationCenter({
   onNavigate: (id: string, page: string) => void
 }) {
   const unread = notifications.filter((item) => !readIds.includes(item.id)).length
+  const critical = notifications.filter((item) => item.tone === 'red')
+  const general = notifications.filter((item) => item.tone !== 'red')
+  const renderItem = (item: {
+    id: string
+    title: string
+    detail: string
+    page: string
+    tone: string
+  }) => (
+    <article key={item.id} className={readIds.includes(item.id) ? 'read' : ''}>
+      <button className="notification-main" onClick={() => onNavigate(item.id, item.page)}>
+        <i className={item.tone} />
+        <div>
+          <strong>{item.title}</strong>
+          <span>{item.detail}</span>
+          <div className="notification-meta-row">
+            <span>Origem: {item.page}</span>
+            {syncClock && <span>· {syncClock}</span>}
+          </div>
+        </div>
+        <ChevronDown className="notification-arrow" />
+      </button>
+      <button
+        className="notification-delete"
+        onClick={() => onDismiss(item.id)}
+        aria-label={`Excluir notificação: ${item.title}`}
+        title="Excluir notificação"
+      >
+        <Trash2 />
+      </button>
+    </article>
+  )
   return (
     <div
       className="notification-panel"
@@ -933,7 +1141,7 @@ function NotificationCenter({
           <strong>Notificações</strong>
           <span>
             {notifications.length
-              ? `${unread} não lida${unread === 1 ? '' : 's'}`
+              ? `${unread} não lida${unread === 1 ? '' : 's'}${critical.length ? ` · ${critical.length} crítico(s)` : ''}`
               : 'Tudo em ordem'}
           </span>
         </div>
@@ -952,26 +1160,18 @@ function NotificationCenter({
         </button>
       </div>
       <div className="notification-list">
-        {notifications.map((item) => (
-          <article key={item.id} className={readIds.includes(item.id) ? 'read' : ''}>
-            <button className="notification-main" onClick={() => onNavigate(item.id, item.page)}>
-              <i className={item.tone} />
-              <div>
-                <strong>{item.title}</strong>
-                <span>{item.detail}</span>
-              </div>
-              <ChevronDown className="notification-arrow" />
-            </button>
-            <button
-              className="notification-delete"
-              onClick={() => onDismiss(item.id)}
-              aria-label={`Excluir notificação: ${item.title}`}
-              title="Excluir notificação"
-            >
-              <Trash2 />
-            </button>
-          </article>
-        ))}
+        {critical.length > 0 && (
+          <>
+            <div className="notification-group-label">Alertas críticos ({critical.length})</div>
+            {critical.map(renderItem)}
+          </>
+        )}
+        {general.length > 0 && (
+          <>
+            <div className="notification-group-label">Avisos operacionais ({general.length})</div>
+            {general.map(renderItem)}
+          </>
+        )}
         {!notifications.length && (
           <div className="notification-empty">
             <Check />
@@ -980,7 +1180,9 @@ function NotificationCenter({
           </div>
         )}
       </div>
-      <div className="notification-foot">Atualizado com os dados do painel</div>
+      <div className="notification-foot">
+        {syncClock ? `Leitura confirmada às ${syncClock}` : 'Atualizado com os dados do painel'}
+      </div>
     </div>
   )
 }
@@ -1206,7 +1408,7 @@ function TeamView({
                           </button>
                         </div>
                       )}
-                      {account.automationPaused && canManage && (
+                      {Boolean(account.automationPaused) && canManage && (
                         <button
                           className="team-user-toggle"
                           onClick={() => void onSetAccountAutomation(account, false)}

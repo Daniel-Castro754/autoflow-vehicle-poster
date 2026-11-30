@@ -57,8 +57,8 @@ body {
   min-width: 0;
   background: var(--af-bg);
 }
-.app-shell header,
-.theme-dark.app-shell header {
+.app-shell > main > header,
+.theme-dark.app-shell > main > header {
   background: var(--af-surface);
   border-color: var(--af-border);
   padding-inline: clamp(16px, 2vw, 32px);
