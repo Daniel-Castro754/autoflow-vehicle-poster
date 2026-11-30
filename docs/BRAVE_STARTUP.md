@@ -42,7 +42,9 @@ A recuperação periódica é opcional. Em modo central, continua sujeita à pol
 
 ### Recuperação individual segura de perfil offline (opcional)
 
-Quando um único perfil configurado ficar offline enquanto outros perfis do Brave permanecem abertos, é possível acionar a recuperação direcionada **sem encerrar ou reiniciar o processo do Brave**:
+Quando um único perfil configurado ficar offline enquanto outros perfis do Brave permanecem abertos, existem dois modos opt-in — ambos **sem encerrar ou reiniciar processos Brave**:
+
+1. **Execução pontual direcionada (manual/diagnóstico):**
 
 ```powershell
 # 1. Conferir o plano somente leitura (não abre janelas):
@@ -52,15 +54,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-brave-sessio
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-brave-session.ps1 -Recovery -TargetProfileId <ID> -AllowIndividualProfileLaunch
 ```
 
-Regras de segurança obrigatórias da recuperação individual:
+2. **Integração periódica via `brave-startup.json` + tarefa agendada (opt-in):**
+
+Para permitir que a tarefa periódica (`install-brave-recovery-task.ps1 -Enable`, que executa `start-brave-session.ps1 -Recovery`) também recupere perfis individuais comprovadamente ausentes enquanto outros perfis permanecem abertos no Brave, adicione explicitamente `"individualProfileRecovery": true` (booleano estrito) no nível raiz de `%LOCALAPPDATA%\AutoFlow\brave-startup.json`. Sem esse opt-in explícito, a tarefa periódica continua atuando apenas quando nenhum processo Brave está em execução (`browser_already_running`).
+
+Regras de segurança obrigatórias da recuperação individual (pontual e periódica):
 
 - Valida mapeamento único em `brave-startup.json`, `Local State` e SQLite.
-- Recusa abrir janela se o perfil tiver comunicado nos últimos 5 minutos (`profile_still_online`).
-- Recusa abrir janela se houver trabalho ativo (`filling`), em revisão (`awaiting_confirmation`), comando central ativo (`central_execution_commands`), pausa no servidor ou flag de manutenção.
-- Respeita o cooldown persistente de 20 minutos e mutex local.
+- **Não interpreta ausência de heartbeat isoladamente como prova de janela fechada**: além de exigir última comunicação mais antiga que 5 minutos (`profile_still_online`), inspeciona em modo somente leitura `Local State` (`profile.last_active_profiles`) e linhas de comando ativas de `brave.exe`. Se o diretório do perfil ainda constar como ativo, bloqueia com `profile_window_possibly_open`.
+- Consulta `central_executor_presence` (somente leitura) e bloqueia se houver pausa local (`local_paused`) ou necessidade de autenticação / verificação de segurança externa no Facebook (`auth_or_security_required`).
+- Recusa abrir janela se houver trabalho ativo (`filling`), em revisão (`awaiting_confirmation`), comando central ativo (`central_execution_commands`), pausa no servidor (`server_paused`), política global/perfil desautorizada ou flag de manutenção (`brave-maintenance.flag` / `docker-maintenance.flag`).
+- Respeita o cooldown persistente de 20 minutos (`brave-recovery-attempt.json`) e mutex local (`Local\AutoFlowBraveStartup`).
 - **Nunca** utiliza `Stop-Process`, nunca reinicia o navegador e não trata abertura de janela como autorização automática de login ou publicação.
 
-Confira `start-brave-session.ps1 -PlanOnly -Recovery` e instale `install-brave-recovery-task.ps1 -Enable` somente após homologação explícita. A tarefa periódica padrão tenta apenas quando o Brave está completamente fechado, respeita cooldown de 20 minutos e não fecha processos. Mantenha perfis não homologados desabilitados na configuração.
+Confira `start-brave-session.ps1 -PlanOnly -Recovery` e `install-brave-recovery-task.ps1 -PlanOnly` antes de instalar `install-brave-recovery-task.ps1 -Enable` após homologação explícita. Mantenha perfis não homologados desabilitados na configuração.
 O marcador `%LOCALAPPDATA%\AutoFlow\brave-maintenance.flag` impede abertura;
 também respeita `docker-maintenance.flag`. Desabilitar a tarefa no Agendador
 impede novas execuções automáticas, sem fechar janelas existentes.

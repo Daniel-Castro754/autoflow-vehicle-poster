@@ -182,9 +182,9 @@ export function centralReservationGuard(
   const command = db
     .prepare(
       `SELECT command_uid commandUid,authorized_instance_id instanceId,authorized_session_id sessionId,
-       policy_revision policyRevision,autonomy_mode autonomyMode,auto_publish autoPublish,
-       trigger_source triggerSource,reservation_token reservationToken,delivery_state deliveryState,
-       expires_at expiresAt
+       authorized_user_id userId,policy_revision policyRevision,autonomy_mode autonomyMode,
+       auto_publish autoPublish,trigger_source triggerSource,reservation_token reservationToken,
+       delivery_state deliveryState,expires_at expiresAt
        FROM central_execution_commands
        WHERE command_uid=? AND organization_id=? AND social_account_id=? AND publication_job_id=?`,
     )
@@ -193,6 +193,7 @@ export function centralReservationGuard(
         commandUid: string
         instanceId: string
         sessionId: string
+        userId: number
         policyRevision: number
         autonomyMode: ActiveAutonomyMode
         autoPublish: number
@@ -211,9 +212,19 @@ export function centralReservationGuard(
   const now = context?.now ?? Date.now()
   const expiresAtMs = parseSqliteTimestamp(command.expiresAt)
   if (expiresAtMs === null || expiresAtMs <= now) return deny('command_expired')
-  if (context?.instanceId && command.instanceId !== context.instanceId)
+  if (!context?.instanceId || command.instanceId !== context.instanceId)
     return deny('instance_mismatch')
-  if (context?.sessionId && command.sessionId !== context.sessionId) return deny('session_mismatch')
+  if (!context?.sessionId || command.sessionId !== context.sessionId)
+    return deny('session_mismatch')
+  const sessionActive = db
+    .prepare(
+      `SELECT 1 ok FROM auth_sessions s JOIN users u ON u.id=s.user_id
+       WHERE s.id=? AND s.organization_id=? AND s.user_id=?
+         AND s.revoked_at IS NULL AND datetime(s.expires_at)>CURRENT_TIMESTAMP
+         AND u.organization_id=? AND u.active=1`,
+    )
+    .get(command.sessionId, org, command.userId, org) as { ok?: number } | undefined
+  if (sessionActive?.ok !== 1) return deny('session_invalid')
 
   const account = db
     .prepare(
@@ -358,9 +369,9 @@ export function centralPublishGuard(
   const command = db
     .prepare(
       `SELECT command_uid commandUid,authorized_instance_id instanceId,authorized_session_id sessionId,
-       policy_revision policyRevision,autonomy_mode autonomyMode,auto_publish autoPublish,
-       delivery_state deliveryState,execution_tab_id tabId,execution_document document,
-       execution_document_id documentId
+       authorized_user_id userId,policy_revision policyRevision,autonomy_mode autonomyMode,
+       auto_publish autoPublish,delivery_state deliveryState,expires_at expiresAt,
+       execution_tab_id tabId,execution_document document,execution_document_id documentId
        FROM central_execution_commands
        WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
          AND reservation_token=? AND delivery_state='started'`,
@@ -370,10 +381,12 @@ export function centralPublishGuard(
         commandUid: string
         instanceId: string
         sessionId: string
+        userId: number
         policyRevision: number
         autonomyMode: ActiveAutonomyMode
         autoPublish: number
         deliveryState: string
+        expiresAt: string
         tabId: number | null
         document: string
         documentId: string
@@ -381,21 +394,44 @@ export function centralPublishGuard(
     | undefined
 
   if (!command) return deny('command_required')
-  if (context.commandUid !== undefined && context.commandUid !== command.commandUid)
-    return deny('command_mismatch')
-  if (context.instanceId !== undefined && context.instanceId !== command.instanceId)
-    return deny('instance_mismatch')
-  if (job.leaseOwner && job.leaseOwner !== command.instanceId) return deny('instance_mismatch')
-  if (context.sessionId && context.sessionId !== command.sessionId) return deny('session_mismatch')
-  if (Number(command.tabId) !== Number(context.tabId)) return deny('tab_mismatch')
-  if (command.document && command.document !== context.document) return deny('document_mismatch')
-  if (command.documentId && command.documentId !== context.documentId)
-    return deny('document_mismatch')
-
-  // Reject immediately if policy revision changed while filling (e.g. mode downgraded or paused).
+  // Every Protocol 3 critical identity field is mandatory — missing values must reject.
   if (
+    typeof context.commandUid !== 'string' ||
+    !context.commandUid.trim() ||
+    context.commandUid !== command.commandUid
+  )
+    return deny('command_mismatch')
+  if (
+    typeof context.instanceId !== 'string' ||
+    !context.instanceId.trim() ||
+    context.instanceId !== command.instanceId
+  )
+    return deny('instance_mismatch')
+  if (!job.leaseOwner || job.leaseOwner !== command.instanceId) return deny('instance_mismatch')
+  if (
+    typeof context.sessionId !== 'string' ||
+    !context.sessionId.trim() ||
+    context.sessionId !== command.sessionId
+  )
+    return deny('session_mismatch')
+  if (
+    command.tabId === null ||
+    !Number.isInteger(context.tabId) ||
+    Number(command.tabId) !== Number(context.tabId)
+  )
+    return deny('tab_mismatch')
+  if (!command.document || !context.document || command.document !== context.document)
+    return deny('document_mismatch')
+  if (!command.documentId || !context.documentId || command.documentId !== context.documentId)
+    return deny('document_mismatch')
+  if (parseSqliteTimestamp(command.expiresAt) === null) return deny('command_expired')
+
+  // Reject immediately if policy revision is missing or changed while filling.
+  if (
+    typeof context.policyRevision !== 'number' ||
+    !Number.isSafeInteger(context.policyRevision) ||
     command.policyRevision !== p.revision ||
-    (context.policyRevision !== undefined && context.policyRevision !== p.revision)
+    context.policyRevision !== p.revision
   )
     return deny('policy_changed')
 
@@ -405,15 +441,17 @@ export function centralPublishGuard(
     .prepare(
       `SELECT a.automation_paused paused,a.status,a.platform,a.browser_profile profile,
        COALESCE(ap.mode,'disabled') mode,u.active ownerActive,
-       EXISTS(SELECT 1 FROM auth_sessions s WHERE s.id=? AND s.organization_id=a.organization_id
-         AND s.revoked_at IS NULL AND datetime(s.expires_at)>CURRENT_TIMESTAMP) sessionActive
+       EXISTS(SELECT 1 FROM auth_sessions s JOIN users su ON su.id=s.user_id
+         WHERE s.id=? AND s.organization_id=a.organization_id AND s.user_id=?
+         AND s.revoked_at IS NULL AND datetime(s.expires_at)>CURRENT_TIMESTAMP
+         AND su.organization_id=a.organization_id AND su.active=1) sessionActive
        FROM social_accounts a
        JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
        LEFT JOIN autonomy_profile_policies ap ON ap.account_id=a.id AND ap.organization_id=a.organization_id
          AND ap.owner_user_id=a.user_id AND ap.browser_profile=a.browser_profile
        WHERE a.id=? AND a.organization_id=?`,
     )
-    .get(command.sessionId, job.accountId, org) as
+    .get(command.sessionId, command.userId, job.accountId, org) as
     | {
         paused: number
         status: string
@@ -431,10 +469,10 @@ export function centralPublishGuard(
     account.ownerActive !== 1 ||
     !account.profile?.trim() ||
     account.paused !== 0 ||
-    account.status !== 'connected' ||
-    account.sessionActive !== 1
+    account.status !== 'connected'
   )
     return deny('profile_unavailable')
+  if (account.sessionActive !== 1) return deny('session_invalid')
   if (account.mode !== 'full') return deny('supervised_only')
   if (openResultConflict(db, org, jobId)) return deny('result_conflict')
   if (activeListingEvidence(db, org, job.vehicleId, jobId)) return deny('duplicate_listing')
@@ -446,4 +484,153 @@ export function centralPublishGuard(
     mode: 'full',
     commandUid: command.commandUid,
   }
+}
+
+export type ExecutionStepGuardResult =
+  | { managed: false; allowed: true }
+  | { managed: true; allowed: true; commandUid: string; revision: number }
+  | { managed: true; allowed: false; reason: string }
+
+/** Strict Protocol 3 validation for in-flight execution steps (bind-document,
+ * heartbeat, publish-not-clicked). Missing or mismatched mandatory context
+ * fields block the operation in central-managed organizations.
+ */
+export function centralExecutionStepGuard(
+  db: DatabaseSync,
+  org: number,
+  accountId: number,
+  jobId: number,
+  step: 'bind_document' | 'heartbeat' | 'publish_not_clicked',
+  context: {
+    leaseToken: string
+    tabId: number
+    document: string
+    documentId?: string
+    commandUid?: string
+    instanceId?: string
+    policyRevision?: number
+    sessionId?: string
+  },
+): ExecutionStepGuardResult {
+  const p = db
+    .prepare(
+      'SELECT central_managed centralManaged,enabled,revision FROM autonomy_policies WHERE organization_id=?',
+    )
+    .get(org) as Policy | undefined
+  if (p?.centralManaged === 0) return { managed: false, allowed: true }
+  const deny = (reason: string): ExecutionStepGuardResult => ({
+    managed: true,
+    allowed: false,
+    reason,
+  })
+  if (!p || p.centralManaged !== 1) return deny('central_disabled')
+  if (step !== 'publish_not_clicked' && p.enabled !== 1) return deny('central_disabled')
+  if (!context.leaseToken) return deny('lease_mismatch')
+
+  const command = db
+    .prepare(
+      `SELECT command_uid commandUid,authorized_instance_id instanceId,authorized_session_id sessionId,
+       authorized_user_id userId,policy_revision policyRevision,autonomy_mode autonomyMode,
+       delivery_state deliveryState,expires_at expiresAt,execution_tab_id tabId,
+       execution_document document,execution_document_id documentId
+       FROM central_execution_commands
+       WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
+         AND reservation_token=? AND delivery_state='started'`,
+    )
+    .get(org, jobId, accountId, context.leaseToken) as
+    | {
+        commandUid: string
+        instanceId: string
+        sessionId: string
+        userId: number
+        policyRevision: number
+        autonomyMode: ActiveAutonomyMode
+        deliveryState: string
+        expiresAt: string
+        tabId: number | null
+        document: string
+        documentId: string
+      }
+    | undefined
+
+  if (!command) return deny('command_required')
+  if (
+    typeof context.commandUid !== 'string' ||
+    !context.commandUid.trim() ||
+    context.commandUid !== command.commandUid
+  )
+    return deny('command_mismatch')
+  if (
+    typeof context.instanceId !== 'string' ||
+    !context.instanceId.trim() ||
+    context.instanceId !== command.instanceId
+  )
+    return deny('instance_mismatch')
+  if (
+    typeof context.sessionId !== 'string' ||
+    !context.sessionId.trim() ||
+    context.sessionId !== command.sessionId
+  )
+    return deny('session_mismatch')
+  if (
+    command.tabId === null ||
+    !Number.isInteger(context.tabId) ||
+    Number(command.tabId) !== Number(context.tabId)
+  )
+    return deny('tab_mismatch')
+  if (!command.document || !context.document || command.document !== context.document)
+    return deny('document_mismatch')
+  if (step !== 'bind_document') {
+    if (!command.documentId || !context.documentId || command.documentId !== context.documentId)
+      return deny('document_mismatch')
+  }
+  if (parseSqliteTimestamp(command.expiresAt) === null) return deny('command_expired')
+  if (typeof context.policyRevision !== 'number' || !Number.isSafeInteger(context.policyRevision))
+    return deny('policy_changed')
+  if (step === 'publish_not_clicked') {
+    if (context.policyRevision !== command.policyRevision) return deny('policy_changed')
+  } else if (command.policyRevision !== p.revision || context.policyRevision !== p.revision) {
+    return deny('policy_changed')
+  }
+
+  const sessionAndAccount = db
+    .prepare(
+      `SELECT a.automation_paused paused,a.status,a.platform,a.browser_profile profile,
+       COALESCE(ap.mode,'disabled') mode,u.active ownerActive,
+       EXISTS(SELECT 1 FROM auth_sessions s JOIN users su ON su.id=s.user_id
+         WHERE s.id=? AND s.organization_id=a.organization_id AND s.user_id=?
+         AND s.revoked_at IS NULL AND datetime(s.expires_at)>CURRENT_TIMESTAMP
+         AND su.organization_id=a.organization_id AND su.active=1) sessionActive
+       FROM social_accounts a
+       JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
+       LEFT JOIN autonomy_profile_policies ap ON ap.account_id=a.id AND ap.organization_id=a.organization_id
+         AND ap.owner_user_id=a.user_id AND ap.browser_profile=a.browser_profile
+       WHERE a.id=? AND a.organization_id=?`,
+    )
+    .get(command.sessionId, command.userId, accountId, org) as
+    | {
+        paused: number
+        status: string
+        platform: string
+        profile: string | null
+        mode: AutonomyMode
+        ownerActive: number
+        sessionActive: number
+      }
+    | undefined
+
+  if (!sessionAndAccount || sessionAndAccount.sessionActive !== 1) return deny('session_invalid')
+  if (step !== 'publish_not_clicked') {
+    if (
+      sessionAndAccount.platform !== 'facebook' ||
+      sessionAndAccount.ownerActive !== 1 ||
+      !sessionAndAccount.profile?.trim() ||
+      sessionAndAccount.paused !== 0 ||
+      sessionAndAccount.status !== 'connected'
+    )
+      return deny('profile_unavailable')
+    if (sessionAndAccount.mode !== command.autonomyMode) return deny('policy_mode_changed')
+  }
+
+  return { managed: true, allowed: true, commandUid: command.commandUid, revision: p.revision }
 }

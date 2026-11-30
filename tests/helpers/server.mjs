@@ -47,6 +47,14 @@ export function createApiClient(
       })
     const prepare = path.match(/^\/extension\/jobs\/(\d+)\/prepare$/)
     if (bindDocument && prepare && data.leaseToken) {
+      let prepareInstanceId
+      try {
+        prepareInstanceId = init.body ? JSON.parse(init.body).instanceId : undefined
+      } catch {
+        prepareInstanceId = undefined
+      }
+      const commandUid = data.commandUid || data.centralReservation?.commandUid
+      const policyRevision = data.centralReservation?.revision
       await call(`/extension/jobs/${prepare[1]}/bind-document`, {
         method: 'POST',
         body: JSON.stringify({
@@ -54,6 +62,9 @@ export function createApiClient(
           tabId: data.tabId,
           document: data.document,
           documentId,
+          ...(commandUid ? { commandUid } : {}),
+          ...(prepareInstanceId ? { instanceId: prepareInstanceId } : {}),
+          ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),
         }),
       })
       data.documentId = documentId

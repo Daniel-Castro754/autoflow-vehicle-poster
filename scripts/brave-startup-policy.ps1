@@ -8,6 +8,8 @@ function Get-AutoFlowBravePlan {
         [switch]$Recovery,
         [int]$TargetProfileId=0,
         [switch]$IndividualProfileRecovery,
+        [switch]$BraveRunning,
+        [string[]]$RunningProfileDirectories=@(),
         [DateTime]$Now=[DateTime]::UtcNow
     )
     if ($Config.version -ne 1 -or ($Config.organizationId -isnot [int] -and $Config.organizationId -isnot [long]) -or $Config.organizationId -lt 1 -or
@@ -32,6 +34,25 @@ function Get-AutoFlowBravePlan {
         throw 'Configuracao legacyRecovery invalida.'
     }
     $legacyOptIn=($null -ne $legacyOption -and $legacyOption.Value -eq $true)
+    # Optional, explicit opt-in for periodic individual profile recovery while Brave is running.
+    $individualOption=$Config.PSObject.Properties['individualProfileRecovery']
+    if ($null -ne $individualOption -and $individualOption.Value -isnot [bool]) {
+        throw 'Configuracao individualProfileRecovery invalida.'
+    }
+    $individualOptIn=($null -ne $individualOption -and $individualOption.Value -eq $true)
+    $effectiveIndividualRecovery=($IndividualProfileRecovery.IsPresent -or ($Recovery.IsPresent -and $BraveRunning.IsPresent -and $individualOptIn))
+    $activeDirectories=@{}
+    foreach ($dirName in @($RunningProfileDirectories)) {
+        if ($dirName -is [string] -and $dirName.Trim().Length -gt 0) { $activeDirectories[$dirName.Trim()]=$true }
+    }
+    if ($BraveRunning.IsPresent -and $null -ne $LocalState -and $null -ne $LocalState.PSObject.Properties['profile'] -and $null -ne $LocalState.profile) {
+        $lastActiveProp=$LocalState.profile.PSObject.Properties['last_active_profiles']
+        if ($null -ne $lastActiveProp -and $lastActiveProp.Value -is [array]) {
+            foreach ($dirName in $lastActiveProp.Value) {
+                if ($dirName -is [string] -and $dirName.Trim().Length -gt 0) { $activeDirectories[$dirName.Trim()]=$true }
+            }
+        }
+    }
     $legacyAutopilot=($null -ne $Snapshot.PSObject.Properties['legacyAutopilot'] -and $Snapshot.legacyAutopilot -eq 1)
     $ids=@{}; $dirs=@{}
     foreach ($p in $Config.profiles) {
@@ -54,8 +75,22 @@ function Get-AutoFlowBravePlan {
         $local=$LocalState.profile.info_cache.PSObject.Properties[$p.directory]
         $account=@($Snapshot.accounts | Where-Object { $_.id -eq $p.id })
         $activeCommands=0
-        if ($account.Count -eq 1 -and $null -ne $account[0].PSObject.Properties['activeCommands'] -and $null -ne $account[0].activeCommands) {
-            $activeCommands=[int]$account[0].activeCommands
+        $localPause=''
+        $facebookReady=$null
+        $facebookReason=''
+        if ($account.Count -eq 1) {
+            if ($null -ne $account[0].PSObject.Properties['activeCommands'] -and $null -ne $account[0].activeCommands) {
+                $activeCommands=[int]$account[0].activeCommands
+            }
+            if ($null -ne $account[0].PSObject.Properties['localPause'] -and $account[0].localPause -is [string]) {
+                $localPause=$account[0].localPause.Trim()
+            }
+            if ($null -ne $account[0].PSObject.Properties['facebookReady'] -and $null -ne $account[0].facebookReady) {
+                $facebookReady=[int]$account[0].facebookReady
+            }
+            if ($null -ne $account[0].PSObject.Properties['facebookReason'] -and $account[0].facebookReason -is [string]) {
+                $facebookReason=$account[0].facebookReason.Trim()
+            }
         }
         $state='eligible'
         if (-not $p.enabled) { $state='disabled' }
@@ -72,15 +107,29 @@ function Get-AutoFlowBravePlan {
         elseif ($Snapshot.policy.managed -eq 1 -and $Snapshot.policy.enabled -ne 1) { $state='central_disabled' }
         elseif ($Snapshot.policy.managed -eq 1 -and ($account[0].ownerActive -ne 1 -or $account[0].mode -cnotin @('supervised','full'))) { $state='central_profile_disabled' }
         elseif ($account[0].status -cne 'connected') { $state='connection_unconfirmed' }
-        elseif ($Recovery -and $IndividualProfileRecovery) {
+        elseif ($Recovery -and ($localPause -ceq 'authentication_required' -or $localPause -ceq 'facebook_not_ready' -or
+            $facebookReady -eq 0 -or $facebookReason -ceq 'facebook_auth_required' -or $facebookReason -ceq 'facebook_checkpoint_required')) {
+            $state='auth_or_security_required'
+        }
+        elseif ($Recovery -and $localPause.Length -gt 0 -and $localPause -cne 'none') {
+            $state='local_paused'
+        }
+        elseif ($Recovery -and $effectiveIndividualRecovery) {
             $seenProp=$account[0].PSObject.Properties['lastSeenAt']
+            $isRecentlyOnline=$false
             if ($null -ne $seenProp -and $seenProp.Value -is [string] -and $seenProp.Value.Trim().Length -gt 0) {
                 $rawSeen=$seenProp.Value.Trim()
                 if ($rawSeen -notmatch '(?:Z|[+-]\d\d:\d\d)$') { $rawSeen=($rawSeen -replace ' ','T')+'Z' }
                 $parsedSeen=[DateTimeOffset]::MinValue
                 if ([DateTimeOffset]::TryParse($rawSeen,[ref]$parsedSeen) -and ($Now - $parsedSeen.UtcDateTime).TotalMinutes -lt 5) {
-                    $state='profile_still_online'
+                    $isRecentlyOnline=$true
                 }
+            }
+            if ($isRecentlyOnline) {
+                $state='profile_still_online'
+            } elseif ($activeDirectories.ContainsKey($p.directory)) {
+                # Never treat heartbeat absence alone as proof the Brave window is closed.
+                $state='profile_window_possibly_open'
             }
         }
         [pscustomobject]@{id=$p.id;directory=$p.directory;state=$state}

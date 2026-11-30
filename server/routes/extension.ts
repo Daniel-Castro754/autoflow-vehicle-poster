@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { logger } from '../lib/logger.ts'
 import { autonomyProfilePolicy } from '../services/autonomy-policy.ts'
 import {
+  centralExecutionStepGuard,
   centralManaged,
   centralPublishGuard,
   centralReservationGuard,
@@ -910,13 +911,17 @@ export async function handleExtensionRoute(
       .slice(0, 200)
     if (!/^[a-zA-Z0-9_-]{8,200}$/.test(documentId))
       return send(res, 400, { error: 'O documento do Marketplace não foi identificado.' })
+    const jobId = Number(bindExecutionDocument[1])
+    const leaseToken = String(b.leaseToken || '')
+    const tabId = Number(b.tabId)
+    const document = String(b.document || '')
     const job = db
       .prepare(
         `SELECT social_account_id accountId,lease_token leaseToken,lease_expires_at leaseExpiresAt,
         execution_tab_id executionTabId,execution_document executionDocument,execution_document_id executionDocumentId
         FROM publication_jobs WHERE id=? AND organization_id=? AND status='filling' AND paused=0`,
       )
-      .get(Number(bindExecutionDocument[1]), auth.organizationId) as
+      .get(jobId, auth.organizationId) as
       | {
           accountId: number
           leaseToken?: string
@@ -929,41 +934,80 @@ export async function handleExtensionRoute(
     if (
       !job ||
       !allowedExtensionAccount(job.accountId, auth) ||
-      job.leaseToken !== String(b.leaseToken || '') ||
-      Number(job.executionTabId) !== Number(b.tabId) ||
-      String(job.executionDocument) !== String(b.document || '') ||
+      job.leaseToken !== leaseToken ||
+      Number(job.executionTabId) !== tabId ||
+      String(job.executionDocument) !== document ||
       !job.leaseExpiresAt ||
       Date.parse(job.leaseExpiresAt.replace(' ', 'T') + 'Z') <= Date.now()
     )
       return send(res, 409, { error: 'A execução perdeu o bloqueio exclusivo.' })
-    if (job.executionDocumentId && job.executionDocumentId !== documentId)
-      recordJobEvent(
+
+    db.exec('BEGIN IMMEDIATE')
+    let inTx = true
+    try {
+      const stepGuard = centralExecutionStepGuard(
+        db,
         auth.organizationId,
-        Number(bindExecutionDocument[1]),
-        'execution_document_rebound',
-        null,
-        { tabId: job.executionTabId },
+        job.accountId,
+        jobId,
+        'bind_document',
+        {
+          leaseToken,
+          tabId,
+          document,
+          documentId,
+          ...(typeof b.commandUid === 'string' ? { commandUid: b.commandUid } : {}),
+          ...(typeof b.instanceId === 'string' ? { instanceId: b.instanceId } : {}),
+          ...(typeof b.policyRevision === 'number' ? { policyRevision: b.policyRevision } : {}),
+          sessionId: auth.sessionId,
+        },
       )
-    db.prepare(
-      `UPDATE publication_jobs SET execution_document_id=?,updated_at=CURRENT_TIMESTAMP
-        WHERE id=? AND organization_id=? AND lease_token=? AND execution_tab_id=? AND execution_document=?`,
-    ).run(
-      documentId,
-      Number(bindExecutionDocument[1]),
-      auth.organizationId,
-      String(b.leaseToken || ''),
-      Number(b.tabId),
-      String(b.document || ''),
-    )
-    bindCommandDocument(
-      db,
-      auth.organizationId,
-      Number(bindExecutionDocument[1]),
-      String(b.leaseToken || ''),
-      Number(b.tabId),
-      String(b.document || ''),
-      documentId,
-    )
+      if (!stepGuard.allowed) {
+        db.exec('ROLLBACK')
+        inTx = false
+        return send(res, 409, {
+          error: 'Vínculo de documento bloqueado pela política central de autonomia.',
+          centralBlock: stepGuard.reason,
+        })
+      }
+      const updated = db
+        .prepare(
+          `UPDATE publication_jobs SET execution_document_id=?,updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND organization_id=? AND status='filling' AND paused=0
+              AND lease_token=? AND execution_tab_id=? AND execution_document=?
+              AND datetime(lease_expires_at)>CURRENT_TIMESTAMP`,
+        )
+        .run(documentId, jobId, auth.organizationId, leaseToken, tabId, document)
+      if (updated.changes !== 1) {
+        db.exec('ROLLBACK')
+        inTx = false
+        return send(res, 409, { error: 'A execução perdeu o bloqueio exclusivo.' })
+      }
+      if (job.executionDocumentId && job.executionDocumentId !== documentId)
+        recordJobEvent(auth.organizationId, jobId, 'execution_document_rebound', null, {
+          tabId: job.executionTabId,
+        })
+      bindCommandDocument(db, auth.organizationId, jobId, leaseToken, tabId, document, documentId, {
+        requireMatch: stepGuard.managed,
+      })
+      db.exec('COMMIT')
+      inTx = false
+    } catch (error) {
+      if (inTx) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          /* ignore rollback failure */
+        }
+      }
+      if (error instanceof CentralCommandError)
+        return send(res, error.status, {
+          error: error.message,
+          code: error.code,
+          centralBlock: error.code,
+        })
+      throw error
+    }
     return send(res, 200, { ok: true, documentId })
   }
   const publishCheck = url.pathname.match(/^\/api\/extension\/jobs\/(\d+)\/publish-check$/)
@@ -1122,24 +1166,53 @@ export async function handleExtensionRoute(
   const extensionHeartbeat = url.pathname.match(/^\/api\/extension\/jobs\/(\d+)\/heartbeat$/)
   if (req.method === 'POST' && extensionHeartbeat) {
     const b = (await jsonBody(req)) as Record<string, unknown>,
+      jobId = Number(extensionHeartbeat[1]),
       leaseToken = String(b.leaseToken || ''),
       tabId = Number(b.tabId),
       document = String(b.document || ''),
       documentId = String(b.documentId || '')
+    const job = db
+      .prepare(
+        `SELECT id,social_account_id accountId FROM publication_jobs
+         WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
+           AND execution_tab_id=? AND execution_document=? AND execution_document_id=?
+           AND datetime(lease_expires_at)>CURRENT_TIMESTAMP`,
+      )
+      .get(jobId, auth.organizationId, leaseToken, tabId, document, documentId) as
+      { id: number; accountId: number } | undefined
+    if (!job || !allowedExtensionAccount(job.accountId, auth))
+      return send(res, 409, {
+        error: 'O bloqueio desta execução expirou ou pertence a outra instância.',
+      })
+    const stepGuard = centralExecutionStepGuard(
+      db,
+      auth.organizationId,
+      job.accountId,
+      jobId,
+      'heartbeat',
+      {
+        leaseToken,
+        tabId,
+        document,
+        documentId,
+        ...(typeof b.commandUid === 'string' ? { commandUid: b.commandUid } : {}),
+        ...(typeof b.instanceId === 'string' ? { instanceId: b.instanceId } : {}),
+        ...(typeof b.policyRevision === 'number' ? { policyRevision: b.policyRevision } : {}),
+        sessionId: auth.sessionId,
+      },
+    )
+    if (!stepGuard.allowed)
+      return send(res, 409, {
+        error: 'Renovação de reserva bloqueada pela política central de autonomia.',
+        centralBlock: stepGuard.reason,
+      })
     const updated = db
       .prepare(
         `UPDATE publication_jobs SET lease_expires_at=datetime('now','+120 seconds'),updated_at=CURRENT_TIMESTAMP
         WHERE id=? AND organization_id=? AND status='filling' AND lease_token=? AND execution_tab_id=? AND execution_document=? AND execution_document_id=? AND datetime(lease_expires_at)>CURRENT_TIMESTAMP
         AND EXISTS (SELECT 1 FROM vehicles v WHERE v.id=publication_jobs.vehicle_id AND v.status!='Vendido' AND v.sold_at IS NULL)`,
       )
-      .run(
-        Number(extensionHeartbeat[1]),
-        auth.organizationId,
-        leaseToken,
-        tabId,
-        document,
-        documentId,
-      )
+      .run(jobId, auth.organizationId, leaseToken, tabId, document, documentId)
     if (!updated.changes)
       return send(res, 409, {
         error: 'O bloqueio desta execução expirou ou pertence a outra instância.',
@@ -1151,13 +1224,18 @@ export async function handleExtensionRoute(
   )
   if (req.method === 'POST' && publishNotClicked) {
     const b = (await jsonBody(req)) as Record<string, unknown>
+    const jobId = Number(publishNotClicked[1])
+    const leaseToken = String(b.leaseToken || '')
+    const tabId = Number(b.tabId)
+    const document = String(b.document || '')
+    const documentId = String(b.documentId || '')
     const job = db
       .prepare(
         `SELECT id,social_account_id accountId,lease_token leaseToken,lease_expires_at leaseExpiresAt,
         execution_tab_id executionTabId,execution_document executionDocument,execution_document_id executionDocumentId,fill_report fillReport
         FROM publication_jobs WHERE id=? AND organization_id=? AND status='filling'`,
       )
-      .get(Number(publishNotClicked[1]), auth.organizationId) as
+      .get(jobId, auth.organizationId) as
       | {
           id: number
           accountId: number
@@ -1172,14 +1250,36 @@ export async function handleExtensionRoute(
     if (
       !job ||
       !allowedExtensionAccount(job.accountId, auth) ||
-      job.leaseToken !== String(b.leaseToken || '') ||
-      Number(job.executionTabId) !== Number(b.tabId) ||
-      String(job.executionDocument) !== String(b.document || '') ||
-      String(job.executionDocumentId) !== String(b.documentId || '') ||
+      job.leaseToken !== leaseToken ||
+      Number(job.executionTabId) !== tabId ||
+      String(job.executionDocument) !== document ||
+      String(job.executionDocumentId) !== documentId ||
       !job.leaseExpiresAt ||
       Date.parse(job.leaseExpiresAt.replace(' ', 'T') + 'Z') <= Date.now()
     )
       return send(res, 409, { error: 'A execução perdeu o bloqueio exclusivo.' })
+    const stepGuard = centralExecutionStepGuard(
+      db,
+      auth.organizationId,
+      job.accountId,
+      job.id,
+      'publish_not_clicked',
+      {
+        leaseToken,
+        tabId,
+        document,
+        documentId,
+        ...(typeof b.commandUid === 'string' ? { commandUid: b.commandUid } : {}),
+        ...(typeof b.instanceId === 'string' ? { instanceId: b.instanceId } : {}),
+        ...(typeof b.policyRevision === 'number' ? { policyRevision: b.policyRevision } : {}),
+        sessionId: auth.sessionId,
+      },
+    )
+    if (!stepGuard.allowed)
+      return send(res, 409, {
+        error: 'Conciliação bloqueada pela política central de autonomia.',
+        centralBlock: stepGuard.reason,
+      })
     let report: Record<string, unknown> = {}
     try {
       report = job.fillReport ? JSON.parse(job.fillReport) : {}
@@ -1194,12 +1294,45 @@ export async function handleExtensionRoute(
       publishNotClicked: true,
       publishPhase: 'not_clicked',
     }
-    db.prepare(
-      'UPDATE publication_jobs SET fill_report=?,publish_attempt_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?',
-    ).run(JSON.stringify(nextReport), job.id, auth.organizationId)
-    recordJobEvent(auth.organizationId, job.id, 'publish_not_clicked', null, {
-      confirmedNotClicked: true,
-    })
+    db.exec('BEGIN IMMEDIATE')
+    let inTx = true
+    try {
+      const updated = db
+        .prepare(
+          `UPDATE publication_jobs SET fill_report=?,publish_attempt_at=NULL,updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
+             AND execution_tab_id=? AND execution_document=? AND execution_document_id=?
+             AND datetime(lease_expires_at)>CURRENT_TIMESTAMP`,
+        )
+        .run(
+          JSON.stringify(nextReport),
+          job.id,
+          auth.organizationId,
+          leaseToken,
+          tabId,
+          document,
+          documentId,
+        )
+      if (updated.changes !== 1) {
+        db.exec('ROLLBACK')
+        inTx = false
+        return send(res, 409, { error: 'A execução perdeu o bloqueio exclusivo.' })
+      }
+      recordJobEvent(auth.organizationId, job.id, 'publish_not_clicked', null, {
+        confirmedNotClicked: true,
+      })
+      db.exec('COMMIT')
+      inTx = false
+    } catch (error) {
+      if (inTx) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          /* ignore rollback failure */
+        }
+      }
+      throw error
+    }
     return send(res, 200, { ok: true })
   }
   const extensionFillResult = url.pathname.match(/^\/api\/extension\/jobs\/(\d+)\/fill-result$/)
@@ -1244,7 +1377,9 @@ export async function handleExtensionRoute(
       String(job.executionDocument) === String(b.document || '') &&
       String(job.executionDocumentId) === String(b.documentId || '')
     const latePublished =
-      Boolean(b.published) &&
+      b.published === true &&
+      !String(b.error || '').trim() &&
+      Boolean(incomingLeaseToken) &&
       job.status === 'awaiting_confirmation' &&
       publicationMayExist(job) &&
       job.lastLeaseToken === incomingLeaseToken &&
@@ -1275,19 +1410,6 @@ export async function handleExtensionRoute(
         conflictId,
       })
     }
-    if (
-      incomingLeaseToken &&
-      job.lastLeaseToken === incomingLeaseToken &&
-      identityMatches &&
-      !latePublished
-    ) {
-      if (
-        b.published === true &&
-        !(previousReport.published === true && ['completed', 'removed'].includes(job.status))
-      )
-        return rejectResult('result_conflict')
-      return send(res, 200, { ok: true, status: job.status, idempotent: true })
-    }
     // A venda interrompe a execução, mas conserva a identidade para reconciliar um resultado tardio.
     const soldInterrupted =
       job.status === 'awaiting_confirmation' &&
@@ -1295,6 +1417,22 @@ export async function handleExtensionRoute(
       jobsIncludeSoldVehicle([job.id], auth.organizationId) &&
       job.leaseToken === incomingLeaseToken &&
       identityMatches
+    if (
+      incomingLeaseToken &&
+      job.lastLeaseToken === incomingLeaseToken &&
+      identityMatches &&
+      !latePublished &&
+      !soldInterrupted
+    ) {
+      if (
+        b.published === true &&
+        !(previousReport.published === true && ['completed', 'removed'].includes(job.status))
+      )
+        return rejectResult('result_conflict')
+      if (b.publishAttempted === true && !publicationMayExist(job))
+        return rejectResult('result_conflict')
+      return send(res, 200, { ok: true, status: job.status, idempotent: true })
+    }
     const activeLease =
       job.status === 'filling' &&
       job.leaseToken === incomingLeaseToken &&
@@ -1315,6 +1453,26 @@ export async function handleExtensionRoute(
               : 'status_changed',
       )
     }
+    if (activeLease && centralManaged(db, auth.organizationId)) {
+      const activeCmd = db
+        .prepare(
+          `SELECT command_uid commandUid,authorized_instance_id instanceId
+           FROM central_execution_commands
+           WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
+             AND reservation_token=? AND delivery_state='started'`,
+        )
+        .get(auth.organizationId, job.id, job.accountId, incomingLeaseToken) as
+        { commandUid: string; instanceId: string } | undefined
+      if (
+        activeCmd &&
+        ((typeof b.commandUid === 'string' && b.commandUid !== activeCmd.commandUid) ||
+          (typeof b.instanceId === 'string' && b.instanceId !== activeCmd.instanceId))
+      ) {
+        return rejectResult('identity_mismatch')
+      }
+    }
+    if (latePublished && openResultConflict(db, auth.organizationId, job.id))
+      return rejectResult('result_conflict')
     const diagnostics = sanitizeExecutionDiagnostics(b.diagnostics)
     if (diagnostics.length) {
       recordJobEvent(auth.organizationId, job.id, 'execution_diagnostics', null, {
@@ -1325,13 +1483,36 @@ export async function handleExtensionRoute(
     }
     const error = String(b.error || '').slice(0, 240)
     if (error && soldInterrupted) {
-      db.prepare(
-        'UPDATE publication_jobs SET error_code=?,last_lease_token=lease_token,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?',
-      ).run(error, job.id, auth.organizationId)
-      recordJobEvent(auth.organizationId, job.id, 'fill_error', null, {
-        error,
-        saleInterrupted: true,
-      })
+      db.exec('BEGIN IMMEDIATE')
+      let inTx = true
+      try {
+        db.prepare(
+          'UPDATE publication_jobs SET error_code=?,last_lease_token=lease_token,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?',
+        ).run(error, job.id, auth.organizationId)
+        recordJobEvent(auth.organizationId, job.id, 'fill_error', null, {
+          error,
+          saleInterrupted: true,
+        })
+        completeExecutionCommand(
+          db,
+          auth.organizationId,
+          job.id,
+          incomingLeaseToken,
+          'fenced',
+          'sale_interrupted_error',
+        )
+        db.exec('COMMIT')
+        inTx = false
+      } catch (txError) {
+        if (inTx) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            /* ignore rollback failure */
+          }
+        }
+        throw txError
+      }
       return send(res, 200, { ok: true, status: 'awaiting_confirmation' })
     }
     if (error) {
@@ -1353,25 +1534,41 @@ export async function handleExtensionRoute(
           ...previousReport,
           error,
           publishAttempted: true,
+          publishNotClicked: false,
           published: false,
           publishPhase: 'result_unknown',
         }
-        db.prepare(
-          `UPDATE publication_jobs SET status='awaiting_confirmation',fill_report=?,error_code=?,last_lease_token=lease_token,
-            lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
-        ).run(JSON.stringify(report), error, job.id, auth.organizationId)
-        recordJobEvent(auth.organizationId, job.id, 'publish_result_unknown', null, {
-          error,
-          publishAttempted: true,
-        })
-        completeExecutionCommand(
-          db,
-          auth.organizationId,
-          job.id,
-          incomingLeaseToken,
-          'fenced',
-          'publish_result_unknown',
-        )
+        db.exec('BEGIN IMMEDIATE')
+        let inTx = true
+        try {
+          db.prepare(
+            `UPDATE publication_jobs SET status='awaiting_confirmation',fill_report=?,error_code=?,last_lease_token=lease_token,
+              lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
+          ).run(JSON.stringify(report), error, job.id, auth.organizationId)
+          recordJobEvent(auth.organizationId, job.id, 'publish_result_unknown', null, {
+            error,
+            publishAttempted: true,
+          })
+          completeExecutionCommand(
+            db,
+            auth.organizationId,
+            job.id,
+            incomingLeaseToken,
+            'fenced',
+            'publish_result_unknown',
+          )
+          db.exec('COMMIT')
+          inTx = false
+        } catch (txError) {
+          if (inTx) {
+            try {
+              db.exec('ROLLBACK')
+            } catch {
+              /* ignore rollback failure */
+            }
+          }
+          throw txError
+        }
         return send(res, 200, {
           ok: true,
           status: 'awaiting_confirmation',
@@ -1401,93 +1598,108 @@ export async function handleExtensionRoute(
         // este job ainda está ativo (status='error') para o mesmo veículo no momento da checagem.
         let targetAccountId = job.accountId
         let nextPriority: number | null = null
-        if (retriesUsed >= 1) {
-          const healthier = findBestAccountForVehicle(db, auth.organizationId, job.vehicleId)
-          if (healthier && healthier.id !== job.accountId) {
-            targetAccountId = healthier.id
-            nextPriority =
-              (
-                db
-                  .prepare(
-                    `SELECT COALESCE(MAX(queue_priority),0)+1 value FROM publication_jobs WHERE organization_id=? AND social_account_id=?
-                AND status IN ('pending','filling','error','awaiting_confirmation')`,
-                  )
-                  .get(auth.organizationId, targetAccountId) as { value: number }
-              ).value || 1
+        db.exec('BEGIN IMMEDIATE')
+        let inTx = true
+        try {
+          if (retriesUsed >= 1) {
+            const healthier = findBestAccountForVehicle(db, auth.organizationId, job.vehicleId)
+            if (healthier && healthier.id !== job.accountId) {
+              targetAccountId = healthier.id
+              nextPriority =
+                (
+                  db
+                    .prepare(
+                      `SELECT COALESCE(MAX(queue_priority),0)+1 value FROM publication_jobs WHERE organization_id=? AND social_account_id=?
+                  AND status IN ('pending','filling','error','awaiting_confirmation')`,
+                    )
+                    .get(auth.organizationId, targetAccountId) as { value: number }
+                ).value || 1
+            }
           }
-        }
-        if (nextPriority !== null) {
-          db.prepare(
-            `UPDATE publication_jobs SET status='pending',scheduled_at=?,error_code=?,retry_count=retry_count+1,extension_version=?,last_lease_token=?,publish_attempt_at=NULL,social_account_id=?,queue_priority=?,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
-          ).run(
-            nextScheduledAt,
-            error,
-            String(b.extensionVersion || '').slice(0, 30),
-            incomingLeaseToken,
-            targetAccountId,
-            nextPriority,
-            job.id,
-            auth.organizationId,
-          )
-          recordJobEvent(
-            auth.organizationId,
-            job.id,
-            'reassigned',
-            null,
-            {
-              auto: true,
-              reason: 'repeated_failures',
-              attempt: retriesUsed + 1,
-              queuePriority: nextPriority,
-            },
-            job.accountId,
-            targetAccountId,
-          )
-        } else {
-          db.prepare(
-            `UPDATE publication_jobs SET status='pending',scheduled_at=?,error_code=?,retry_count=retry_count+1,extension_version=?,last_lease_token=?,publish_attempt_at=NULL,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
-          ).run(
-            nextScheduledAt,
-            error,
-            String(b.extensionVersion || '').slice(0, 30),
-            incomingLeaseToken,
-            job.id,
-            auth.organizationId,
-          )
-        }
-        recordJobEvent(auth.organizationId, job.id, 'auto_retry_scheduled', null, {
-          attempt: retriesUsed + 1,
-          maxRetries,
-          delaySeconds: Math.round(delayMs / 1000),
-          scheduledAt: nextScheduledAt,
-          error,
-          failureCode,
-          failureCategory: failure.category,
-          failureDisposition: failure.disposition,
-          extensionVersion: String(b.extensionVersion || '').slice(0, 30),
-          rerouted: nextPriority !== null,
-        })
-        completeExecutionCommand(
-          db,
-          auth.organizationId,
-          job.id,
-          incomingLeaseToken,
-          'retry_scheduled',
-          failureCode || 'transient_retry',
-        )
-        recordOrchestratorDecision(db, {
-          organizationId: auth.organizationId,
-          accountId: targetAccountId,
-          jobId: job.id,
-          decision: 'recovered_transient',
-          reason: `Falha transitória (${failureCode}) reagendada com backoff (${Math.round(delayMs / 1000)}s).`,
-          details: {
+          if (nextPriority !== null) {
+            db.prepare(
+              `UPDATE publication_jobs SET status='pending',scheduled_at=?,error_code=?,retry_count=retry_count+1,extension_version=?,last_lease_token=?,publish_attempt_at=NULL,social_account_id=?,queue_priority=?,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
+            ).run(
+              nextScheduledAt,
+              error,
+              String(b.extensionVersion || '').slice(0, 30),
+              incomingLeaseToken,
+              targetAccountId,
+              nextPriority,
+              job.id,
+              auth.organizationId,
+            )
+            recordJobEvent(
+              auth.organizationId,
+              job.id,
+              'reassigned',
+              null,
+              {
+                auto: true,
+                reason: 'repeated_failures',
+                attempt: retriesUsed + 1,
+                queuePriority: nextPriority,
+              },
+              job.accountId,
+              targetAccountId,
+            )
+          } else {
+            db.prepare(
+              `UPDATE publication_jobs SET status='pending',scheduled_at=?,error_code=?,retry_count=retry_count+1,extension_version=?,last_lease_token=?,publish_attempt_at=NULL,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
+            ).run(
+              nextScheduledAt,
+              error,
+              String(b.extensionVersion || '').slice(0, 30),
+              incomingLeaseToken,
+              job.id,
+              auth.organizationId,
+            )
+          }
+          recordJobEvent(auth.organizationId, job.id, 'auto_retry_scheduled', null, {
             attempt: retriesUsed + 1,
             maxRetries,
-            nextScheduledAt,
+            delaySeconds: Math.round(delayMs / 1000),
+            scheduledAt: nextScheduledAt,
+            error,
+            failureCode,
+            failureCategory: failure.category,
+            failureDisposition: failure.disposition,
+            extensionVersion: String(b.extensionVersion || '').slice(0, 30),
             rerouted: nextPriority !== null,
-          },
-        })
+          })
+          completeExecutionCommand(
+            db,
+            auth.organizationId,
+            job.id,
+            incomingLeaseToken,
+            'retry_scheduled',
+            failureCode || 'transient_retry',
+          )
+          recordOrchestratorDecision(db, {
+            organizationId: auth.organizationId,
+            accountId: targetAccountId,
+            jobId: job.id,
+            decision: 'recovered_transient',
+            reason: `Falha transitória (${failureCode}) reagendada com backoff (${Math.round(delayMs / 1000)}s).`,
+            details: {
+              attempt: retriesUsed + 1,
+              maxRetries,
+              nextScheduledAt,
+              rerouted: nextPriority !== null,
+            },
+          })
+          db.exec('COMMIT')
+          inTx = false
+        } catch (txError) {
+          if (inTx) {
+            try {
+              db.exec('ROLLBACK')
+            } catch {
+              /* ignore rollback failure */
+            }
+          }
+          throw txError
+        }
         return send(res, 200, {
           ok: true,
           status: 'pending',
@@ -1498,26 +1710,41 @@ export async function handleExtensionRoute(
         })
       }
 
-      db.prepare(
-        `UPDATE publication_jobs SET status='error',error_code=?,extension_version=?,last_lease_token=lease_token,publish_attempt_at=NULL,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
-      ).run(error, String(b.extensionVersion || '').slice(0, 30), job.id, auth.organizationId)
-      recordJobEvent(auth.organizationId, job.id, 'fill_error', null, {
-        error,
-        failureCode: failureCode || null,
-        failureCategory: failure.category,
-        failureDisposition: failure.disposition,
-        retryable: failure.retryable,
-        extensionVersion: String(b.extensionVersion || '').slice(0, 30),
-        retriesExhausted: retriesUsed >= maxRetries,
-      })
-      completeExecutionCommand(
-        db,
-        auth.organizationId,
-        job.id,
-        incomingLeaseToken,
-        'error',
-        failureCode || 'fill_error',
-      )
+      db.exec('BEGIN IMMEDIATE')
+      let inTx = true
+      try {
+        db.prepare(
+          `UPDATE publication_jobs SET status='error',error_code=?,extension_version=?,last_lease_token=lease_token,publish_attempt_at=NULL,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
+        ).run(error, String(b.extensionVersion || '').slice(0, 30), job.id, auth.organizationId)
+        recordJobEvent(auth.organizationId, job.id, 'fill_error', null, {
+          error,
+          failureCode: failureCode || null,
+          failureCategory: failure.category,
+          failureDisposition: failure.disposition,
+          retryable: failure.retryable,
+          extensionVersion: String(b.extensionVersion || '').slice(0, 30),
+          retriesExhausted: retriesUsed >= maxRetries,
+        })
+        completeExecutionCommand(
+          db,
+          auth.organizationId,
+          job.id,
+          incomingLeaseToken,
+          'error',
+          failureCode || 'fill_error',
+        )
+        db.exec('COMMIT')
+        inTx = false
+      } catch (txError) {
+        if (inTx) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            /* ignore rollback failure */
+          }
+        }
+        throw txError
+      }
       void sendCriticalAlert(
         {
           jobId: job.id,
@@ -1568,74 +1795,58 @@ export async function handleExtensionRoute(
       accountAutomationPaused: false,
       ...(latePublished ? { lateConfirmation: true } : {}),
     }
-    if (
-      selectorHealth.criticalTotal > 0 ||
-      selectorHealth.missingFields.length > 0 ||
-      selectorHealth.configVersion
-    )
-      recordSelectorHealth(db, auth.organizationId, job.accountId, job.id, selectorHealth)
-
-    let selectorCircuit: { reason: string } | undefined
-    if (report.layoutDriftSuspected && selectorHealth.severe) {
-      selectorCircuit = openSelectorCircuitBreaker(
-        db,
-        auth.organizationId,
-        job.accountId,
-        job.id,
-        report.notFoundFields,
-      )
-      report.accountAutomationPaused = true
-      recordJobEvent(auth.organizationId, job.id, 'selector_circuit_breaker_opened', null, {
-        missingFields: report.notFoundFields,
-        selectorConfigVersion: report.selectorConfigVersion,
-        pageLocale: report.pageLocale,
-        scope: 'account',
-      })
-    }
-    if (report.layoutDriftSuspected) {
-      void sendCriticalAlert(
-        {
-          jobId: job.id,
-          accountLabel: job.accountLabel,
-          type: 'layout_drift_suspected',
-          message: selectorCircuit
-            ? `Possível mudança de layout do Facebook: campos não localizados (${report.notFoundFields.join(', ') || 'diversos'}). A automação deste perfil foi pausada para impedir novas tentativas até revisão.`
-            : `Possível mudança de layout do Facebook: campos não localizados (${report.notFoundFields.join(', ') || 'diversos'}). Verifique se o formulário do Marketplace mudou antes de repetir automaticamente.`,
-          details: {
-            notFoundFields: report.notFoundFields,
-            selectorConfigVersion: report.selectorConfigVersion,
-            pageLocale: report.pageLocale,
-            accountAutomationPaused: Boolean(selectorCircuit),
-          },
-        },
-        getAlertCredentials(db, auth.organizationId),
-      )
-    }
     const registeredGroups = marketplaceGroups(auth.organizationId)
-    for (const target of latePublished ? [] : report.selectedGroups) {
-      const parsed = parseGroupTarget(target),
-        group = registeredGroups.find(
-          (item) =>
-            (parsed.groupKey && item.groupKey === parsed.groupKey) ||
-            item.name.toLocaleLowerCase('pt-BR') === parsed.name.toLocaleLowerCase('pt-BR'),
+    const applySelectorAndGroupTelemetry = () => {
+      if (
+        selectorHealth.criticalTotal > 0 ||
+        selectorHealth.missingFields.length > 0 ||
+        selectorHealth.configVersion
+      )
+        recordSelectorHealth(db, auth.organizationId, job.accountId, job.id, selectorHealth)
+      let circuit: { reason: string } | undefined
+      if (report.layoutDriftSuspected && selectorHealth.severe) {
+        circuit = openSelectorCircuitBreaker(
+          db,
+          auth.organizationId,
+          job.accountId,
+          job.id,
+          report.notFoundFields,
         )
-      if (group)
-        db.prepare(
-          'UPDATE marketplace_groups SET success_count=success_count+1,last_found_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?',
-        ).run(group.id, auth.organizationId)
+        report.accountAutomationPaused = true
+        recordJobEvent(auth.organizationId, job.id, 'selector_circuit_breaker_opened', null, {
+          missingFields: report.notFoundFields,
+          selectorConfigVersion: report.selectorConfigVersion,
+          pageLocale: report.pageLocale,
+          scope: 'account',
+        })
+      }
+      for (const target of latePublished ? [] : report.selectedGroups) {
+        const parsed = parseGroupTarget(target),
+          group = registeredGroups.find(
+            (item) =>
+              (parsed.groupKey && item.groupKey === parsed.groupKey) ||
+              item.name.toLocaleLowerCase('pt-BR') === parsed.name.toLocaleLowerCase('pt-BR'),
+          )
+        if (group)
+          db.prepare(
+            'UPDATE marketplace_groups SET success_count=success_count+1,last_found_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?',
+          ).run(group.id, auth.organizationId)
+      }
+      for (const target of latePublished ? [] : report.missingGroups) {
+        const parsed = parseGroupTarget(target),
+          group = registeredGroups.find(
+            (item) =>
+              (parsed.groupKey && item.groupKey === parsed.groupKey) ||
+              item.name.toLocaleLowerCase('pt-BR') === parsed.name.toLocaleLowerCase('pt-BR'),
+          )
+        if (group)
+          db.prepare(
+            'UPDATE marketplace_groups SET failure_count=failure_count+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?',
+          ).run(group.id, auth.organizationId)
+      }
+      return circuit
     }
-    for (const target of latePublished ? [] : report.missingGroups) {
-      const parsed = parseGroupTarget(target),
-        group = registeredGroups.find(
-          (item) =>
-            (parsed.groupKey && item.groupKey === parsed.groupKey) ||
-            item.name.toLocaleLowerCase('pt-BR') === parsed.name.toLocaleLowerCase('pt-BR'),
-        )
-      if (group)
-        db.prepare(
-          'UPDATE marketplace_groups SET failure_count=failure_count+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?',
-        ).run(group.id, auth.organizationId)
-    }
+
     if (report.published) {
       const vehicleId = (
         db
@@ -1644,8 +1855,11 @@ export async function handleExtensionRoute(
           )
           .get(job.id, auth.organizationId) as { vehicleId: number }
       ).vehicleId
-      db.exec('BEGIN')
+      let selectorCircuit: { reason: string } | undefined
+      db.exec('BEGIN IMMEDIATE')
+      let inTx = true
       try {
+        selectorCircuit = applySelectorAndGroupTelemetry()
         db.prepare(
           `UPDATE publication_jobs SET status='completed',publish_attempt_at=NULL,fill_report=?,extension_version=?,result_url=?,error_code=NULL,filled_at=CURRENT_TIMESTAMP,
             last_lease_token=COALESCE(lease_token,last_lease_token),lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
@@ -1698,52 +1912,114 @@ export async function handleExtensionRoute(
             },
           })
         db.exec('COMMIT')
-      } catch (error) {
-        db.exec('ROLLBACK')
-        throw error
+        inTx = false
+      } catch (txError) {
+        if (inTx) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            /* ignore rollback failure */
+          }
+        }
+        throw txError
+      }
+      if (report.layoutDriftSuspected) {
+        void sendCriticalAlert(
+          {
+            jobId: job.id,
+            accountLabel: job.accountLabel,
+            type: 'layout_drift_suspected',
+            message: selectorCircuit
+              ? `Possível mudança de layout do Facebook: campos não localizados (${report.notFoundFields.join(', ') || 'diversos'}). A automação deste perfil foi pausada para impedir novas tentativas até revisão.`
+              : `Possível mudança de layout do Facebook: campos não localizados (${report.notFoundFields.join(', ') || 'diversos'}). Verifique se o formulário do Marketplace mudou antes de repetir automaticamente.`,
+            details: {
+              notFoundFields: report.notFoundFields,
+              selectorConfigVersion: report.selectorConfigVersion,
+              pageLocale: report.pageLocale,
+              accountAutomationPaused: Boolean(selectorCircuit),
+            },
+          },
+          getAlertCredentials(db, auth.organizationId),
+        )
       }
       return send(res, 200, { ok: true, status: 'completed' })
     }
-    db.prepare(
-      `UPDATE publication_jobs SET status='awaiting_confirmation',fill_report=?,extension_version=?,error_code=NULL,filled_at=CURRENT_TIMESTAMP,
-        last_lease_token=COALESCE(lease_token,last_lease_token),lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
-    ).run(
-      JSON.stringify(report),
-      String(b.extensionVersion || '').slice(0, 30),
-      job.id,
-      auth.organizationId,
-    )
-    if (soldInterrupted)
-      db.prepare('UPDATE publication_jobs SET lease_token=? WHERE id=? AND organization_id=?').run(
-        job.leaseToken!,
+
+    let selectorCircuit: { reason: string } | undefined
+    let reviewKind: ReturnType<typeof publicationReviewKind>
+    db.exec('BEGIN IMMEDIATE')
+    let inTx = true
+    try {
+      selectorCircuit = applySelectorAndGroupTelemetry()
+      db.prepare(
+        `UPDATE publication_jobs SET status='awaiting_confirmation',fill_report=?,extension_version=?,error_code=NULL,filled_at=CURRENT_TIMESTAMP,
+          last_lease_token=COALESCE(lease_token,last_lease_token),lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
+      ).run(
+        JSON.stringify(report),
+        String(b.extensionVersion || '').slice(0, 30),
         job.id,
         auth.organizationId,
       )
-    const reviewKind = publicationReviewKind({
-      status: 'awaiting_confirmation',
-      publishAttemptAt: job.publishAttemptAt,
-      fillReport: report,
-    })
-    recordJobEvent(auth.organizationId, job.id, 'filled_waiting_confirmation', null, {
-      reviewKind,
-      filledCount: report.filledCount,
-      totalCount: report.totalCount,
-      imageCount: report.imageCount,
-      advanced: report.advanced,
-      publishAttempted: report.publishAttempted,
-      missing: report.missing,
-      missingGroups: report.missingGroups,
-      flowIssues: report.flowIssues,
-      extensionVersion: String(b.extensionVersion || '').slice(0, 30),
-    })
-    completeExecutionCommand(
-      db,
-      auth.organizationId,
-      job.id,
-      incomingLeaseToken,
-      'awaiting_confirmation',
-      reviewKind || 'awaiting_confirmation',
-    )
+      if (soldInterrupted)
+        db.prepare(
+          'UPDATE publication_jobs SET lease_token=? WHERE id=? AND organization_id=?',
+        ).run(job.leaseToken!, job.id, auth.organizationId)
+      reviewKind = publicationReviewKind({
+        status: 'awaiting_confirmation',
+        publishAttemptAt: job.publishAttemptAt,
+        fillReport: report,
+      })
+      recordJobEvent(auth.organizationId, job.id, 'filled_waiting_confirmation', null, {
+        reviewKind,
+        filledCount: report.filledCount,
+        totalCount: report.totalCount,
+        imageCount: report.imageCount,
+        advanced: report.advanced,
+        publishAttempted: report.publishAttempted,
+        missing: report.missing,
+        missingGroups: report.missingGroups,
+        flowIssues: report.flowIssues,
+        extensionVersion: String(b.extensionVersion || '').slice(0, 30),
+      })
+      completeExecutionCommand(
+        db,
+        auth.organizationId,
+        job.id,
+        incomingLeaseToken,
+        'awaiting_confirmation',
+        reviewKind || 'awaiting_confirmation',
+      )
+      db.exec('COMMIT')
+      inTx = false
+    } catch (txError) {
+      if (inTx) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {
+          /* ignore rollback failure */
+        }
+      }
+      throw txError
+    }
+    if (report.layoutDriftSuspected) {
+      void sendCriticalAlert(
+        {
+          jobId: job.id,
+          accountLabel: job.accountLabel,
+          type: 'layout_drift_suspected',
+          message: selectorCircuit
+            ? `Possível mudança de layout do Facebook: campos não localizados (${report.notFoundFields.join(', ') || 'diversos'}). A automação deste perfil foi pausada para impedir novas tentativas até revisão.`
+            : `Possível mudança de layout do Facebook: campos não localizados (${report.notFoundFields.join(', ') || 'diversos'}). Verifique se o formulário do Marketplace mudou antes de repetir automaticamente.`,
+          details: {
+            notFoundFields: report.notFoundFields,
+            selectorConfigVersion: report.selectorConfigVersion,
+            pageLocale: report.pageLocale,
+            accountAutomationPaused: Boolean(selectorCircuit),
+          },
+        },
+        getAlertCredentials(db, auth.organizationId),
+      )
+    }
     return send(res, 200, { ok: true, status: 'awaiting_confirmation', reviewKind })
   }
 }
