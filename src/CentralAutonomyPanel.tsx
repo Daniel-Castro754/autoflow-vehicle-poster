@@ -24,6 +24,7 @@ import {
   type AutonomyMode,
   type AutonomyReport,
   type PendingSeverity,
+  type PriorityPendingItem,
   type ReadinessReportInput,
 } from './central-autonomy-view-model'
 
@@ -275,13 +276,56 @@ export function CentralAutonomyPanel({
   const kpis = computeOperationalKpis(report, readinessReport)
   const control = summarizeCentralControl(report, error)
   const pendings = buildPriorityPendings(report, readinessReport, error, readinessError)
-  const groupedPendings: Record<PendingSeverity, typeof pendings> = {
+  const groupedPendings: Record<PendingSeverity, PriorityPendingItem[]> = {
     blocker: pendings.filter((item) => item.severity === 'blocker'),
     attention: pendings.filter((item) => item.severity === 'attention'),
     info: pendings.filter((item) => item.severity === 'info'),
   }
   const decisionCount = report?.recentDecisions?.length ?? 0
   const recoveryCount = report?.recentRecoveries?.length ?? 0
+  const envAlertsCount = kpis.criticalReadiness + kpis.commandUnavailable
+  const criticalBreakdown = [
+    `${kpis.openConflicts} conflito(s)`,
+    `${kpis.openAlerts} alerta(s)`,
+    ...(envAlertsCount > 0 ? [`${envAlertsCount} ambiente`] : []),
+  ].join(' · ')
+
+  const renderPendingRow = (
+    item: PriorityPendingItem,
+    meta: (typeof severityMeta)[PendingSeverity],
+  ) => (
+    <div key={item.id} className={meta.itemClass}>
+      <div className="sa-pending-row">
+        <div className="sa-pending-copy">
+          <div className="sa-pending-head">
+            <span className="sa-pill">{item.scopeLabel}</span>
+            <strong>{item.title}</strong>
+          </div>
+          <p className="sa-pending-summary">{item.reason}</p>
+        </div>
+        {item.destination && navigate && (
+          <button
+            type="button"
+            className="readiness-button readiness-button--outline sa-button-compact"
+            onClick={() => navigate(item.destination!)}
+          >
+            Abrir {item.destination} <ArrowRight size={13} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      <details className="sa-pending-more">
+        <summary>Detalhes e ação recomendada</summary>
+        <div className="sa-pending-more-body">
+          <p>
+            <b>Consequência:</b> {item.consequence}
+          </p>
+          <p>
+            <b>Ação recomendada:</b> {item.action}
+          </p>
+        </div>
+      </details>
+    </div>
+  )
 
   return (
     <>
@@ -299,55 +343,70 @@ export function CentralAutonomyPanel({
       {/* 2. Indicadores operacionais */}
       <section className="sa-kpi-grid" aria-label="Indicadores operacionais">
         <article className="sa-kpi-card">
-          <span className="sa-kpi-label">Perfis conectados</span>
+          <span className="sa-kpi-label">Conectados</span>
           <strong className="sa-kpi-value">
-            {kpis.connectedProfiles}/{kpis.totalProfiles}
+            {kpis.available ? `${kpis.connectedProfiles}/${kpis.totalProfiles}` : '—'}
           </strong>
-          <span className="sa-kpi-sub">Com comunicação recente</span>
+          <span className="sa-kpi-sub">
+            {kpis.available ? 'Extensões com sinal recente' : 'API indisponível'}
+          </span>
         </article>
         <article
           className={
             'sa-kpi-card' +
-            (kpis.eligibleProfiles > 0
+            (kpis.available && kpis.eligibleProfiles > 0
               ? ' sa-kpi-card--ok'
               : managed && report?.enabled
                 ? ' sa-kpi-card--warning'
                 : '')
           }
         >
-          <span className="sa-kpi-label">Perfis elegíveis</span>
+          <span className="sa-kpi-label">Elegíveis</span>
           <strong className="sa-kpi-value">
-            {kpis.eligibleProfiles}/{kpis.totalProfiles}
+            {kpis.available ? `${kpis.eligibleProfiles}/${kpis.totalProfiles}` : '—'}
           </strong>
           <span className="sa-kpi-sub">
-            {kpis.authorizedProfiles} autorizado(s) · {kpis.authConfirmedProfiles} Facebook
-            verificado
+            {kpis.available
+              ? `${kpis.authorizedProfiles} autorizado(s) · ${kpis.authConfirmedProfiles} FB verificado`
+              : 'Estado desconhecido'}
           </span>
         </article>
         <article className="sa-kpi-card">
           <span className="sa-kpi-label">Na fila</span>
-          <strong className="sa-kpi-value">{kpis.pendingJobs}</strong>
-          <span className="sa-kpi-sub">Prontos para despacho</span>
+          <strong className="sa-kpi-value">{kpis.available ? kpis.pendingJobs : '—'}</strong>
+          <span className="sa-kpi-sub">
+            {kpis.available ? 'Trabalhos pendentes' : 'Indisponível'}
+          </span>
         </article>
         <article className="sa-kpi-card">
           <span className="sa-kpi-label">Em execução</span>
-          <strong className="sa-kpi-value">{kpis.activeJobs}</strong>
-          <span className="sa-kpi-sub">Reserva ativa no momento</span>
-        </article>
-        <article className={'sa-kpi-card' + (kpis.reviewJobs > 0 ? ' sa-kpi-card--warning' : '')}>
-          <span className="sa-kpi-label">Aguardando revisão</span>
-          <strong className="sa-kpi-value">{kpis.reviewJobs}</strong>
+          <strong className="sa-kpi-value">{kpis.available ? kpis.activeJobs : '—'}</strong>
           <span className="sa-kpi-sub">
-            {kpis.reviewJobs > 0
-              ? 'Bloqueia novos despachos no perfil'
-              : 'Nenhuma revisão pendente'}
+            {kpis.available ? 'Reserva ativa agora' : 'Indisponível'}
+          </span>
+        </article>
+        <article
+          className={
+            'sa-kpi-card' + (kpis.available && kpis.reviewJobs > 0 ? ' sa-kpi-card--warning' : '')
+          }
+        >
+          <span className="sa-kpi-label">Em revisão</span>
+          <strong className="sa-kpi-value">{kpis.available ? kpis.reviewJobs : '—'}</strong>
+          <span className="sa-kpi-sub">
+            {!kpis.available
+              ? 'Indisponível'
+              : kpis.reviewJobs > 0
+                ? 'Bloqueia o perfil afetado'
+                : 'Nenhuma revisão aberta'}
           </span>
         </article>
         <article className={'sa-kpi-card' + (kpis.criticalCount > 0 ? ' sa-kpi-card--danger' : '')}>
-          <span className="sa-kpi-label">Conflitos e alertas</span>
-          <strong className="sa-kpi-value">{kpis.criticalCount}</strong>
+          <span className="sa-kpi-label">Alertas e conflitos</span>
+          <strong className="sa-kpi-value">
+            {kpis.available || kpis.criticalCount > 0 ? kpis.criticalCount : '—'}
+          </strong>
           <span className="sa-kpi-sub">
-            {kpis.openConflicts} conflito(s) · {kpis.openAlerts} alerta(s)
+            {kpis.available || kpis.criticalCount > 0 ? criticalBreakdown : 'Indisponível'}
           </span>
         </article>
       </section>
@@ -355,15 +414,15 @@ export function CentralAutonomyPanel({
       {/* 3. Controle central */}
       <article className="sa-section" aria-label="Central de autonomia">
         <div className="sa-section-head">
-          <div>
+          <div className="sa-section-heading">
             <h2>
               <SlidersHorizontal size={16} aria-hidden="true" /> Controle central
             </h2>
-            <span>
+            <p>
               {report
                 ? `Revisão ${report.revision} · Orquestração central de executores`
                 : 'Consultando estado da política central'}
-            </span>
+            </p>
           </div>
           <div className="sa-action-group">
             <span className={pillClassByTone[control.tone]}>{control.situationLabel}</span>
@@ -378,18 +437,38 @@ export function CentralAutonomyPanel({
           </div>
         </div>
 
-        <dl className="sa-control-grid">
+        <dl className="sa-control-strip">
           <div className="sa-control-metric">
             <dt>Modo de operação</dt>
             <dd>{control.operationModeLabel}</dd>
           </div>
           <div className="sa-control-metric">
-            <dt>Estado real da automação</dt>
-            <dd>{control.realAutomationState}</dd>
+            <dt>Autorização global</dt>
+            <dd>
+              {!report
+                ? 'Indisponível'
+                : !managed
+                  ? 'Não migrado (legado)'
+                  : report.enabled
+                    ? 'Ligada (despacho autorizado)'
+                    : 'Autorização global desligada'}
+            </dd>
           </div>
           <div className="sa-control-metric">
-            <dt>Próxima ação recomendada</dt>
-            <dd>{control.nextRecommendedAction}</dd>
+            <dt>Política aplicada</dt>
+            <dd>
+              {!report
+                ? 'Indisponível'
+                : `${kpis.appliedProfiles}/${kpis.totalProfiles} perfil(is) na rev. ${report.revision}`}
+            </dd>
+          </div>
+          <div className="sa-control-metric">
+            <dt>Capacidade efetiva</dt>
+            <dd>
+              {!report
+                ? 'Indisponível'
+                : `${kpis.eligibleProfiles}/${kpis.totalProfiles} perfil(is) elegível(is)`}
+            </dd>
           </div>
         </dl>
 
@@ -413,18 +492,18 @@ export function CentralAutonomyPanel({
         )}
 
         {!report ? (
-          <p className="health-note">
+          <p className="sa-control-note">
             Política indisponível ou aguardando leitura. Nenhum comando habilitado.
           </p>
         ) : !managed ? (
           <div className="sa-control-actions">
-            <p className="health-note" style={{ margin: 0, flex: '1 1 320px' }}>
-              A migração para o controle central é definitiva e inicia com a execução parada
-              (autorização global desligada) para conferência segura dos perfis.
+            <p className="sa-control-note">
+              <strong>Próxima ação:</strong> {control.nextRecommendedAction} A migração é definitiva
+              e inicia com a execução parada.
             </p>
             <button
               type="button"
-              className="readiness-button readiness-button--primary"
+              className="readiness-button readiness-button--primary sa-button-compact"
               disabled={busy || !report.activationReadiness.ready || report.truncated}
               onClick={() => setConfirmation({ kind: 'activate' })}
             >
@@ -438,7 +517,7 @@ export function CentralAutonomyPanel({
                 <button
                   type="button"
                   className={
-                    'readiness-button ' +
+                    'readiness-button sa-button-compact ' +
                     (!report.enabled ? 'readiness-button--primary' : 'readiness-button--outline')
                   }
                   disabled={busy || report.enabled || report.truncated || !hasActiveProfileMode}
@@ -449,7 +528,7 @@ export function CentralAutonomyPanel({
                 <button
                   type="button"
                   className={
-                    'readiness-button ' +
+                    'readiness-button sa-button-compact ' +
                     (report.enabled ? 'readiness-button--primary' : 'readiness-button--outline')
                   }
                   disabled={busy || !report.enabled}
@@ -458,11 +537,9 @@ export function CentralAutonomyPanel({
                   <PauseCircle size={15} aria-hidden="true" /> Pausar todos
                 </button>
               </div>
-              <span className="sa-meta-stamp">
-                {report.enabled
-                  ? 'Servidor despachando trabalhos autorizados'
-                  : 'Autorização global desligada · trabalhos existentes preservados'}
-              </span>
+              <p className="sa-control-note">
+                <strong>Próxima ação:</strong> {control.nextRecommendedAction}
+              </p>
             </div>
 
             <div className="sa-batch-bar">
@@ -505,7 +582,7 @@ export function CentralAutonomyPanel({
                   })
                 }
               >
-                Aplicar modo aos selecionados
+                Aplicar modo
               </button>
               <button
                 type="button"
@@ -513,7 +590,7 @@ export function CentralAutonomyPanel({
                 disabled={busy || report.truncated || !selected.length}
                 onClick={() => setConfirmation({ kind: 'disable', accountIds: selected })}
               >
-                Desautorizar selecionados
+                Desautorizar
               </button>
               <button
                 type="button"
@@ -581,7 +658,7 @@ export function CentralAutonomyPanel({
         )}
 
         {report?.truncated && (
-          <p role="status" className="health-note" style={{ margin: 0 }}>
+          <p role="status" className="sa-control-note">
             Lista parcial; alterações coletivas indisponíveis.
           </p>
         )}
@@ -590,26 +667,24 @@ export function CentralAutonomyPanel({
       {/* 4. Perfis executores */}
       <article className="sa-section" aria-label="Perfis executores">
         <div className="sa-section-head">
-          <div>
+          <div className="sa-section-heading">
             <h2>
               <Users size={16} aria-hidden="true" /> Perfis executores
             </h2>
-            <span>
+            <p>
               {report
-                ? `${report.profiles.length} perfil(is) cadastrado(s) · conexão, autorização e autenticação exibidas separadamente`
+                ? `${report.profiles.length} perfil(is) cadastrado(s) · conexão, autorização e login no Facebook avaliados separadamente`
                 : 'Aguardando leitura dos perfis'}
-            </span>
+            </p>
           </div>
         </div>
 
         {!report ? (
-          <p className="health-note" style={{ margin: 0 }}>
+          <p className="sa-control-note">
             Nenhum perfil carregado enquanto a política central estiver indisponível.
           </p>
         ) : report.profiles.length === 0 ? (
-          <p className="health-note" style={{ margin: 0 }}>
-            Nenhum perfil social cadastrado nesta organização.
-          </p>
+          <p className="sa-control-note">Nenhum perfil social cadastrado nesta organização.</p>
         ) : (
           <div className="sa-profile-grid">
             {report.profiles.map((profile) => {
@@ -663,19 +738,14 @@ export function CentralAutonomyPanel({
                       )}
                       <div>
                         <strong>{profile.label}</strong>
-                        <span className="sa-meta-stamp" style={{ display: 'block', fontSize: 11 }}>
+                        <span className="sa-meta-stamp">
                           {profile.browserProfile || 'Sem associação Brave'}
                         </span>
                       </div>
                     </div>
-                    <div className="sa-profile-badges">
-                      <span className={card.online ? 'sa-pill sa-pill--ok' : 'sa-pill'}>
-                        {card.connectionLabel}
-                      </span>
-                      <span className={pillClassByTone[card.tone]}>
-                        {card.currentSituationLabel}
-                      </span>
-                    </div>
+                    <span className={card.online ? 'sa-pill sa-pill--ok' : 'sa-pill'}>
+                      {card.connectionLabel}
+                    </span>
                   </div>
 
                   <dl className="sa-profile-facts">
@@ -714,7 +784,7 @@ export function CentralAutonomyPanel({
                         (card.tone === 'danger' ? ' sa-profile-block--danger' : '')
                       }
                     >
-                      <strong>Bloqueio principal:</strong> {card.mainBlockReason}
+                      <strong>Bloqueio:</strong> {card.mainBlockReason}
                     </div>
                   )}
 
@@ -814,15 +884,24 @@ export function CentralAutonomyPanel({
                       <ChevronDown size={14} aria-hidden="true" />
                     </summary>
                     <div className="sa-profile-details-body">
-                      <p>
-                        <strong>Protocolo:</strong> {card.protocolLabel} ·{' '}
-                        <strong>Situação da política:</strong> {card.policyStatusLabel} ·{' '}
-                        <strong>Última comunicação:</strong> {formatShortDateTime(lastContact)}
-                      </p>
-                      <p>
-                        <strong>Instância técnica:</strong> omitida no painel por política de
-                        segurança (validada no servidor).
-                      </p>
+                      <dl className="sa-tech-dl">
+                        <div>
+                          <dt>Protocolo:</dt>
+                          <dd>{card.protocolLabel}</dd>
+                        </div>
+                        <div>
+                          <dt>Situação da política:</dt>
+                          <dd>{card.policyStatusLabel}</dd>
+                        </div>
+                        <div>
+                          <dt>Última comunicação:</dt>
+                          <dd>{formatShortDateTime(lastContact)}</dd>
+                        </div>
+                        <div>
+                          <dt>Instância técnica:</dt>
+                          <dd>Omitida no painel por segurança (validada no servidor)</dd>
+                        </div>
+                      </dl>
                       {profile.policySync && (
                         <p>
                           Política: enviada rev. {profile.policySync.sentRevision} · recebida{' '}
@@ -904,13 +983,14 @@ export function CentralAutonomyPanel({
       {/* 5. Pendências prioritárias */}
       <article className="sa-section" aria-label="Pendências prioritárias">
         <div className="sa-section-head">
-          <div>
+          <div className="sa-section-heading">
             <h2>
               <AlertTriangle size={16} aria-hidden="true" /> Pendências prioritárias
             </h2>
-            <span>
-              Lista consolidada sem duplicações, separando bloqueios globais e restrições por perfil
-            </span>
+            <p>
+              Lista consolidada sem duplicações, diferenciando escopo global, perfil e itens
+              específicos
+            </p>
           </div>
           <div className="sa-action-group">
             {groupedPendings.blocker.length > 0 && (
@@ -931,12 +1011,10 @@ export function CentralAutonomyPanel({
         </div>
 
         {pendings.length === 0 ? (
-          <p className="health-note" style={{ margin: 0 }}>
-            Nenhuma pendência operacional identificada no momento.
-          </p>
+          <p className="sa-control-note">Nenhuma pendência operacional identificada no momento.</p>
         ) : (
           <div className="sa-pending-groups">
-            {(['blocker', 'attention', 'info'] as PendingSeverity[]).map((severity) => {
+            {(['blocker', 'attention'] as PendingSeverity[]).map((severity) => {
               const list = groupedPendings[severity]
               if (!list.length) return null
               const meta = severityMeta[severity]
@@ -946,42 +1024,26 @@ export function CentralAutonomyPanel({
                     <span className={meta.pillClass}>{meta.badge}</span>
                     {meta.heading} ({list.length})
                   </h3>
-                  {list.map((item) => (
-                    <div key={item.id} className={meta.itemClass}>
-                      <div className="sa-pending-copy">
-                        <div className="sa-pending-head">
-                          <span className="sa-pill">{item.scopeLabel}</span>
-                          <strong>{item.title}</strong>
-                        </div>
-                        <p>
-                          <b>Motivo:</b> {item.reason}
-                        </p>
-                        <p>
-                          <b>Consequência:</b> {item.consequence}
-                        </p>
-                        <p>
-                          <b>Ação recomendada:</b> {item.action}
-                        </p>
-                      </div>
-                      {item.destination && navigate && (
-                        <button
-                          type="button"
-                          className="readiness-button readiness-button--outline sa-button-compact"
-                          onClick={() => navigate(item.destination!)}
-                        >
-                          Abrir {item.destination} <ArrowRight size={14} aria-hidden="true" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                  {list.map((item) => renderPendingRow(item, meta))}
                 </div>
               )
             })}
+            {groupedPendings.info.length > 0 && (
+              <details className="sa-info-collapse">
+                <summary>
+                  <span>Informações e recomendações opcionais ({groupedPendings.info.length})</span>
+                  <ChevronDown size={14} aria-hidden="true" />
+                </summary>
+                <div className="sa-pending-group">
+                  {groupedPendings.info.map((item) => renderPendingRow(item, severityMeta.info))}
+                </div>
+              </details>
+            )}
           </div>
         )}
       </article>
 
-      {/* 6. Integrações, segurança e recuperação + 7. Assistente de correção guiada (injetados na ordem exata pela página) */}
+      {/* 6. Integrações, segurança e recuperação + 7. Assistente de correção guiada */}
       {children}
 
       {/* 8. Histórico e detalhes técnicos */}
@@ -992,7 +1054,7 @@ export function CentralAutonomyPanel({
             <div>
               <strong>Histórico e detalhes técnicos</strong>
               <small>
-                Decisões recentes do orquestrador, recuperações automáticas e referências
+                Decisões recentes do orquestrador, recuperações automáticas e totais 24h
               </small>
             </div>
           </div>
@@ -1003,7 +1065,7 @@ export function CentralAutonomyPanel({
           </div>
         </summary>
         <div className="sa-collapsible-body">
-          <p className="health-note" style={{ margin: 0 }}>
+          <p className="sa-control-note">
             <strong>Histórico do orquestrador:</strong> o servidor decide o despacho por perfil nos
             modos desativado, manual, supervisionado e autônomo completo (full), com revalidação de
             política, estoque e conflitos antes de qualquer publicação.
@@ -1019,9 +1081,7 @@ export function CentralAutonomyPanel({
                   </div>
                 ))
               ) : (
-                <p className="health-note" style={{ margin: 0 }}>
-                  Nenhuma decisão recente registrada.
-                </p>
+                <p className="sa-control-note">Nenhuma decisão recente registrada.</p>
               )}
             </div>
             <div className="sa-history-list">
@@ -1034,14 +1094,14 @@ export function CentralAutonomyPanel({
                   </div>
                 ))
               ) : (
-                <p className="health-note" style={{ margin: 0 }}>
+                <p className="sa-control-note">
                   Nenhuma recuperação automática recente registrada.
                 </p>
               )}
             </div>
           </div>
           {report?.summary && (
-            <p className="health-note" style={{ margin: 0 }}>
+            <p className="sa-control-note">
               <ShieldAlert size={13} aria-hidden="true" /> Totais 24h:{' '}
               {report.summary.recoveries24h} recuperação(ões) · {report.summary.errorJobsCount}{' '}
               trabalho(s) em erro · {report.summary.compatibleProfiles} perfil(is) no Protocolo 3.

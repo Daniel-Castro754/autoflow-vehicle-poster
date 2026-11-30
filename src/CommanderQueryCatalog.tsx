@@ -1,4 +1,7 @@
 import { useEffect, useState } from 'react'
+import { Database } from 'lucide-react'
+import { CollapsibleSection, StatusBadge } from './ui'
+
 type Api = <T = Record<string, unknown>>(path: string, options?: RequestInit) => Promise<T>
 type Tool = {
   name: string
@@ -10,6 +13,7 @@ type Tool = {
     properties: Record<string, { type: string; description: string; enum?: string[] }>
   }
 }
+
 export function CommanderQueryCatalog({ api }: { api: Api }) {
   const [tools, setTools] = useState<Tool[]>([])
   const [error, setError] = useState('')
@@ -27,20 +31,19 @@ export function CommanderQueryCatalog({ api }: { api: Api }) {
     }
   }, [api])
   return (
-    <article className="module-card ai-card">
-      <div className="module-head">
-        <div>
-          <h2>AI Commander — catálogo de consultas</h2>
-          <span>{tools.length} ferramentas · somente leitura</span>
-        </div>
-      </div>
-      <p>
-        Consultas estruturadas disponíveis para o futuro agente. Não enviam dados à IA nesta etapa e
-        não alteram o sistema.
-      </p>
+    <CollapsibleSection
+      title="AI Commander — catálogo de consultas"
+      subtitle="Consultas estruturadas somente leitura disponíveis para o agente (sem alterações no sistema)"
+      icon={<Database size={16} />}
+      meta={<StatusBadge tone="neutral">{tools.length} ferramentas</StatusBadge>}
+    >
       {error && <p role="status">{error}</p>}
-      <details>
-        <summary>Ver ferramentas e parâmetros</summary>
+      <div
+        className="ai-catalog-table-wrap"
+        role="region"
+        aria-label="Ferramentas de consulta"
+        tabIndex={0}
+      >
         <table>
           <thead>
             <tr>
@@ -52,7 +55,9 @@ export function CommanderQueryCatalog({ api }: { api: Api }) {
           <tbody>
             {tools.map((t) => (
               <tr key={t.name}>
-                <td>{t.name}</td>
+                <td>
+                  <code>{t.name}</code>
+                </td>
                 <td>{t.description}</td>
                 <td>
                   {Object.keys(t.parameters.properties)
@@ -63,7 +68,7 @@ export function CommanderQueryCatalog({ api }: { api: Api }) {
             ))}
           </tbody>
         </table>
-      </details>
-    </article>
+      </div>
+    </CollapsibleSection>
   )
 }

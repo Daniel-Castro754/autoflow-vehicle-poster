@@ -185,16 +185,20 @@ export type ReadinessReportInput = {
 export type Tone = 'ok' | 'active' | 'warning' | 'danger' | 'neutral'
 
 export type OperationalKpis = {
+  available: boolean
   connectedProfiles: number
   totalProfiles: number
   eligibleProfiles: number
   authorizedProfiles: number
   authConfirmedProfiles: number
+  appliedProfiles: number
   pendingJobs: number
   activeJobs: number
   reviewJobs: number
   openConflicts: number
   openAlerts: number
+  criticalReadiness: number
+  commandUnavailable: number
   criticalCount: number
 }
 
@@ -232,7 +236,7 @@ export type PendingSeverity = 'blocker' | 'attention' | 'info'
 export type PriorityPendingItem = {
   id: string
   severity: PendingSeverity
-  scope: 'global' | 'profile'
+  scope: 'global' | 'profile' | 'job' | 'environment'
   scopeLabel: string
   title: string
   reason: string
@@ -297,6 +301,7 @@ export function computeOperationalKpis(
   autonomy: AutonomyReport | null,
   readiness: ReadinessReportInput | null,
 ): OperationalKpis {
+  const available = autonomy !== null
   const profiles = autonomy?.profiles ?? []
   const totalProfiles = profiles.length
   const connectedProfiles =
@@ -307,6 +312,11 @@ export function computeOperationalKpis(
   ).length
   const authorizedProfiles = profiles.filter((p) => Boolean(p.executor?.profileAuthorized)).length
   const authConfirmedProfiles = profiles.filter((p) => Boolean(p.executor?.authConfirmed)).length
+  const appliedProfiles = profiles.filter(
+    (p) =>
+      p.policySync?.state === 'applied' ||
+      (autonomy !== null && p.application?.revision === autonomy.revision),
+  ).length
   const pendingJobs = autonomy?.summary?.pendingJobsCount ?? 0
   const activeJobs = autonomy?.summary?.activeJobsCount ?? 0
   const reviewJobs = autonomy?.summary?.reviewJobsCount ?? 0
@@ -314,20 +324,25 @@ export function computeOperationalKpis(
   const openAlerts = autonomy?.summary?.alerts24h ?? 0
   const criticalReadiness =
     readiness?.checks.filter(
-      (c) => c.status === 'attention' && (c.id === 'vault' || c.id === 'jobs'),
+      (c) =>
+        c.status === 'attention' && (c.id === 'vault' || (c.id === 'jobs' && reviewJobs === 0)),
     ).length ?? 0
   const commandUnavailable = autonomy?.activationReadiness.commandStateUnavailable ? 1 : 0
   return {
+    available,
     connectedProfiles,
     totalProfiles,
     eligibleProfiles,
     authorizedProfiles,
     authConfirmedProfiles,
+    appliedProfiles,
     pendingJobs,
     activeJobs,
     reviewJobs,
     openConflicts,
     openAlerts,
+    criticalReadiness,
+    commandUnavailable,
     criticalCount: openConflicts + openAlerts + criticalReadiness + commandUnavailable,
   }
 }
@@ -701,12 +716,12 @@ export function buildPriorityPendings(
       pushUnique({
         id: 'global:open_conflicts',
         severity: 'blocker',
-        scope: 'global',
-        scopeLabel: 'Global',
+        scope: 'job',
+        scopeLabel: 'Publicações afetadas',
         title: `${count} conflito(s) de resultado aberto(s)`,
         reason: 'O servidor recebeu evidências divergentes para publicações recentes.',
         consequence:
-          'Os trabalhos em conflito ficam em quarentena para evitar publicação duplicada.',
+          'Somente os veículos/trabalhos em conflito ficam em quarentena para evitar duplicidade.',
         action:
           'Abra Publicações, confira Seus classificados no Facebook e reconcilie cada conflito.',
         destination: 'Publicações',
@@ -718,11 +733,11 @@ export function buildPriorityPendings(
       pushUnique({
         id: 'global:review_jobs',
         severity: 'blocker',
-        scope: 'global',
-        scopeLabel: 'Global',
+        scope: 'profile',
+        scopeLabel: 'Perfis / itens em revisão',
         title: `${count} publicação(ões) aguardando confirmação`,
         reason: 'Há execuções concluídas ou incertas pendentes de revisão humana.',
-        consequence: 'Perfis com itens em revisão não recebem novos despachos automáticos.',
+        consequence: 'Apenas os perfis com itens em revisão deixam de receber novos despachos.',
         action: 'Revise e confirme ou cancele os itens pendentes em Publicações.',
         destination: 'Publicações',
       })
@@ -940,7 +955,7 @@ export function buildPriorityPendings(
       pushUnique({
         id: `readiness:${check.id}`,
         severity,
-        scope: 'global',
+        scope: 'environment',
         scopeLabel: 'Ambiente',
         title: check.title,
         reason: check.detail,
