@@ -22,6 +22,7 @@ import {
   Upload,
   X,
 } from 'lucide-react'
+import { isAbortError, type ToastTone } from './api-client'
 import { FieldLabel, HelpTip } from './HelpTip'
 import { DrawerFocusGuard } from './DrawerFocusGuard'
 import { KpiCard, KpiGrid } from './ui'
@@ -183,7 +184,7 @@ export default function VehiclesView({
   vehicles: VehicleRecord[]
   accounts: AccountOption[]
   reload: () => Promise<void>
-  notify: (message: string) => void
+  notify: (message: string, tone?: ToastTone, durationMs?: number) => void
 }) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('Todos')
@@ -215,6 +216,10 @@ export default function VehiclesView({
     folderInputRef.current?.setAttribute('webkitdirectory', '')
   }, [])
   const deferredQuery = useDeferredValue(query)
+  const notifyRef = useRef(notify)
+  useEffect(() => {
+    notifyRef.current = notify
+  }, [notify])
 
   function changeStatusFilter(next: string) {
     setStatus(next)
@@ -225,6 +230,7 @@ export default function VehiclesView({
 
   useEffect(() => {
     let active = true
+    const controller = new AbortController()
     const params = new URLSearchParams({
       page: String(page),
       limit: '25',
@@ -232,8 +238,8 @@ export default function VehiclesView({
       status,
     })
     void Promise.all([
-      api<VehiclePage>(`/vehicles/paged?${params}`),
-      api<VehicleSummary>('/vehicles/summary'),
+      api<VehiclePage>(`/vehicles/paged?${params}`, { signal: controller.signal }),
+      api<VehicleSummary>('/vehicles/summary', { signal: controller.signal }),
     ])
       .then(([result, counts]) => {
         if (!active) return
@@ -243,15 +249,20 @@ export default function VehiclesView({
         if (result.pagination.currentPage !== page) setPage(result.pagination.currentPage)
       })
       .catch((error) => {
-        if (active) notify(error instanceof Error ? error.message : 'Erro ao carregar veículos')
+        if (!active || isAbortError(error)) return
+        notifyRef.current(
+          error instanceof Error ? error.message : 'Erro ao carregar veículos',
+          'error',
+        )
       })
       .finally(() => {
         if (active) setPageLoading(false)
       })
     return () => {
       active = false
+      controller.abort()
     }
-  }, [api, deferredQuery, status, page, refreshVersion, notify])
+  }, [api, deferredQuery, status, page, refreshVersion])
 
   const filtered = pageVehicles
   const allSelected = filtered.length > 0 && filtered.every((vehicle) => selected.has(vehicle.id))
@@ -314,10 +325,11 @@ export default function VehiclesView({
       setMenu(null)
       notify(
         `${result.deleted} veículo${result.deleted === 1 ? '' : 's'} excluído${result.deleted === 1 ? '' : 's'}.`,
+        'success',
       )
       await reload()
     } catch (error) {
-      notify(error instanceof Error ? error.message : 'Erro ao excluir veículos')
+      notify(error instanceof Error ? error.message : 'Erro ao excluir veículos', 'error')
     }
   }
 
@@ -331,10 +343,14 @@ export default function VehiclesView({
         result.reviewJobs
           ? 'Veículo vendido. Há publicações em andamento para conferir no Facebook; revise em Publicações.'
           : 'Veículo vendido. Trabalhos pendentes foram cancelados; remova os anúncios que já estavam publicados.',
+        result.reviewJobs ? 'warning' : 'success',
       )
       await reload()
     } catch (error) {
-      notify(error instanceof Error ? error.message : 'Erro ao marcar veículo como vendido')
+      notify(
+        error instanceof Error ? error.message : 'Erro ao marcar veículo como vendido',
+        'error',
+      )
     }
   }
 
@@ -350,6 +366,7 @@ export default function VehiclesView({
     if (invalid.length) {
       notify(
         'Use o padrão CODIGO__01.jpg para cada foto. Arquivos com nome inválido: ' + invalid.length,
+        'warning',
       )
       return
     }
@@ -378,7 +395,7 @@ export default function VehiclesView({
         return total + Math.min(images.length, Math.max(0, 20 - count))
       }, 0)
       if (!planned) {
-        notify('Nenhuma foto corresponde a um código de estoque com espaço disponível.')
+        notify('Nenhuma foto corresponde a um código de estoque com espaço disponível.', 'warning')
         return
       }
       if (
@@ -426,10 +443,14 @@ export default function VehiclesView({
           ' falha(s), ' +
           unmatched.size +
           ' código(s) não localizado(s).',
+        failures > 0 ? 'warning' : 'success',
       )
       await reload()
     } catch (error) {
-      notify(error instanceof Error ? error.message : 'Não foi possível importar as fotos.')
+      notify(
+        error instanceof Error ? error.message : 'Não foi possível importar as fotos.',
+        'error',
+      )
     } finally {
       setImportingPhotos(false)
       if (photoInputRef.current) photoInputRef.current.value = ''
@@ -440,11 +461,14 @@ export default function VehiclesView({
     if (!file) return
     const isZip = file.name.toLowerCase().endsWith('.zip')
     if (!isZip && !file.name.toLowerCase().endsWith('.csv')) {
-      notify('Selecione um arquivo CSV ou ZIP.')
+      notify('Selecione um arquivo CSV ou ZIP.', 'warning')
       return
     }
     if (file.size > (isZip ? 48 : 2) * 1024 * 1024) {
-      notify(isZip ? 'O ZIP deve ter no máximo 48 MB.' : 'O CSV deve ter no máximo 2 MB.')
+      notify(
+        isZip ? 'O ZIP deve ter no máximo 48 MB.' : 'O CSV deve ter no máximo 2 MB.',
+        'warning',
+      )
       return
     }
     const mode = window.confirm(
@@ -486,7 +510,7 @@ export default function VehiclesView({
           .join('\n'),
       )
       if (!proceed) {
-        notify('Sincronização cancelada: nenhuma alteração realizada.')
+        notify('Sincronização cancelada: nenhuma alteração realizada.', 'info')
         return
       }
       const result = await api<ImportSummary>('/vehicles/import', {
@@ -495,6 +519,7 @@ export default function VehiclesView({
       })
       notify(
         `CSV processado: ${result.created} novo(s), ${result.updated} atualizado(s), ${result.skipped} ignorado(s), ${result.failed} com erro.`,
+        result.failed > 0 ? 'warning' : 'success',
       )
       if (result.errors.length) {
         window.alert(
@@ -507,7 +532,7 @@ export default function VehiclesView({
       setPage(1)
       await reload()
     } catch (error) {
-      notify(error instanceof Error ? error.message : 'Erro ao importar CSV')
+      notify(error instanceof Error ? error.message : 'Erro ao importar CSV', 'error')
     } finally {
       setImporting(false)
       if (importInputRef.current) importInputRef.current.value = ''
@@ -540,7 +565,10 @@ export default function VehiclesView({
       if (!preview.previewDigest) throw new Error('Não foi possível validar a prévia da pasta.')
       setPackagePreview({ zipBase64, mode, summary: preview })
     } catch (error) {
-      notify(error instanceof Error ? error.message : 'Falha ao preparar a pasta de estoque.')
+      notify(
+        error instanceof Error ? error.message : 'Falha ao preparar a pasta de estoque.',
+        'error',
+      )
     } finally {
       setImporting(false)
       if (folderInputRef.current) folderInputRef.current.value = ''
@@ -562,6 +590,7 @@ export default function VehiclesView({
       setPackagePreview(null)
       notify(
         `Pacote importado: ${result.created} novos, ${result.updated} atualizados, ${result.photos || 0} fotos, ${result.skipped} ignorados, ${result.failed} erros.`,
+        result.failed > 0 ? 'warning' : 'success',
       )
       if (result.errors.length)
         window.alert(
@@ -574,7 +603,10 @@ export default function VehiclesView({
       await reload()
     } catch (error) {
       setPackagePreview(null)
-      notify(error instanceof Error ? error.message : 'Falha na importação. Gere uma nova prévia.')
+      notify(
+        error instanceof Error ? error.message : 'Falha na importação. Gere uma nova prévia.',
+        'error',
+      )
     } finally {
       setImporting(false)
     }
@@ -1552,12 +1584,23 @@ function VehicleDrawer({
     'vendedor',
   )
 
+  const vehicleId = vehicle?.id
   useEffect(() => {
-    if (vehicle)
-      api<{ images: ImageRecord[] }>(`/vehicles/${vehicle.id}/images`)
-        .then((data) => setImages(data.images))
-        .catch(() => setImages([]))
-  }, [api, vehicle])
+    if (!vehicleId) return
+    let active = true
+    const controller = new AbortController()
+    api<{ images: ImageRecord[] }>(`/vehicles/${vehicleId}/images`, { signal: controller.signal })
+      .then((data) => {
+        if (active) setImages(data.images)
+      })
+      .catch((cause) => {
+        if (active && !isAbortError(cause)) setImages([])
+      })
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [api, vehicleId])
 
   async function upload(vehicleId: number) {
     for (const file of files.slice(0, 20 - images.length)) {

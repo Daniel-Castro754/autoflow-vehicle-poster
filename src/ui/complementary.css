@@ -280,7 +280,7 @@
   position: fixed;
   right: 18px;
   bottom: 18px;
-  z-index: 90;
+  z-index: 220;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -298,6 +298,44 @@
 .app-shell .toast svg {
   color: var(--af-primary);
   flex-shrink: 0;
+}
+
+.app-shell .toast--success {
+  border-color: var(--af-ok-border, color-mix(in srgb, var(--af-primary) 45%, var(--af-border)));
+}
+
+.app-shell .toast--success svg {
+  color: var(--af-ok-fg, var(--af-primary));
+}
+
+.app-shell .toast--error {
+  border-color: var(--af-danger-border, var(--af-danger));
+  background: var(--af-danger-bg, var(--af-surface));
+  color: var(--af-danger-fg, var(--af-danger));
+}
+
+.app-shell .toast--error svg {
+  color: var(--af-danger-fg, var(--af-danger));
+}
+
+.app-shell .toast--warning {
+  border-color: var(--af-warn-border, var(--af-warning, #d97706));
+  background: var(--af-warn-bg, var(--af-surface));
+  color: var(--af-warn-fg, var(--af-text));
+}
+
+.app-shell .toast--warning svg {
+  color: var(--af-warn-fg, var(--af-warning, #d97706));
+}
+
+.app-shell .toast--info {
+  border-color: var(--af-info-border, var(--af-border));
+  background: var(--af-info-bg, var(--af-surface));
+  color: var(--af-info-fg, var(--af-text));
+}
+
+.app-shell .toast--info svg {
+  color: var(--af-info-fg, var(--af-primary));
 }
 
 .app-shell .inline-message {

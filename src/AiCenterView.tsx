@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react'
+import { isAbortError } from './api-client'
 import { CommanderQueryCatalog } from './CommanderQueryCatalog'
 import { StatusBadge } from './ui'
 import {
@@ -232,7 +233,8 @@ export function AiCenterView({
 
   useEffect(() => {
     let active = true
-    api<{ ok: boolean; audit: InventoryAudit }>('/ai/audit')
+    const controller = new AbortController()
+    api<{ ok: boolean; audit: InventoryAudit }>('/ai/audit', { signal: controller.signal })
       .then((res) => {
         if (!active) return
         if (res.ok) {
@@ -240,14 +242,15 @@ export function AiCenterView({
           setAuditError(false)
         } else setAuditError(true)
       })
-      .catch(() => {
-        if (active) setAuditError(true)
+      .catch((cause) => {
+        if (active && !isAbortError(cause)) setAuditError(true)
       })
       .finally(() => {
         if (active) setLoadingAudit(false)
       })
     return () => {
       active = false
+      controller.abort()
     }
   }, [api])
 
@@ -266,9 +269,11 @@ export function AiCenterView({
 
   useEffect(() => {
     let active = true
+    const controller = new AbortController()
+    const opts = { signal: controller.signal }
     Promise.all([
-      api<{ history: AiOperationEvent[] }>('/ai/history'),
-      api<AiProviderStatus>('/ai/provider-status'),
+      api<{ history: AiOperationEvent[] }>('/ai/history', opts),
+      api<AiProviderStatus>('/ai/provider-status', opts),
     ])
       .then(([log, status]) => {
         if (active) {
@@ -279,6 +284,7 @@ export function AiCenterView({
       .catch(() => {})
     return () => {
       active = false
+      controller.abort()
     }
   }, [api])
 

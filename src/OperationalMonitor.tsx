@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { isAbortError } from './api-client'
 
 type Profile = {
   id: number
@@ -215,6 +216,7 @@ export function OperationalMonitor({
   useEffect(() => {
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
+    const controller = new AbortController()
     const query = new URLSearchParams({ category, hours, limit: '30' })
     if (account) query.set('accountId', account)
     if (vehicle) query.set('vehicleId', vehicle)
@@ -222,13 +224,15 @@ export function OperationalMonitor({
     if (consumerCursor) query.set('consumerBeforeId', String(consumerCursor))
     async function load() {
       try {
-        const result = await api<Snapshot>('/operations/monitor?' + query)
+        const result = await api<Snapshot>('/operations/monitor?' + query, {
+          signal: controller.signal,
+        })
         if (active) {
           setData(result)
           setError('')
         }
-      } catch {
-        if (active)
+      } catch (cause) {
+        if (active && !isAbortError(cause))
           setError('Não foi possível atualizar. Dados anteriores podem estar desatualizados.')
       } finally {
         if (active && !cursor && !consumerCursor) timer = setTimeout(() => void load(), 30000)
@@ -237,6 +241,7 @@ export function OperationalMonitor({
     void load()
     return () => {
       active = false
+      controller.abort()
       clearTimeout(timer)
     }
   }, [api, account, vehicle, category, hours, cursor, consumerCursor, refresh])

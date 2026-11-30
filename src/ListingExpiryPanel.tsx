@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { isAbortError } from './api-client'
 import type { FormEvent } from 'react'
 import {
   CalendarClock,
@@ -169,14 +170,17 @@ export function ListingExpiryPanel({
   useEffect(() => {
     let active = true
     let loading = false
+    const controller = new AbortController()
     async function refresh() {
       if (loading) return
       loading = true
       try {
-        const next = await api<Overview>('/publications/listing-expiry?page=' + page)
+        const next = await api<Overview>('/publications/listing-expiry?page=' + page, {
+          signal: controller.signal,
+        })
         if (active) setData(next)
       } catch (error) {
-        if (active)
+        if (active && !isAbortError(error))
           setMessage(error instanceof Error ? error.message : 'Falha ao consultar validade.')
       } finally {
         loading = false
@@ -186,6 +190,7 @@ export function ListingExpiryPanel({
     const timer = window.setInterval(() => void refresh(), 60_000)
     return () => {
       active = false
+      controller.abort()
       window.clearInterval(timer)
     }
   }, [api, page, revision, refreshVersion])

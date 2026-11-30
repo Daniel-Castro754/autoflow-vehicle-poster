@@ -61,7 +61,7 @@ const templates: Record<string, GuideTemplate> = {
   ai: {
     priority: 'normal',
     title: 'Revisar provedor de IA',
-    summary: 'Confira a seleção Gemini/OpenAI e a configuração da chave correspondente.',
+    summary: 'Confira a seleção Gemini/OpenAI/DeepSeek e a configuração da chave correspondente.',
     reason: 'O provedor escolhido não possui a configuração local mínima encontrada.',
     steps: [
       'Abra a Central de IA e verifique se o provedor selecionado corresponde ao serviço desejado.',
