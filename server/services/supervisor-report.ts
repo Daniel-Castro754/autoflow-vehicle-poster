@@ -89,7 +89,7 @@ export function centralAutonomyLines(
     .prepare(
       'SELECT central_managed managed,enabled,revision FROM autonomy_policies WHERE organization_id=?',
     )
-    .get(org)
+    .get(org) as { managed: number; enabled: number; revision: number } | undefined
   if (!policy) return ['Controle central: indisponível.']
   if (policy.managed !== 1) return ['Controle central: migração não ativada.']
   const report = autonomyPolicyReport(db, org)
@@ -100,11 +100,24 @@ export function centralAutonomyLines(
       Date.parse(p.application.reportedAt) <= now &&
       now - Date.parse(p.application.reportedAt) <= 90000,
   )
+  const summary = report.summary
+  const hasFull = (summary?.modesCount.full ?? 0) > 0
   const lines = [
     'Controle central: ' +
       (policy.enabled === 1 ? 'autorizado' : 'pausado') +
       ' · revisão ' +
       policy.revision +
+      ' · protocolo ' +
+      report.protocolVersion +
+      '.',
+    'Modos: full ' +
+      (summary?.modesCount.full ?? 0) +
+      ' · supervisionado ' +
+      (summary?.modesCount.supervised ?? 0) +
+      ' · manual ' +
+      (summary?.modesCount.manual ?? 0) +
+      ' · desativado ' +
+      (summary?.modesCount.disabled ?? 0) +
       '.',
     'Consumo desejado: ' +
       wanted.length +
@@ -112,9 +125,32 @@ export function centralAutonomyLines(
       applied.length +
       (report.truncated ? ' (lista parcial)' : '') +
       '.',
+    'Perfis online: ' +
+      (summary?.onlineProfiles ?? 0) +
+      ' · offline: ' +
+      (summary?.offlineProfiles ?? 0) +
+      ' · Protocolo 3: ' +
+      (summary?.compatibleProfiles ?? 0) +
+      '.',
   ]
+  if (summary) {
+    lines.push(
+      'Fila: ' +
+        summary.pendingJobsCount +
+        ' pendente(s) · ' +
+        summary.activeJobsCount +
+        ' em execução · ' +
+        summary.reviewJobsCount +
+        ' revisão · ' +
+        summary.errorJobsCount +
+        ' erro(s) · recuperações 24h: ' +
+        summary.recoveries24h +
+        '.',
+    )
+  }
   if (!compact) {
     for (const p of report.profiles.slice(0, 12)) {
+      const conn = p.executor?.extensionConnected ? 'online' : 'offline'
       const state =
         p.observed?.state === 'execution_or_review'
           ? 'execução/revisão'
@@ -122,28 +158,123 @@ export function centralAutonomyLines(
             ? 'pausa no servidor'
             : p.synchronization.localPause && p.synchronization.localPause !== 'none'
               ? 'pausa local (' + p.synchronization.localPause + ')'
-              : applied.some((x) => x.accountId === p.accountId)
-                ? 'consumo autorizado reportado'
-                : p.application
-                  ? 'consumo parado reportado'
-                  : p.synchronization.state === 'not_reported'
-                    ? 'sem sinal recente'
-                    : 'aplicação não confirmada'
+              : p.activeCommand
+                ? 'comando ' + p.activeCommand.deliveryState + ' (#' + p.activeCommand.jobId + ')'
+                : applied.some((x) => x.accountId === p.accountId)
+                  ? 'consumo autorizado reportado'
+                  : p.application
+                    ? 'consumo parado reportado'
+                    : p.synchronization.state === 'not_reported'
+                      ? 'sem sinal recente'
+                      : 'aplicação não confirmada'
+      const block = p.executor?.blockReason ? ' · ' + p.executor.blockReason.slice(0, 80) : ''
       lines.push(
-        'Perfil #' +
-          p.accountId +
-          ': ' +
-          (p.desiredAutomaticConsumption ? 'desejado consumir' : 'desejado parado') +
-          ' · ' +
-          state +
-          '.',
+        'Perfil #' + p.accountId + ' [' + p.desiredMode + '/' + conn + ']: ' + state + block + '.',
       )
     }
     if (report.profiles.length > 12)
       lines.push('Outros perfis: ' + (report.profiles.length - 12) + '. Consulte o painel.')
   }
-  lines.push('Modo supervisionado; não comprova login ou publicação.')
+  lines.push(
+    hasFull
+      ? 'Modos centrais ativos (inclui full com revalidação); presença não comprova login ou publicação.'
+      : 'Controle central ativo (sem modo full); presença não comprova login ou publicação.',
+  )
   return lines
+}
+
+export function queueStatusLines(db: DatabaseSync, org: number, now = Date.now()) {
+  const counts = db
+    .prepare(
+      'SELECT status,COUNT(*) n FROM publication_jobs WHERE organization_id=? GROUP BY status',
+    )
+    .all(org) as Array<{ status: string; n: number }>
+  const count = (s: string) => counts.find((r) => r.status === s)?.n ?? 0
+  let activeCommands: number
+  try {
+    activeCommands = (
+      db
+        .prepare(
+          "SELECT COUNT(*) n FROM central_execution_commands WHERE organization_id=? AND delivery_state IN ('issued','delivered','acknowledged','started')",
+        )
+        .get(org) as { n: number }
+    ).n
+  } catch {
+    activeCommands = 0
+  }
+  const recoveries24h = (
+    db
+      .prepare(
+        `SELECT COUNT(*) n FROM publication_job_events
+         WHERE organization_id=? AND datetime(created_at)>=datetime('now','-24 hours')
+           AND event_type IN ('stalled_recovered','auto_retry_scheduled','late_publish_confirmed','central_command_expired','reassigned')`,
+      )
+      .get(org) as { n: number }
+  ).n
+  const upcoming = db
+    .prepare(
+      `SELECT j.id,j.scheduled_at scheduledAt,COALESCE(a.label,'Perfil') label
+       FROM publication_jobs j
+       LEFT JOIN social_accounts a ON a.id=j.social_account_id AND a.organization_id=j.organization_id
+       WHERE j.organization_id=? AND j.status='pending' AND j.paused=0
+       ORDER BY COALESCE(j.scheduled_at,j.created_at) ASC,j.id ASC LIMIT 5`,
+    )
+    .all(org) as Array<{ id: number; scheduledAt: string | null; label: string }>
+  const failures = db
+    .prepare(
+      `SELECT j.id,j.error_code errorCode,COALESCE(a.label,'Perfil') label
+       FROM publication_jobs j
+       LEFT JOIN social_accounts a ON a.id=j.social_account_id AND a.organization_id=j.organization_id
+       WHERE j.organization_id=? AND j.status='error'
+       ORDER BY j.updated_at DESC,j.id DESC LIMIT 3`,
+    )
+    .all(org) as Array<{ id: number; errorCode: string | null; label: string }>
+
+  const lines = [
+    '📋 AutoFlow — fila e execuções',
+    'Pendentes: ' +
+      count('pending') +
+      ' · Em execução: ' +
+      count('filling') +
+      ' (comandos ativos: ' +
+      activeCommands +
+      ')',
+    'Aguardando revisão: ' +
+      count('awaiting_confirmation') +
+      ' · Com erro: ' +
+      count('error') +
+      ' · Recuperações (24h): ' +
+      recoveries24h,
+    ...centralAutonomyLines(db, org, true, now),
+  ]
+  if (upcoming.length) {
+    lines.push('Próximos agendamentos:')
+    for (const item of upcoming) {
+      const label = String(item.label).replace(/\s+/g, ' ').slice(0, 32)
+      lines.push(
+        '• #' +
+          item.id +
+          ' (' +
+          label +
+          ') · ' +
+          (item.scheduledAt ? item.scheduledAt : 'imediato'),
+      )
+    }
+  } else {
+    lines.push('Nenhum trabalho pendente na fila.')
+  }
+  if (failures.length) {
+    lines.push('Falhas recentes:')
+    for (const fail of failures) {
+      const label = String(fail.label).replace(/\s+/g, ' ').slice(0, 32)
+      const reason = String(fail.errorCode || 'erro não detalhado')
+        .replace(/\s+/g, ' ')
+        .slice(0, 70)
+      lines.push('• #' + fail.id + ' (' + label + '): ' + reason)
+    }
+  }
+  lines.push('Consulta somente leitura. Nenhuma ação foi executada.')
+  return lines.join('\n').slice(0, 3900)
 }
 export function supervisorReport(db: DatabaseSync, org: number, compact = false, now = Date.now()) {
   const snapshot = operationalRecommendations(db, org, 3)
