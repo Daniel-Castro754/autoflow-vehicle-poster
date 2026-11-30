@@ -1581,41 +1581,67 @@ function Login({
       <section className="login-aside">
         <div className="brand light">
           <span className="brand-mark">
-            <Car size={22} />
+            <Car size={20} />
           </span>
           <span>AutoFlow</span>
         </div>
-        <div>
+        <div className="login-aside-body">
           <span className="eyebrow light-text">OPERAÇÃO MULTICONTA</span>
-          <h1>Seu estoque pronto para vender, em um só lugar.</h1>
+          <h1>Seu estoque pronto para publicar, com autonomia centralizada.</h1>
           <p>
-            Organize veículos, vendedores e filas de publicação sem compartilhar credenciais
-            pessoais.
+            Gerencie veículos, perfis Brave e filas de publicação em um único painel, sem
+            compartilhar credenciais pessoais.
           </p>
+          <ul className="login-highlights">
+            <li>
+              <Check size={14} aria-hidden="true" />
+              <span>Sessões do Facebook permanecem no perfil local do Brave</span>
+            </li>
+            <li>
+              <Check size={14} aria-hidden="true" />
+              <span>Orquestração central com limites operacionais e auditoria</span>
+            </li>
+            <li>
+              <Check size={14} aria-hidden="true" />
+              <span>Proteção contra duplicidade e recuperação automática</span>
+            </li>
+          </ul>
         </div>
-        <small>Ambiente local seguro para desenvolvimento</small>
+        <small>AutoFlow Vehicle Poster · Painel operacional</small>
       </section>
       <main className="login-main">
         <div className="login-card">
           <span className="login-logo">
-            <Car />
+            <Car size={20} />
           </span>
-          <h2>Bem-vindo</h2>
-          <p>Acesse o painel da sua empresa.</p>
+          <h2>Entrar no AutoFlow</h2>
+          <p>Acesse o painel operacional da sua empresa.</p>
           {error && (
             <div className="auth-error" role="alert">
               <CircleAlert size={16} />
-              {error}
+              <span>{error}</span>
             </div>
           )}
           <form className="password-login-form" onSubmit={onSubmit}>
             <label>
               E-mail
-              <input name="email" type="email" autoComplete="email" required />
+              <input
+                name="email"
+                type="email"
+                autoComplete="email"
+                placeholder="nome@empresa.com"
+                required
+              />
             </label>
             <label>
               Senha
-              <input name="password" type="password" autoComplete="current-password" required />
+              <input
+                name="password"
+                type="password"
+                autoComplete="current-password"
+                placeholder="Digite sua senha"
+                required
+              />
             </label>
             <button className="primary" disabled={loading}>
               {loading ? 'Entrando...' : 'Entrar no painel'}
@@ -1628,7 +1654,9 @@ function Login({
             onSuccess={onGoogleLogin}
             onBusyChange={onBusyChange}
           />
-          <small>Use as credenciais definidas na configuração inicial.</small>
+          <small className="login-footnote">
+            Use as credenciais cadastradas pelo administrador da organização.
+          </small>
         </div>
       </main>
     </div>
