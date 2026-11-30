@@ -52,41 +52,100 @@ try {
   assert(!JSON.stringify(response).includes(webhook))
 
   const commander = await api('/alerts/telegram-commander')
-  assert.equal(commander.enabled,false)
-  await assert.rejects(api('/alerts/telegram-commander',{method:'PATCH',body:JSON.stringify({enabled:true,userIds:['123']})}),err=>err.status===400)
-  const commanderSaved=await api('/alerts/telegram-commander',{method:'PATCH',body:JSON.stringify({enabled:true,userIds:['123'],acknowledgeGroup:true})})
-  assert.equal(commanderSaved.enabled,true)
-  assert.deepEqual(commanderSaved.userIds,['123'])
+  assert.equal(commander.enabled, false)
+  await assert.rejects(
+    api('/alerts/telegram-commander', {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: true, userIds: ['123'] }),
+    }),
+    (err) => err.status === 400,
+  )
+  const commanderSaved = await api('/alerts/telegram-commander', {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled: true, userIds: ['123'], acknowledgeGroup: true }),
+  })
+  assert.equal(commanderSaved.enabled, true)
+  assert.deepEqual(commanderSaved.userIds, ['123'])
   assert(!JSON.stringify(commanderSaved).includes(telegram))
-  const permissions=await api('/alerts/commander-permissions')
-  assert.equal(permissions.enabled,false)
-  const grant={userId:'123',action:'pausar_trabalho'}
-  await assert.rejects(api('/alerts/commander-permissions',{method:'PATCH',body:JSON.stringify({enabled:true,grants:[grant]})}),err=>err.status===400)
-  const granted=await api('/alerts/commander-permissions',{method:'PATCH',body:JSON.stringify({enabled:true,grants:[grant],acknowledge:true})})
-  assert.equal(granted.enabled,true)
-  assert.deepEqual(granted.grants,[grant])
-  const realGrant={userId:'123',action:'pausar_trabalho_real'}
-  await assert.rejects(api('/alerts/commander-permissions',{method:'PATCH',body:JSON.stringify({enabled:true,grants:[realGrant],acknowledge:true})}),err=>err.status===400)
-  const realPolicy=await api('/alerts/commander-permissions',{method:'PATCH',body:JSON.stringify({enabled:true,grants:[realGrant],acknowledge:true,acknowledgeLive:true})})
-  assert.deepEqual(realPolicy.grants,[realGrant])
+  const permissions = await api('/alerts/commander-permissions')
+  assert.equal(permissions.enabled, false)
+  const grant = { userId: '123', action: 'pausar_trabalho' }
+  await assert.rejects(
+    api('/alerts/commander-permissions', {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: true, grants: [grant] }),
+    }),
+    (err) => err.status === 400,
+  )
+  const granted = await api('/alerts/commander-permissions', {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled: true, grants: [grant], acknowledge: true }),
+  })
+  assert.equal(granted.enabled, true)
+  assert.deepEqual(granted.grants, [grant])
+  const realGrant = { userId: '123', action: 'pausar_trabalho_real' }
+  await assert.rejects(
+    api('/alerts/commander-permissions', {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: true, grants: [realGrant], acknowledge: true }),
+    }),
+    (err) => err.status === 400,
+  )
+  const realPolicy = await api('/alerts/commander-permissions', {
+    method: 'PATCH',
+    body: JSON.stringify({
+      enabled: true,
+      grants: [realGrant],
+      acknowledge: true,
+      acknowledgeLive: true,
+    }),
+  })
+  assert.deepEqual(realPolicy.grants, [realGrant])
   assert(!JSON.stringify(granted).includes(telegram))
-  await api('/alerts/telegram-commander',{method:'PATCH',body:JSON.stringify({enabled:false,userIds:[]})})
-  assert.equal((await api('/alerts/commander-permissions')).enabled,false)
-  const diagnostics=await api('/alerts/commander-diagnostics')
-  assert.equal(diagnostics.enabled,false)
-  await assert.rejects(api('/alerts/commander-diagnostics',{method:'PATCH',body:JSON.stringify({enabled:true})}),err=>err.status===400)
-  const diagnosticSaved=await api('/alerts/commander-diagnostics',{method:'PATCH',body:JSON.stringify({enabled:true,acknowledge:true})})
-  assert.equal(diagnosticSaved.enabled,true)
+  await api('/alerts/telegram-commander', {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled: false, userIds: [] }),
+  })
+  assert.equal((await api('/alerts/commander-permissions')).enabled, false)
+  const diagnostics = await api('/alerts/commander-diagnostics')
+  assert.equal(diagnostics.enabled, false)
+  await assert.rejects(
+    api('/alerts/commander-diagnostics', {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: true }),
+    }),
+    (err) => err.status === 400,
+  )
+  const diagnosticSaved = await api('/alerts/commander-diagnostics', {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled: true, acknowledge: true }),
+  })
+  assert.equal(diagnosticSaved.enabled, true)
   assert(!JSON.stringify(diagnosticSaved).includes(telegram))
-  await api('/alerts/commander-diagnostics',{method:'PATCH',body:JSON.stringify({enabled:false})})
+  await api('/alerts/commander-diagnostics', {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled: false }),
+  })
   const monitor = await api('/alerts/telegram-monitor')
   assert.deepEqual(monitor.categories, [])
-  await assert.rejects(api('/alerts/telegram-monitor',{method:'PATCH',body:JSON.stringify({categories:['invalid']})}),err=>err.status===400)
-  const monitorSaved=await api('/alerts/telegram-monitor',{method:'PATCH',body:JSON.stringify({categories:['daily','review']})})
-  assert.deepEqual(monitorSaved.categories,['review','daily'])
+  await assert.rejects(
+    api('/alerts/telegram-monitor', {
+      method: 'PATCH',
+      body: JSON.stringify({ categories: ['invalid'] }),
+    }),
+    (err) => err.status === 400,
+  )
+  const monitorSaved = await api('/alerts/telegram-monitor', {
+    method: 'PATCH',
+    body: JSON.stringify({ categories: ['daily', 'review'] }),
+  })
+  assert.deepEqual(monitorSaved.categories, ['review', 'daily'])
   assert(!JSON.stringify(monitorSaved).includes(telegram))
-  assert.deepEqual((await api('/alerts/telegram-monitor')).categories,['review','daily'])
-  await api('/alerts/telegram-monitor',{method:'PATCH',body:JSON.stringify({categories:[]})})
+  assert.deepEqual((await api('/alerts/telegram-monitor')).categories, ['review', 'daily'])
+  await api('/alerts/telegram-monitor', {
+    method: 'PATCH',
+    body: JSON.stringify({ categories: [] }),
+  })
   await patch({ autoRetry: true })
   await patch({ alertTelegramToken: '', alertTelegramChatId: '', alertWebhookUrl: '' })
   assert.deepEqual(stored(), row, 'Omitted and empty fields must not erase credentials')

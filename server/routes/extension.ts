@@ -4,11 +4,32 @@ import { randomBytes } from 'node:crypto'
 import { logger } from '../lib/logger.ts'
 import { autonomyProfilePolicy } from '../services/autonomy-policy.ts'
 import { centralManaged, centralReservationGuard } from '../services/autonomy-guard.ts'
-import { recordStagedObservation, forgetStagedObservation, recordApplication, recordPauseOffer, takePauseRelease } from '../services/autonomy-sync.ts'
+import {
+  recordStagedObservation,
+  forgetStagedObservation,
+  recordApplication,
+  recordPauseOffer,
+  takePauseRelease,
+} from '../services/autonomy-sync.ts'
 import { persistConsumerHistory } from '../services/consumer-history.ts'
-import { openResultConflict, recordResultConflict, resultConflict, resultFingerprint, terminalConflictOutcome } from '../services/result-conflicts.ts'
-import { sanitizeExecutionDiagnostics, sanitizeConsumerDiagnostic, recordConsumerState, recordConsumerDecision } from '../services/execution-diagnostics.ts'
-import { publicationMayExist, readPublicationReport, publicationReviewKind } from '../services/publication-evidence.ts'
+import {
+  openResultConflict,
+  recordResultConflict,
+  resultConflict,
+  resultFingerprint,
+  terminalConflictOutcome,
+} from '../services/result-conflicts.ts'
+import {
+  sanitizeExecutionDiagnostics,
+  sanitizeConsumerDiagnostic,
+  recordConsumerState,
+  recordConsumerDecision,
+} from '../services/execution-diagnostics.ts'
+import {
+  publicationMayExist,
+  readPublicationReport,
+  publicationReviewKind,
+} from '../services/publication-evidence.ts'
 import { findBestAccountForVehicle } from '../services/session-manager.ts'
 import { calculateBackoff } from '../lib/retry.ts'
 import { profileCapacity } from '../services/profile-capacity.ts'
@@ -67,7 +88,11 @@ export function isExtensionRoute(req: IncomingMessage, url: URL) {
     ['/api/extension/accounts', '/api/extension/queue'].includes(url.pathname)
   )
     return true
-  if (req.method === 'POST' && ['/api/extension/presence','/api/extension/conflicts/status'].includes(url.pathname)) return true
+  if (
+    req.method === 'POST' &&
+    ['/api/extension/presence', '/api/extension/conflicts/status'].includes(url.pathname)
+  )
+    return true
   const routes: Record<string, string[]> = {
     POST: [
       'prepare',
@@ -109,17 +134,36 @@ export async function handleExtensionRoute(
     imageVariantSecret,
   }: Dependencies,
 ): Promise<void> {
-  if(req.method==='POST' && url.pathname==='/api/extension/conflicts/status'){
-    const body=await jsonBody(req,4096) as Record<string,unknown>
-    const id=Number(body?.conflictId),jobId=Number(body?.jobId)
-    if(!Number.isSafeInteger(id)||id<1||!Number.isSafeInteger(jobId)||jobId<1||typeof body?.leaseToken!=='string'||!body.leaseToken)
-      return send(res,400,{error:'Identidade de conflito inválida.'})
-    const conflict=resultConflict(db,auth.organizationId,id)
-    if(!conflict||conflict.jobId!==jobId||!allowedExtensionAccount(conflict.accountId,auth)||
-      conflict.fingerprint!==resultFingerprint(body.leaseToken,body))
-      return send(res,404,{error:'Conflito não encontrado para esta execução.'})
-    const resolved=Boolean(conflict.outcome && conflict.outcome===terminalConflictOutcome(conflict.jobStatus))
-    return send(res,200,{conflictId:id,jobId,resolved,outcome:resolved?conflict.outcome:null})
+  if (req.method === 'POST' && url.pathname === '/api/extension/conflicts/status') {
+    const body = (await jsonBody(req, 4096)) as Record<string, unknown>
+    const id = Number(body?.conflictId),
+      jobId = Number(body?.jobId)
+    if (
+      !Number.isSafeInteger(id) ||
+      id < 1 ||
+      !Number.isSafeInteger(jobId) ||
+      jobId < 1 ||
+      typeof body?.leaseToken !== 'string' ||
+      !body.leaseToken
+    )
+      return send(res, 400, { error: 'Identidade de conflito inválida.' })
+    const conflict = resultConflict(db, auth.organizationId, id)
+    if (
+      !conflict ||
+      conflict.jobId !== jobId ||
+      !allowedExtensionAccount(conflict.accountId, auth) ||
+      conflict.fingerprint !== resultFingerprint(body.leaseToken, body)
+    )
+      return send(res, 404, { error: 'Conflito não encontrado para esta execução.' })
+    const resolved = Boolean(
+      conflict.outcome && conflict.outcome === terminalConflictOutcome(conflict.jobStatus),
+    )
+    return send(res, 200, {
+      conflictId: id,
+      jobId,
+      resolved,
+      outcome: resolved ? conflict.outcome : null,
+    })
   }
   if (req.method === 'POST' && url.pathname === '/api/extension/presence') {
     // Presence is only a signal from the extension, never proof of a valid
@@ -142,36 +186,92 @@ export async function handleExtensionRoute(
     db.prepare(
       'UPDATE social_accounts SET last_seen_at=CURRENT_TIMESTAMP,status=?,last_consumer_auto_run=? ' +
         'WHERE id=? AND organization_id=?',
-    ).run('connected', typeof body?.autoRun === 'boolean' ? Number(body.autoRun) : null, accountId, auth.organizationId)
+    ).run(
+      'connected',
+      typeof body?.autoRun === 'boolean' ? Number(body.autoRun) : null,
+      accountId,
+      auth.organizationId,
+    )
     recordConsumerState(db, auth.organizationId, accountId, body?.autoRun)
     recordConsumerDecision(db, auth.organizationId, accountId, body?.diagnostic)
     try {
-      persistConsumerHistory(db,auth.organizationId,accountId,body?.autoRun,body?.diagnostic,body?.diagnosticHistory)
+      persistConsumerHistory(
+        db,
+        auth.organizationId,
+        accountId,
+        body?.autoRun,
+        body?.diagnostic,
+        body?.diagnosticHistory,
+      )
     } catch {
       // History is advisory: disk failure must not change the current heartbeat or pause.
-      logger.warn('ExtensionConsumer','Não foi possível persistir histórico operacional',{organizationId:auth.organizationId,accountId})
+      logger.warn('ExtensionConsumer', 'Não foi possível persistir histórico operacional', {
+        organizationId: auth.organizationId,
+        accountId,
+      })
     }
     const diagnostic = sanitizeConsumerDiagnostic(body?.diagnostic)
-    if (diagnostic) logger.info('ExtensionConsumer', 'Estado operacional do perfil', {
-      organizationId: auth.organizationId, accountId, autoRun: typeof body?.autoRun === 'boolean' ? body.autoRun : null, ...diagnostic,
-    })
+    if (diagnostic)
+      logger.info('ExtensionConsumer', 'Estado operacional do perfil', {
+        organizationId: auth.organizationId,
+        accountId,
+        autoRun: typeof body?.autoRun === 'boolean' ? body.autoRun : null,
+        ...diagnostic,
+      })
     // Protocol negotiation is advisory. Old clients keep the exact legacy
     // response, and invalid metadata cannot affect existing execution state.
     try {
       if (body?.autonomySync !== undefined) {
-        const current = autonomyProfilePolicy(db,auth.organizationId,accountId)
-        const now=Date.now()
-        if (recordStagedObservation(db,auth.organizationId,accountId,current.revision,body.autonomySync,now)) {
-          recordApplication(db,auth.organizationId,accountId,auth.userId,auth.sessionId,body.autonomyApplication,body.autoRun,now)
-          recordPauseOffer(db,auth.organizationId,accountId,auth.userId,auth.sessionId,body.autonomyPause,body.autoRun,now)
-          const release=takePauseRelease(db,auth.organizationId,accountId,current.revision,now)
-          res.setHeader('Cache-Control','no-store')
-          return send(res,200,{ok:true,autonomyPolicy:current,...(release?{autonomyRelease:release}:{})})
+        const current = autonomyProfilePolicy(db, auth.organizationId, accountId)
+        const now = Date.now()
+        if (
+          recordStagedObservation(
+            db,
+            auth.organizationId,
+            accountId,
+            current.revision,
+            body.autonomySync,
+            now,
+          )
+        ) {
+          recordApplication(
+            db,
+            auth.organizationId,
+            accountId,
+            auth.userId,
+            auth.sessionId,
+            body.autonomyApplication,
+            body.autoRun,
+            now,
+          )
+          recordPauseOffer(
+            db,
+            auth.organizationId,
+            accountId,
+            auth.userId,
+            auth.sessionId,
+            body.autonomyPause,
+            body.autoRun,
+            now,
+          )
+          const release = takePauseRelease(
+            db,
+            auth.organizationId,
+            accountId,
+            current.revision,
+            now,
+          )
+          res.setHeader('Cache-Control', 'no-store')
+          return send(res, 200, {
+            ok: true,
+            autonomyPolicy: current,
+            ...(release ? { autonomyRelease: release } : {}),
+          })
         }
       }
-      forgetStagedObservation(db,auth.organizationId,accountId)
+      forgetStagedObservation(db, auth.organizationId, accountId)
     } catch {
-      forgetStagedObservation(db,auth.organizationId,accountId)
+      forgetStagedObservation(db, auth.organizationId, accountId)
     }
     return send(res, 200, { ok: true })
   }
@@ -239,8 +339,14 @@ export async function handleExtensionRoute(
       } catch {
         /* relatório antigo */
       }
-      job.publishUncertain = publicationMayExist({ publishAttemptAt: job.publishAttemptAt, fillReport: report }) || openResultConflict(db,auth.organizationId,Number(job.jobId))
-      job.reviewKind = publicationReviewKind({ status: String(job.jobStatus), publishAttemptAt: job.publishAttemptAt, fillReport: report })
+      job.publishUncertain =
+        publicationMayExist({ publishAttemptAt: job.publishAttemptAt, fillReport: report }) ||
+        openResultConflict(db, auth.organizationId, Number(job.jobId))
+      job.reviewKind = publicationReviewKind({
+        status: String(job.jobStatus),
+        publishAttemptAt: job.publishAttemptAt,
+        fillReport: report,
+      })
       delete job.publishAttemptAt
       delete job.fillReport
     }
@@ -270,12 +376,14 @@ export async function handleExtensionRoute(
         )
         .get(auth.organizationId, accountId) as { scheduledAt?: string | null }
     ).scheduledAt
-    const managed = centralManaged(db,auth.organizationId)
+    const managed = centralManaged(db, auth.organizationId)
     return send(res, 200, {
       account,
       jobs,
       nextScheduledAt,
-      ...(managed ? { centralPolicy: autonomyProfilePolicy(db,auth.organizationId,accountId) } : {}),
+      ...(managed
+        ? { centralPolicy: autonomyProfilePolicy(db, auth.organizationId, accountId) }
+        : {}),
       capacity: profileCapacity(db, auth.organizationId, accountId),
       automation: {
         autoAdvance: Boolean(settings?.autoAdvance),
@@ -300,13 +408,22 @@ export async function handleExtensionRoute(
     const jobId = Number(extensionHide[1])
     db.exec('BEGIN IMMEDIATE')
     try {
-      const job = db.prepare(
-        `SELECT id,status,extension_visible visible,fill_report fillReport,
+      const job = db
+        .prepare(
+          `SELECT id,status,extension_visible visible,fill_report fillReport,
         publish_attempt_at publishAttemptAt,
         CASE WHEN datetime(lease_expires_at)>CURRENT_TIMESTAMP THEN 1 ELSE 0 END locked
         FROM publication_jobs WHERE id=? AND organization_id=? AND social_account_id=?`,
-      ).get(jobId, auth.organizationId, accountId) as
-        | { id: number; status: string; visible: number; locked: number; fillReport: string; publishAttemptAt: string | null }
+        )
+        .get(jobId, auth.organizationId, accountId) as
+        | {
+            id: number
+            status: string
+            visible: number
+            locked: number
+            fillReport: string
+            publishAttemptAt: string | null
+          }
         | undefined
       if (!job) {
         db.exec('COMMIT')
@@ -314,7 +431,9 @@ export async function handleExtensionRoute(
       }
       if (job.locked || publicationMayExist(job)) {
         db.exec('COMMIT')
-        return send(res, 409, { error: 'Conclua ou revise esta execução no painel antes de retirá-la da extensão.' })
+        return send(res, 409, {
+          error: 'Conclua ou revise esta execução no painel antes de retirá-la da extensão.',
+        })
       }
       if (job.visible) {
         db.prepare(
@@ -400,11 +519,24 @@ export async function handleExtensionRoute(
         }
       | undefined
     if (!job) return send(res, 404, { error: 'Trabalho não encontrado para este perfil.' })
-    const preflight = centralReservationGuard(db,auth.organizationId,accountId,job.id,b.centralAuthorization)
-    if (!preflight.allowed) return send(res,409,{error:'Reserva bloqueada pela política central de autonomia.',centralBlock:preflight.reason})
+    const preflight = centralReservationGuard(
+      db,
+      auth.organizationId,
+      accountId,
+      job.id,
+      b.centralAuthorization,
+    )
+    if (!preflight.allowed)
+      return send(res, 409, {
+        error: 'Reserva bloqueada pela política central de autonomia.',
+        centralBlock: preflight.reason,
+      })
     if (jobsIncludeSoldVehicle([job.id], auth.organizationId))
       return send(res, 409, { error: 'Veículos vendidos não podem ser publicados.' })
-    if(openResultConflict(db,auth.organizationId,job.id)) return send(res,409,{error:'Resultado em conflito. Resolva a ocorrência antes de nova execução.'})
+    if (openResultConflict(db, auth.organizationId, job.id))
+      return send(res, 409, {
+        error: 'Resultado em conflito. Resolva a ocorrência antes de nova execução.',
+      })
     if (job.paused) return send(res, 409, { error: 'Este trabalho está pausado no painel.' })
     if (!job.extensionVisible)
       return send(res, 409, { error: 'Este trabalho foi retirado da fila da extensão.' })
@@ -422,7 +554,9 @@ export async function handleExtensionRoute(
           'Esta execução pode já ter publicado o anúncio. Reconcilie o resultado antes de iniciar outra tentativa.',
       })
     if (job.status === 'awaiting_confirmation')
-      return send(res, 409, { error: 'Revise o resultado em Publicações antes de preencher novamente.' })
+      return send(res, 409, {
+        error: 'Revise o resultado em Publicações antes de preencher novamente.',
+      })
     const capacity = profileCapacity(db, auth.organizationId, accountId)
     if (capacity.blockedByDailyLimit)
       return send(res, 409, {
@@ -514,19 +648,33 @@ export async function handleExtensionRoute(
     let acquired: boolean
     let managedReservationRevision: number | null
     try {
-      const guard = centralReservationGuard(db,auth.organizationId,accountId,job.id,b.centralAuthorization)
+      const guard = centralReservationGuard(
+        db,
+        auth.organizationId,
+        accountId,
+        job.id,
+        b.centralAuthorization,
+      )
       if (!guard.allowed) {
         db.exec('ROLLBACK')
-        return send(res,409,{error:'Reserva bloqueada pela política central de autonomia.',centralBlock:guard.reason})
+        return send(res, 409, {
+          error: 'Reserva bloqueada pela política central de autonomia.',
+          centralBlock: guard.reason,
+        })
       }
       managedReservationRevision = guard.managed ? guard.revision : null
-      if (managedReservationRevision !== null && !allowedExtensionAccount(accountId,auth)) {
+      if (managedReservationRevision !== null && !allowedExtensionAccount(accountId, auth)) {
         db.exec('ROLLBACK')
-        return send(res,403,{error:'Perfil não autorizado.'})
+        return send(res, 403, { error: 'Perfil não autorizado.' })
       }
       // Enforce capacity after BEGIN IMMEDIATE as well: two API processes cannot
       // claim two jobs between the preflight capacity check and the lease update.
-      if(openResultConflict(db,auth.organizationId,job.id)){db.exec('COMMIT');return send(res,409,{error:'Resultado em conflito. Resolva a ocorrência antes de nova execução.'})}
+      if (openResultConflict(db, auth.organizationId, job.id)) {
+        db.exec('COMMIT')
+        return send(res, 409, {
+          error: 'Resultado em conflito. Resolva a ocorrência antes de nova execução.',
+        })
+      }
       const currentCapacity = profileCapacity(db, auth.organizationId, accountId)
       if (currentCapacity.blockedByDailyLimit || currentCapacity.retryAfterSeconds > 0) {
         db.exec('COMMIT')
@@ -575,7 +723,7 @@ export async function handleExtensionRoute(
         recordJobEvent(auth.organizationId, job.id, 'filling_started', null, {
           accountId,
           instanceId,
-          ...(guard.managed ? { centralRevision:guard.revision, centralMode:'supervised' } : {}),
+          ...(guard.managed ? { centralRevision: guard.revision, centralMode: 'supervised' } : {}),
           automation: {
             autoAdvance: Boolean(settings?.autoAdvance),
             fillGroups: Boolean(settings?.fillGroups),
@@ -603,7 +751,15 @@ export async function handleExtensionRoute(
       leaseSeconds,
       tabId,
       document,
-      ...(managedReservationRevision !== null ? { centralReservation:{protocol:2,revision:managedReservationRevision,mode:'supervised'} } : {}),
+      ...(managedReservationRevision !== null
+        ? {
+            centralReservation: {
+              protocol: 2,
+              revision: managedReservationRevision,
+              mode: 'supervised',
+            },
+          }
+        : {}),
       vehicle: { ...vehicle, title: preparedTitle, description: preparedDescription, images },
       automation: {
         autoAdvance: Boolean(settings?.autoAdvance),
@@ -697,8 +853,13 @@ export async function handleExtensionRoute(
       return send(res, 409, {
         error: 'Esta execução não está mais autorizada a publicar nesta aba.',
       })
-    if (centralManaged(db,auth.organizationId)) return send(res,409,{error:'Publicação automática bloqueada nesta etapa do controle central.',centralBlock:'supervised_only'})
-    if(openResultConflict(db,auth.organizationId,job.id))return send(res,409,{error:'Resultado em conflito; revisão obrigatória.'})
+    if (centralManaged(db, auth.organizationId))
+      return send(res, 409, {
+        error: 'Publicação automática bloqueada nesta etapa do controle central.',
+        centralBlock: 'supervised_only',
+      })
+    if (openResultConflict(db, auth.organizationId, job.id))
+      return send(res, 409, { error: 'Resultado em conflito; revisão obrigatória.' })
     if (jobsIncludeSoldVehicle([job.id], auth.organizationId))
       return send(res, 409, { error: 'O veículo foi vendido. A publicação foi interrompida.' })
     return send(res, 200, { ok: true })
@@ -734,7 +895,8 @@ export async function handleExtensionRoute(
       Date.parse(job.leaseExpiresAt.replace(' ', 'T') + 'Z') <= Date.now()
     )
       return send(res, 409, { error: 'A execução perdeu o bloqueio exclusivo.' })
-    if(openResultConflict(db,auth.organizationId,job.id))return send(res,409,{error:'Resultado em conflito; revisão obrigatória.'})
+    if (openResultConflict(db, auth.organizationId, job.id))
+      return send(res, 409, { error: 'Resultado em conflito; revisão obrigatória.' })
     if (jobsIncludeSoldVehicle([job.id], auth.organizationId))
       return send(res, 409, { error: 'O veículo foi vendido. A publicação foi interrompida.' })
     let report: Record<string, unknown> = {}
@@ -756,19 +918,43 @@ export async function handleExtensionRoute(
       published: false,
     }
     db.exec('BEGIN IMMEDIATE')
-    try{
-      if (centralManaged(db,auth.organizationId)) {
+    try {
+      if (centralManaged(db, auth.organizationId)) {
         db.exec('ROLLBACK')
-        return send(res,409,{error:'Publicação automática bloqueada nesta etapa do controle central.',centralBlock:'supervised_only'})
+        return send(res, 409, {
+          error: 'Publicação automática bloqueada nesta etapa do controle central.',
+          centralBlock: 'supervised_only',
+        })
       }
-      if(openResultConflict(db,auth.organizationId,job.id)){db.exec('ROLLBACK');return send(res,409,{error:'Resultado em conflito; revisão obrigatória.'})}
-      const updated=db.prepare(
-        "UPDATE publication_jobs SET fill_report=?,publish_attempt_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=? AND status='filling' AND lease_token=? AND execution_tab_id=? AND execution_document=? AND execution_document_id=? AND paused=0 AND extension_visible=1 AND datetime(lease_expires_at)>CURRENT_TIMESTAMP",
-      ).run(JSON.stringify(nextReport), job.id, auth.organizationId, String(b.leaseToken||''), Number(b.tabId),String(b.document||''),String(b.documentId||''))
-      if(updated.changes!==1){db.exec('ROLLBACK');return send(res,409,{error:'A execução perdeu o bloqueio exclusivo.'})}
-      recordJobEvent(auth.organizationId, job.id, 'publish_attempted', null, {publishAttempted:true})
+      if (openResultConflict(db, auth.organizationId, job.id)) {
+        db.exec('ROLLBACK')
+        return send(res, 409, { error: 'Resultado em conflito; revisão obrigatória.' })
+      }
+      const updated = db
+        .prepare(
+          "UPDATE publication_jobs SET fill_report=?,publish_attempt_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=? AND status='filling' AND lease_token=? AND execution_tab_id=? AND execution_document=? AND execution_document_id=? AND paused=0 AND extension_visible=1 AND datetime(lease_expires_at)>CURRENT_TIMESTAMP",
+        )
+        .run(
+          JSON.stringify(nextReport),
+          job.id,
+          auth.organizationId,
+          String(b.leaseToken || ''),
+          Number(b.tabId),
+          String(b.document || ''),
+          String(b.documentId || ''),
+        )
+      if (updated.changes !== 1) {
+        db.exec('ROLLBACK')
+        return send(res, 409, { error: 'A execução perdeu o bloqueio exclusivo.' })
+      }
+      recordJobEvent(auth.organizationId, job.id, 'publish_attempted', null, {
+        publishAttempted: true,
+      })
       db.exec('COMMIT')
-    }catch(error){db.exec('ROLLBACK');throw error}
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
     return send(res, 200, { ok: true })
   }
   const extensionHeartbeat = url.pathname.match(/^\/api\/extension\/jobs\/(\d+)\/heartbeat$/)
@@ -903,11 +1089,32 @@ export async function handleExtensionRoute(
       identityMatches
     // Bounded audit signal for an authorized job, never proof of publication.
     const rejectResult = (conflictCode: string) => {
-      const conflictId=recordResultConflict(db,auth.organizationId,job.id,job.accountId,job.status,conflictCode,incomingLeaseToken,b)
-      return send(res,409,{error:'Resultado em conflito. Preserve as evidências e revise o trabalho em Publicações.',conflictCode,conflictId})
+      const conflictId = recordResultConflict(
+        db,
+        auth.organizationId,
+        job.id,
+        job.accountId,
+        job.status,
+        conflictCode,
+        incomingLeaseToken,
+        b,
+      )
+      return send(res, 409, {
+        error: 'Resultado em conflito. Preserve as evidências e revise o trabalho em Publicações.',
+        conflictCode,
+        conflictId,
+      })
     }
-    if (incomingLeaseToken && job.lastLeaseToken === incomingLeaseToken && identityMatches && !latePublished) {
-      if (b.published === true && !(previousReport.published === true && ['completed','removed'].includes(job.status)))
+    if (
+      incomingLeaseToken &&
+      job.lastLeaseToken === incomingLeaseToken &&
+      identityMatches &&
+      !latePublished
+    ) {
+      if (
+        b.published === true &&
+        !(previousReport.published === true && ['completed', 'removed'].includes(job.status))
+      )
         return rejectResult('result_conflict')
       return send(res, 200, { ok: true, status: job.status, idempotent: true })
     }
@@ -925,8 +1132,18 @@ export async function handleExtensionRoute(
       Boolean(job.leaseExpiresAt) &&
       Date.parse(job.leaseExpiresAt!.replace(' ', 'T') + 'Z') > Date.now()
     if (!incomingLeaseToken || (!activeLease && !soldInterrupted && !latePublished)) {
-      const knownLease = Boolean(incomingLeaseToken) && (job.leaseToken===incomingLeaseToken || job.lastLeaseToken===incomingLeaseToken)
-      return rejectResult(!knownLease?'lease_mismatch':!identityMatches?'identity_mismatch':job.status==='filling'?'lease_expired':'status_changed')
+      const knownLease =
+        Boolean(incomingLeaseToken) &&
+        (job.leaseToken === incomingLeaseToken || job.lastLeaseToken === incomingLeaseToken)
+      return rejectResult(
+        !knownLease
+          ? 'lease_mismatch'
+          : !identityMatches
+            ? 'identity_mismatch'
+            : job.status === 'filling'
+              ? 'lease_expired'
+              : 'status_changed',
+      )
     }
     const diagnostics = sanitizeExecutionDiagnostics(b.diagnostics)
     if (diagnostics.length) {
@@ -990,8 +1207,13 @@ export async function handleExtensionRoute(
       const retriesUsed = Number(job.retryCount || 0)
 
       if (
-        autoRetryActive && failure.retryable && retriesUsed < maxRetries &&
-        activeLease && job.paused === 0 && job.extensionVisible === 1 && job.accountPaused === 0 &&
+        autoRetryActive &&
+        failure.retryable &&
+        retriesUsed < maxRetries &&
+        activeLease &&
+        job.paused === 0 &&
+        job.extensionVisible === 1 &&
+        job.accountPaused === 0 &&
         !jobsIncludeSoldVehicle([job.id], auth.organizationId)
       ) {
         const delayMs = calculateBackoff(retriesUsed + 1, 60000, 600000, true)
@@ -1270,7 +1492,11 @@ export async function handleExtensionRoute(
         job.id,
         auth.organizationId,
       )
-    const reviewKind = publicationReviewKind({ status: 'awaiting_confirmation', publishAttemptAt: job.publishAttemptAt, fillReport: report })
+    const reviewKind = publicationReviewKind({
+      status: 'awaiting_confirmation',
+      publishAttemptAt: job.publishAttemptAt,
+      fillReport: report,
+    })
     recordJobEvent(auth.organizationId, job.id, 'filled_waiting_confirmation', null, {
       reviewKind,
       filledCount: report.filledCount,

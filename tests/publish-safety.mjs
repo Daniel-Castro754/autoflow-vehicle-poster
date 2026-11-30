@@ -53,10 +53,17 @@ for (const legacy of [true, false]) {
   applyMigrations(migrationDb)
   applyMigrations(migrationDb)
   // Keep the expected schema explicit: missing or unexpected migrations must fail.
-  const versions = migrationDb.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-  assert.deepEqual(versions.map(row => row.version), EXPECTED_SCHEMA_VERSIONS)
-  const consumerColumn = migrationDb.prepare('PRAGMA table_info(social_accounts)').all()
-    .find(column => column.name === 'last_consumer_auto_run')
+  const versions = migrationDb
+    .prepare('SELECT version FROM schema_migrations ORDER BY version')
+    .all()
+  assert.deepEqual(
+    versions.map((row) => row.version),
+    EXPECTED_SCHEMA_VERSIONS,
+  )
+  const consumerColumn = migrationDb
+    .prepare('PRAGMA table_info(social_accounts)')
+    .all()
+    .find((column) => column.name === 'last_consumer_auto_run')
   assert.equal(consumerColumn?.type, 'INTEGER')
   assert.equal(consumerColumn?.notnull, 0)
   if (legacy)
@@ -106,14 +113,32 @@ for (const legacy of [true, false]) {
         VALUES(1,1,'Owner','upgrade@example.local','fixture');
       INSERT INTO social_accounts(id,organization_id,user_id,label) VALUES(1,1,1,'Legacy');
     `)
-    const before = db.prepare('SELECT version,checksum FROM schema_migrations ORDER BY version').all()
+    const before = db
+      .prepare('SELECT version,checksum FROM schema_migrations ORDER BY version')
+      .all()
     applyMigrations(db)
-    assert.equal(db.prepare('SELECT last_consumer_auto_run value FROM social_accounts WHERE id=1').get().value,null)
-    assert.deepEqual(db.prepare('SELECT version,checksum FROM schema_migrations WHERE version<=28 ORDER BY version').all(),before)
+    assert.equal(
+      db.prepare('SELECT last_consumer_auto_run value FROM social_accounts WHERE id=1').get().value,
+      null,
+    )
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT version,checksum FROM schema_migrations WHERE version<=28 ORDER BY version',
+        )
+        .all(),
+      before,
+    )
     db.exec('UPDATE social_accounts SET last_consumer_auto_run=0 WHERE id=1')
     applyMigrations(db)
-    assert.equal(db.prepare('SELECT last_consumer_auto_run value FROM social_accounts WHERE id=1').get().value,0)
-    assert.equal(db.prepare('SELECT COUNT(*) count FROM schema_migrations').get().count,EXPECTED_SCHEMA_VERSION)
+    assert.equal(
+      db.prepare('SELECT last_consumer_auto_run value FROM social_accounts WHERE id=1').get().value,
+      0,
+    )
+    assert.equal(
+      db.prepare('SELECT COUNT(*) count FROM schema_migrations').get().count,
+      EXPECTED_SCHEMA_VERSION,
+    )
   } finally {
     db.close()
   }
@@ -121,17 +146,32 @@ for (const legacy of [true, false]) {
 
 // Upgrade schema 29 without changing earlier checksums or existing data.
 {
-  const db=new DatabaseSync(':memory:')
-  try{
-    initializeBaseSchema(db);applyMigrations(db)
+  const db = new DatabaseSync(':memory:')
+  try {
+    initializeBaseSchema(db)
+    applyMigrations(db)
     removeAutonomySchema(db)
-    db.exec("DELETE FROM schema_migrations WHERE version>=30; DROP TABLE commander_action_requests; DROP TABLE commander_permission_audit; DROP TABLE commander_permission_policy; DROP TABLE commander_memory; DROP TABLE commander_diagnostic_history; DROP TABLE commander_diagnostic_settings; DROP TABLE commander_ai_usage; DROP TABLE telegram_commander; ALTER TABLE organization_settings DROP COLUMN deepseek_api_key; DROP TABLE telegram_monitor_delivery; DROP TABLE telegram_monitor_profiles; DROP TABLE telegram_monitor_settings; DROP TABLE consumer_history; DROP TABLE consumer_presence_checkpoint; INSERT INTO organizations(id,name) VALUES(1,'Keep me')")
-    const prior=db.prepare('SELECT version,checksum FROM schema_migrations ORDER BY version').all()
-    applyMigrations(db);applyMigrations(db)
-    assert.deepEqual(db.prepare('SELECT version,checksum FROM schema_migrations WHERE version<=29 ORDER BY version').all(),prior)
-    assert.equal(db.prepare('SELECT name FROM organizations WHERE id=1').get().name,'Keep me')
-    assert.equal(db.prepare('SELECT COUNT(*) n FROM consumer_history').get().n,0)
-  }finally{db.close()}
+    db.exec(
+      "DELETE FROM schema_migrations WHERE version>=30; DROP TABLE commander_action_requests; DROP TABLE commander_permission_audit; DROP TABLE commander_permission_policy; DROP TABLE commander_memory; DROP TABLE commander_diagnostic_history; DROP TABLE commander_diagnostic_settings; DROP TABLE commander_ai_usage; DROP TABLE telegram_commander; ALTER TABLE organization_settings DROP COLUMN deepseek_api_key; DROP TABLE telegram_monitor_delivery; DROP TABLE telegram_monitor_profiles; DROP TABLE telegram_monitor_settings; DROP TABLE consumer_history; DROP TABLE consumer_presence_checkpoint; INSERT INTO organizations(id,name) VALUES(1,'Keep me')",
+    )
+    const prior = db
+      .prepare('SELECT version,checksum FROM schema_migrations ORDER BY version')
+      .all()
+    applyMigrations(db)
+    applyMigrations(db)
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT version,checksum FROM schema_migrations WHERE version<=29 ORDER BY version',
+        )
+        .all(),
+      prior,
+    )
+    assert.equal(db.prepare('SELECT name FROM organizations WHERE id=1').get().name, 'Keep me')
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM consumer_history').get().n, 0)
+  } finally {
+    db.close()
+  }
 }
 
 // Upgrade 38 -> 40: pre-existing profiles, pause, publication evidence and
@@ -154,22 +194,48 @@ for (const legacy of [true, false]) {
       INSERT INTO publication_jobs(id,organization_id,vehicle_id,social_account_id,status,publish_attempt_at)
         VALUES(1,1,1,1,'awaiting_confirmation','2026-09-20 12:00:00');
     `)
-    const prior = db.prepare('SELECT version,checksum FROM schema_migrations ORDER BY version').all()
-    assert.equal(prior.length,38)
-    const snapshot = () => ['organization_settings','social_accounts','publication_jobs'].map(table =>
-      db.prepare('SELECT * FROM '+table+' WHERE organization_id=1 ORDER BY rowid').all())
+    const prior = db
+      .prepare('SELECT version,checksum FROM schema_migrations ORDER BY version')
+      .all()
+    assert.equal(prior.length, 38)
+    const snapshot = () =>
+      ['organization_settings', 'social_accounts', 'publication_jobs'].map((table) =>
+        db.prepare('SELECT * FROM ' + table + ' WHERE organization_id=1 ORDER BY rowid').all(),
+      )
     const before = snapshot()
     applyMigrations(db)
     applyMigrations(db)
-    assert.deepEqual(snapshot(),before)
-    assert.deepEqual(db.prepare('SELECT version,checksum FROM schema_migrations WHERE version<=38 ORDER BY version').all(),prior)
-    assert.equal(db.prepare('SELECT COUNT(*) n FROM schema_migrations').get().n,EXPECTED_SCHEMA_VERSION)
-    assert.equal(db.prepare('SELECT enabled FROM autonomy_policies WHERE organization_id=1').get().enabled,0)
-    assert.equal(db.prepare('SELECT central_managed FROM autonomy_policies WHERE organization_id=1').get().central_managed,0)
-    assert.equal(db.prepare('SELECT revision FROM autonomy_policies WHERE organization_id=1').get().revision,0)
-    assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_profile_policies').get().n,0)
-    assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_policy_audit').get().n,0)
-  } finally { db.close() }
+    assert.deepEqual(snapshot(), before)
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT version,checksum FROM schema_migrations WHERE version<=38 ORDER BY version',
+        )
+        .all(),
+      prior,
+    )
+    assert.equal(
+      db.prepare('SELECT COUNT(*) n FROM schema_migrations').get().n,
+      EXPECTED_SCHEMA_VERSION,
+    )
+    assert.equal(
+      db.prepare('SELECT enabled FROM autonomy_policies WHERE organization_id=1').get().enabled,
+      0,
+    )
+    assert.equal(
+      db.prepare('SELECT central_managed FROM autonomy_policies WHERE organization_id=1').get()
+        .central_managed,
+      0,
+    )
+    assert.equal(
+      db.prepare('SELECT revision FROM autonomy_policies WHERE organization_id=1').get().revision,
+      0,
+    )
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_profile_policies').get().n, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM autonomy_policy_audit').get().n, 0)
+  } finally {
+    db.close()
+  }
 }
 
 const port = await pickFreePort()
@@ -200,7 +266,9 @@ const serverClosed = new Promise((resolve) => {
     resolve()
   })
 })
-server.on('error', (error) => { spawnError = error })
+server.on('error', (error) => {
+  spawnError = error
+})
 const captureOutput = (chunk) => {
   serverOutput = (serverOutput + String(chunk)).slice(-16000)
 }
@@ -509,31 +577,86 @@ try {
   }
 
   // A positive report contradicting an already acknowledged non-publication is not idempotent.
-  const conflictVehicle=await createReadyVehicle(adminToken)
-  const conflictJob=await call('/publications',adminToken,{method:'POST',body:JSON.stringify({vehicleId:conflictVehicle.id,accountId:account.id})})
-  const conflictPrepared=await call('/extension/jobs/'+conflictJob.id+'/prepare',adminToken,{method:'POST',body:JSON.stringify({accountId:account.id,instanceId:'safety_conflict_instance'})})
-  await call('/extension/jobs/'+conflictJob.id+'/fill-result',adminToken,{method:'PATCH',body:JSON.stringify({leaseToken:conflictPrepared.leaseToken,published:false,publishAttempted:false})})
-  for(let i=0;i<2;i++) await expectStatus(409,()=>call('/extension/jobs/'+conflictJob.id+'/fill-result',adminToken,{method:'PATCH',body:JSON.stringify({leaseToken:conflictPrepared.leaseToken,published:true,resultUrl:'https://www.facebook.com/marketplace/item/999999'})}))
-  assert.equal(jobRow(conflictJob.id).status,'awaiting_confirmation')
-  const conflictEvents=testDb.prepare("SELECT details FROM publication_job_events WHERE publication_job_id=? AND event_type='fill_result_conflict'").all(conflictJob.id)
-  assert.equal(conflictEvents.length,1)
-  assert.equal(JSON.parse(conflictEvents[0].details).conflictCode,'result_conflict')
+  const conflictVehicle = await createReadyVehicle(adminToken)
+  const conflictJob = await call('/publications', adminToken, {
+    method: 'POST',
+    body: JSON.stringify({ vehicleId: conflictVehicle.id, accountId: account.id }),
+  })
+  const conflictPrepared = await call(
+    '/extension/jobs/' + conflictJob.id + '/prepare',
+    adminToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({ accountId: account.id, instanceId: 'safety_conflict_instance' }),
+    },
+  )
+  await call('/extension/jobs/' + conflictJob.id + '/fill-result', adminToken, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      leaseToken: conflictPrepared.leaseToken,
+      published: false,
+      publishAttempted: false,
+    }),
+  })
+  for (let i = 0; i < 2; i++)
+    await expectStatus(409, () =>
+      call('/extension/jobs/' + conflictJob.id + '/fill-result', adminToken, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          leaseToken: conflictPrepared.leaseToken,
+          published: true,
+          resultUrl: 'https://www.facebook.com/marketplace/item/999999',
+        }),
+      }),
+    )
+  assert.equal(jobRow(conflictJob.id).status, 'awaiting_confirmation')
+  const conflictEvents = testDb
+    .prepare(
+      "SELECT details FROM publication_job_events WHERE publication_job_id=? AND event_type='fill_result_conflict'",
+    )
+    .all(conflictJob.id)
+  assert.equal(conflictEvents.length, 1)
+  assert.equal(JSON.parse(conflictEvents[0].details).conflictCode, 'result_conflict')
   assert(!conflictEvents[0].details.includes(conflictPrepared.leaseToken))
   assert(!conflictEvents[0].details.includes('facebook.com'))
-  const conflictId=testDb.prepare("SELECT id FROM publication_job_events WHERE publication_job_id=? AND event_type='fill_result_conflict'").get(conflictJob.id).id
-  const resolutionPath='/operations/conflicts/'+conflictId
-  const resolve=()=>call(resolutionPath,adminToken,{method:'PATCH',body:JSON.stringify({verifiedFacebook:true,outcome:'not_published'})})
-  await expectStatus(409,resolve)
-  await expectStatus(409,()=>call('/publications/'+conflictJob.id,adminToken,{method:'PATCH',body:JSON.stringify({status:'pending',confirmNoPublication:true})}))
-  await call('/publications/'+conflictJob.id,adminToken,{method:'PATCH',body:JSON.stringify({status:'canceled',confirmNoPublication:true})})
-  assert.equal((await resolve()).ok,true)
-  assert.equal((await resolve()).idempotent,true)
-  const statusRequest=body=>call('/extension/conflicts/status',adminToken,{method:'POST',body:JSON.stringify(body)})
-  const identity={conflictId,jobId:conflictJob.id,leaseToken:conflictPrepared.leaseToken,tabId:conflictPrepared.tabId,document:conflictPrepared.document,documentId:conflictPrepared.documentId}
-  assert.equal((await statusRequest(identity)).resolved,true)
-  await expectStatus(404,()=>statusRequest({...identity,leaseToken:'wrong-lease'}))
-  await expectStatus(404,()=>statusRequest({...identity,jobId:conflictJob.id+1}))
-  assert.equal(jobRow(conflictJob.id).status,'canceled')
+  const conflictId = testDb
+    .prepare(
+      "SELECT id FROM publication_job_events WHERE publication_job_id=? AND event_type='fill_result_conflict'",
+    )
+    .get(conflictJob.id).id
+  const resolutionPath = '/operations/conflicts/' + conflictId
+  const resolve = () =>
+    call(resolutionPath, adminToken, {
+      method: 'PATCH',
+      body: JSON.stringify({ verifiedFacebook: true, outcome: 'not_published' }),
+    })
+  await expectStatus(409, resolve)
+  await expectStatus(409, () =>
+    call('/publications/' + conflictJob.id, adminToken, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: 'pending', confirmNoPublication: true }),
+    }),
+  )
+  await call('/publications/' + conflictJob.id, adminToken, {
+    method: 'PATCH',
+    body: JSON.stringify({ status: 'canceled', confirmNoPublication: true }),
+  })
+  assert.equal((await resolve()).ok, true)
+  assert.equal((await resolve()).idempotent, true)
+  const statusRequest = (body) =>
+    call('/extension/conflicts/status', adminToken, { method: 'POST', body: JSON.stringify(body) })
+  const identity = {
+    conflictId,
+    jobId: conflictJob.id,
+    leaseToken: conflictPrepared.leaseToken,
+    tabId: conflictPrepared.tabId,
+    document: conflictPrepared.document,
+    documentId: conflictPrepared.documentId,
+  }
+  assert.equal((await statusRequest(identity)).resolved, true)
+  await expectStatus(404, () => statusRequest({ ...identity, leaseToken: 'wrong-lease' }))
+  await expectStatus(404, () => statusRequest({ ...identity, jobId: conflictJob.id + 1 }))
+  assert.equal(jobRow(conflictJob.id).status, 'canceled')
 
   // 3. Sem sinal de publish-check, a recuperação automática continua segura (volta para
   //    "pending"), mas passa a respeitar max_retries (via retry_count, não attempt_count) em
@@ -556,9 +679,11 @@ try {
   if (recoveredC.retryCount !== 1)
     throw new Error('Uma recuperação automática não-esgotada deveria incrementar retry_count.')
 
-  const recoveryEvent = testDb.prepare(
-    "SELECT details FROM publication_job_events WHERE publication_job_id=? AND event_type='stalled_recovered' ORDER BY id DESC LIMIT 1",
-  ).get(publicationC.id)
+  const recoveryEvent = testDb
+    .prepare(
+      "SELECT details FROM publication_job_events WHERE publication_job_id=? AND event_type='stalled_recovered' ORDER BY id DESC LIMIT 1",
+    )
+    .get(publicationC.id)
   assert(recoveryEvent)
   const budget = JSON.parse(recoveryEvent.details)
   assert.equal(budget.previousRetryCount, 0)
@@ -567,9 +692,17 @@ try {
   assert.equal(budget.remainingRetries, 2)
   assert.equal(budget.recoveredBy, 'health_monitor')
   await runHealthCheck(testDb, { autoRecover: true })
-  assert.equal(jobRow(publicationC.id).retryCount, 1, 'Another sweep cannot spend the same recovery twice')
   assert.equal(
-    testDb.prepare("SELECT COUNT(*) n FROM publication_job_events WHERE publication_job_id=? AND event_type='stalled_recovered'").get(publicationC.id).n,
+    jobRow(publicationC.id).retryCount,
+    1,
+    'Another sweep cannot spend the same recovery twice',
+  )
+  assert.equal(
+    testDb
+      .prepare(
+        "SELECT COUNT(*) n FROM publication_job_events WHERE publication_job_id=? AND event_type='stalled_recovered'",
+      )
+      .get(publicationC.id).n,
     1,
   )
 
@@ -587,9 +720,13 @@ try {
     )
 
   assert.equal(exhaustedC.retryCount, 3, 'Exhaustion cannot consume an extra retry')
-  const exhaustionBudget = JSON.parse(testDb.prepare(
-    "SELECT details FROM publication_job_events WHERE publication_job_id=? AND event_type='stalled_exhausted' ORDER BY id DESC LIMIT 1",
-  ).get(publicationC.id).details)
+  const exhaustionBudget = JSON.parse(
+    testDb
+      .prepare(
+        "SELECT details FROM publication_job_events WHERE publication_job_id=? AND event_type='stalled_exhausted' ORDER BY id DESC LIMIT 1",
+      )
+      .get(publicationC.id).details,
+  )
   assert.equal(exhaustionBudget.previousRetryCount, 3)
   assert.equal(exhaustionBudget.retryCount, 3)
   assert.equal(exhaustionBudget.maxRetries, 3)
@@ -971,7 +1108,9 @@ try {
     if (mode === 'job_hidden')
       testDb.prepare('UPDATE publication_jobs SET extension_visible=0 WHERE id=?').run(job.id)
     if (mode === 'account_pause')
-      testDb.prepare('UPDATE social_accounts SET automation_paused=1 WHERE id=?').run(retryGuardAccount.id)
+      testDb
+        .prepare('UPDATE social_accounts SET automation_paused=1 WHERE id=?')
+        .run(retryGuardAccount.id)
     const before = jobRow(job.id)
     const result = await call(`/extension/jobs/${job.id}/fill-result`, adminToken, {
       method: 'PATCH',
@@ -987,7 +1126,12 @@ try {
     assert.equal(after.retryCount, before.retryCount, mode)
     assert.notEqual(result.autoRetry, true, mode)
     assert.equal(after.paused, before.paused, mode)
-    assert.equal(testDb.prepare('SELECT extension_visible FROM publication_jobs WHERE id=?').get(job.id).extension_visible, mode === 'job_hidden' ? 0 : 1, mode)
+    assert.equal(
+      testDb.prepare('SELECT extension_visible FROM publication_jobs WHERE id=?').get(job.id)
+        .extension_visible,
+      mode === 'job_hidden' ? 0 : 1,
+      mode,
+    )
     if (mode === 'attempted' || mode === 'published') {
       assert.equal(result.status, 'awaiting_confirmation', mode)
       assert.equal(result.publishResultUnknown, true, mode)
@@ -995,9 +1139,17 @@ try {
     } else {
       assert.equal(result.status, 'error', mode)
     }
-    assert.equal(testDb.prepare('SELECT automation_paused FROM social_accounts WHERE id=?').get(retryGuardAccount.id).automation_paused, mode === 'account_pause' ? 1 : 0, mode)
+    assert.equal(
+      testDb
+        .prepare('SELECT automation_paused FROM social_accounts WHERE id=?')
+        .get(retryGuardAccount.id).automation_paused,
+      mode === 'account_pause' ? 1 : 0,
+      mode,
+    )
     if (mode === 'account_pause')
-      testDb.prepare('UPDATE social_accounts SET automation_paused=0 WHERE id=?').run(retryGuardAccount.id)
+      testDb
+        .prepare('UPDATE social_accounts SET automation_paused=0 WHERE id=?')
+        .run(retryGuardAccount.id)
   }
 
   // An invalid fill result must quarantine a live job rather than let its
@@ -1019,7 +1171,9 @@ try {
     }),
   )
   const fenceEvents = testDb
-    .prepare("SELECT id FROM publication_job_events WHERE publication_job_id=? AND event_type='fill_result_conflict'")
+    .prepare(
+      "SELECT id FROM publication_job_events WHERE publication_job_id=? AND event_type='fill_result_conflict'",
+    )
     .all(fencedJob.id)
   assert.equal(fenceEvents.length, 1)
   for (const checkpoint of ['publish-check', 'publish-started']) {
@@ -1061,7 +1215,8 @@ try {
   assert.equal(afterFenceRecovery.fillReport, beforeFenceRecovery.fillReport)
   assert.equal(afterFenceRecovery.publishAttemptAt, null)
   assert.equal(
-    testDb.prepare('SELECT extension_visible FROM publication_jobs WHERE id=?').get(fencedJob.id).extension_visible,
+    testDb.prepare('SELECT extension_visible FROM publication_jobs WHERE id=?').get(fencedJob.id)
+      .extension_visible,
     0,
   )
   await expectStatus(409, () =>
@@ -1072,7 +1227,11 @@ try {
   )
   await runHealthCheck(testDb, { autoRecover: true })
   assert.equal(
-    testDb.prepare("SELECT COUNT(*) n FROM publication_job_events WHERE publication_job_id=? AND event_type='stalled_publish_ambiguous'").get(fencedJob.id).n,
+    testDb
+      .prepare(
+        "SELECT COUNT(*) n FROM publication_job_events WHERE publication_job_id=? AND event_type='stalled_publish_ambiguous'",
+      )
+      .get(fencedJob.id).n,
     1,
     'Repeated monitor sweeps cannot reset or duplicate the recovery event',
   )

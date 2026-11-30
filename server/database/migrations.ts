@@ -569,7 +569,9 @@ const migrations: Migration[] = [
   },
   {
     version: 34,
-    columns: [['telegram_commander','ai_enabled','INTEGER NOT NULL DEFAULT 0 CHECK(ai_enabled IN (0,1))']],
+    columns: [
+      ['telegram_commander', 'ai_enabled', 'INTEGER NOT NULL DEFAULT 0 CHECK(ai_enabled IN (0,1))'],
+    ],
     sql: `CREATE TABLE IF NOT EXISTS commander_ai_usage (
       organization_id INTEGER NOT NULL REFERENCES organizations(id),
       business_day TEXT NOT NULL,
@@ -605,7 +607,13 @@ const migrations: Migration[] = [
   },
   {
     version: 36,
-    columns: [['telegram_commander','memory_enabled','INTEGER NOT NULL DEFAULT 0 CHECK(memory_enabled IN (0,1))']],
+    columns: [
+      [
+        'telegram_commander',
+        'memory_enabled',
+        'INTEGER NOT NULL DEFAULT 0 CHECK(memory_enabled IN (0,1))',
+      ],
+    ],
     sql: `CREATE TABLE IF NOT EXISTS commander_memory (
       id INTEGER PRIMARY KEY,
       organization_id INTEGER NOT NULL REFERENCES organizations(id),
@@ -748,7 +756,13 @@ const migrations: Migration[] = [
   },
   {
     version: 40,
-    columns: [['autonomy_policies','central_managed','INTEGER NOT NULL DEFAULT 0 CHECK(central_managed IN (0,1))']],
+    columns: [
+      [
+        'autonomy_policies',
+        'central_managed',
+        'INTEGER NOT NULL DEFAULT 0 CHECK(central_managed IN (0,1))',
+      ],
+    ],
     sql: `CREATE TRIGGER IF NOT EXISTS autonomy_managed_no_fallback
       BEFORE UPDATE OF central_managed ON autonomy_policies
       WHEN OLD.central_managed=1 AND NEW.central_managed!=1

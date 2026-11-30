@@ -17,7 +17,7 @@ enabled ou desiredAutomaticConsumption como uma autorização de execução nest
   Pelo menos uma alteração deve ser solicitada. Exemplo ilustrativo:
 
 ```json
-{"expectedRevision":0,"enabled":true,"profiles":[{"accountId":12,"mode":"supervised"}]}
+{ "expectedRevision": 0, "enabled": true, "profiles": [{ "accountId": 12, "mode": "supervised" }] }
 ```
 
 Use a revisão real do GET; não presuma zero. Modos: disabled, manual,

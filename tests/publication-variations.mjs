@@ -83,7 +83,10 @@ try {
   applyMigrations(db)
   // Check the complete migration sequence against the independent test checkpoint.
   const versions = db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-  assert.deepEqual(versions.map(row => row.version), EXPECTED_SCHEMA_VERSIONS)
+  assert.deepEqual(
+    versions.map((row) => row.version),
+    EXPECTED_SCHEMA_VERSIONS,
+  )
   db.exec(`
     INSERT INTO organizations(id,name) VALUES(1,'Test'),(2,'Other');
     INSERT INTO users(id,organization_id,name,email,password_hash) VALUES
@@ -134,7 +137,9 @@ try {
   reserveListingHash(db, 1, 2, 2, hash)
   assert.throws(() => reserveListingHash(db, 1, 2, 2, secondHash), /mudaram/)
   assert.equal(
-    db.prepare('SELECT COUNT(*) n FROM published_ads WHERE organization_id=1 AND listing_hash=?').get(hash).n,
+    db
+      .prepare('SELECT COUNT(*) n FROM published_ads WHERE organization_id=1 AND listing_hash=?')
+      .get(hash).n,
     2,
   )
   // Organizations are isolated by their own hash namespace.

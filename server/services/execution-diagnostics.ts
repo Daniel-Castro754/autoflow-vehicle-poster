@@ -1,18 +1,47 @@
 // Closed vocabulary and bounded numeric metadata only. Never persist URLs, tokens,
 // image bytes, arbitrary external text or page content in these diagnostics.
 const executionCodes = new Set([
-  'form_started', 'fields_checked', 'photos_started', 'photos_empty',
-  'photo_identity_unverified', 'photo_previous_pending', 'photo_input_missing',
-  'photo_address_rejected', 'photo_download_failed', 'photo_downloaded',
-  'photo_count_unverified', 'photo_accepted', 'photo_accept_timeout', 'photos_retry',
-  'advanced', 'advance_failed', 'groups_checked', 'publication_confirmed', 'transmission_checked', 'location_checked',
-  'publication_uncertain', 'publication_not_clicked', 'form_finished',
+  'form_started',
+  'fields_checked',
+  'photos_started',
+  'photos_empty',
+  'photo_identity_unverified',
+  'photo_previous_pending',
+  'photo_input_missing',
+  'photo_address_rejected',
+  'photo_download_failed',
+  'photo_downloaded',
+  'photo_count_unverified',
+  'photo_accepted',
+  'photo_accept_timeout',
+  'photos_retry',
+  'advanced',
+  'advance_failed',
+  'groups_checked',
+  'publication_confirmed',
+  'transmission_checked',
+  'location_checked',
+  'publication_uncertain',
+  'publication_not_clicked',
+  'form_finished',
 ])
 const consumerCodes = new Set([
-  'consumer_paused', 'execution_pending', 'session_missing', 'api_unauthorized',
-  'queue_http_error', 'daily_limit', 'operational_interval', 'scheduled_wait',
-  'no_eligible_job', 'queue_empty', 'job_selected', 'facebook_not_ready',
-  'prepare_rejected', 'dispatch_confirmed', 'dispatch_failed', 'consumer_check_failed',
+  'consumer_paused',
+  'execution_pending',
+  'session_missing',
+  'api_unauthorized',
+  'queue_http_error',
+  'daily_limit',
+  'operational_interval',
+  'scheduled_wait',
+  'no_eligible_job',
+  'queue_empty',
+  'job_selected',
+  'facebook_not_ready',
+  'prepare_rejected',
+  'dispatch_confirmed',
+  'dispatch_failed',
+  'consumer_check_failed',
 ])
 function sanitizeEntry(value: unknown, codes: Set<string>, limits: Record<string, number>) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
@@ -21,41 +50,73 @@ function sanitizeEntry(value: unknown, codes: Set<string>, limits: Record<string
   const result: Record<string, string | number> = { code: input.code }
   for (const [key, limit] of Object.entries(limits)) {
     const n = input[key]
-    if (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= limit)
-      result[key] = n
+    if (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= limit) result[key] = n
   }
   return result
 }
 export function sanitizeExecutionDiagnostics(value: unknown) {
   if (!Array.isArray(value)) return []
-  return value.slice(0, 100)
-    .map((entry) => sanitizeEntry(entry, executionCodes, {
-      elapsedMs: 86400000, index: 20, count: 100, expected: 100, httpStatus: 599,
-      expectedKind: 2, observedKind: 3, controlFound: 1, matched: 1,
-    }))
+  return value
+    .slice(0, 100)
+    .map((entry) =>
+      sanitizeEntry(entry, executionCodes, {
+        elapsedMs: 86400000,
+        index: 20,
+        count: 100,
+        expected: 100,
+        httpStatus: 599,
+        expectedKind: 2,
+        observedKind: 3,
+        controlFound: 1,
+        matched: 1,
+      }),
+    )
     .filter((entry) => entry !== null)
 }
 export function sanitizeConsumerDiagnostic(value: unknown) {
   return sanitizeEntry(value, consumerCodes, {
-    at: 9999999999999, jobId: Number.MAX_SAFE_INTEGER, queueSize: 100000,
-    retryAfterSeconds: 86400000, httpStatus: 599,
+    at: 9999999999999,
+    jobId: Number.MAX_SAFE_INTEGER,
+    queueSize: 100000,
+    retryAfterSeconds: 86400000,
+    httpStatus: 599,
   })
 }
 
 // Latest sanitized consumer decision is ephemeral and scoped to this database.
-const consumerDecisions = new WeakMap<object, Map<string, { diagnostic: NonNullable<ReturnType<typeof sanitizeConsumerDiagnostic>>; receivedAt: number }>>()
-export function recordConsumerDecision(db: object, org: number, accountId: number, value: unknown, now = Date.now()) {
+const consumerDecisions = new WeakMap<
+  object,
+  Map<
+    string,
+    { diagnostic: NonNullable<ReturnType<typeof sanitizeConsumerDiagnostic>>; receivedAt: number }
+  >
+>()
+export function recordConsumerDecision(
+  db: object,
+  org: number,
+  accountId: number,
+  value: unknown,
+  now = Date.now(),
+) {
   let entries = consumerDecisions.get(db)
-  if (!entries) { entries = new Map(); consumerDecisions.set(db, entries) }
-  for (const [key, entry] of entries) if (now-entry.receivedAt>300000) entries.delete(key)
+  if (!entries) {
+    entries = new Map()
+    consumerDecisions.set(db, entries)
+  }
+  for (const [key, entry] of entries) if (now - entry.receivedAt > 300000) entries.delete(key)
   const key = org + ':' + accountId
   const diagnostic = sanitizeConsumerDiagnostic(value)
   if (diagnostic) entries.set(key, { diagnostic, receivedAt: now })
   else entries.delete(key)
 }
-export function latestConsumerDecision(db: object, org: number, accountId: number, now = Date.now()) {
-  const entry = consumerDecisions.get(db)?.get(org+':'+accountId)
-  return entry && now-entry.receivedAt<=300000
+export function latestConsumerDecision(
+  db: object,
+  org: number,
+  accountId: number,
+  now = Date.now(),
+) {
+  const entry = consumerDecisions.get(db)?.get(org + ':' + accountId)
+  return entry && now - entry.receivedAt <= 300000
     ? { ...entry.diagnostic, receivedAt: new Date(entry.receivedAt).toISOString() }
     : null
 }
@@ -65,10 +126,20 @@ export function latestConsumerDecision(db: object, org: number, accountId: numbe
 // profile, without modifying its pause state or transferring existing work.
 // The local consumer keeps checking and can report a normal decision again.
 const consumerOperationalBlocks = new Set([
-  'consumer_paused', 'session_missing', 'api_unauthorized', 'queue_http_error',
-  'facebook_not_ready', 'dispatch_failed', 'consumer_check_failed',
+  'consumer_paused',
+  'session_missing',
+  'api_unauthorized',
+  'queue_http_error',
+  'facebook_not_ready',
+  'dispatch_failed',
+  'consumer_check_failed',
 ])
-export function consumerOperationalBlock(db: object, org: number, accountId: number, now = Date.now()) {
+export function consumerOperationalBlock(
+  db: object,
+  org: number,
+  accountId: number,
+  now = Date.now(),
+) {
   const decision = consumerDecisions.get(db)?.get(org + ':' + accountId)
   const code = decision && now - decision.receivedAt <= 300000 ? decision.diagnostic.code : null
   return typeof code === 'string' && consumerOperationalBlocks.has(code) ? code : null
@@ -77,7 +148,13 @@ export function consumerOperationalBlock(db: object, org: number, accountId: num
 // Last observed consumer state is advisory, scoped to this server/database.
 // A restart or stale heartbeat means unknown, never permission to publish.
 const consumerStates = new WeakMap<object, Map<string, { enabled: boolean; reportedAt: number }>>()
-export function recordConsumerState(db: object, org: number, accountId: number, value: unknown, now = Date.now()) {
+export function recordConsumerState(
+  db: object,
+  org: number,
+  accountId: number,
+  value: unknown,
+  now = Date.now(),
+) {
   let states = consumerStates.get(db)
   if (!states) {
     states = new Map()
@@ -94,6 +171,9 @@ export function recordConsumerState(db: object, org: number, accountId: number, 
 export function consumerState(db: object, org: number, accountId: number, now = Date.now()) {
   const state = consumerStates.get(db)?.get(org + ':' + accountId)
   return state && now - state.reportedAt <= 300000
-    ? { state: state.enabled ? 'enabled' : 'paused', reportedAt: new Date(state.reportedAt).toISOString() }
+    ? {
+        state: state.enabled ? 'enabled' : 'paused',
+        reportedAt: new Date(state.reportedAt).toISOString(),
+      }
     : { state: 'unknown', reportedAt: null }
 }

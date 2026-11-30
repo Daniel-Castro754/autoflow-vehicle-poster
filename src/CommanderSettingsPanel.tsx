@@ -16,7 +16,7 @@ export function CommanderSettingsPanel({ api }: { api: Api }) {
     <section className="commander-panel" aria-labelledby="commander-panel-title">
       <h3 id="commander-panel-title">AI Commander</h3>
       <nav className="commander-navigation" aria-label="Configurações do AI Commander">
-        {sections.map(section => (
+        {sections.map((section) => (
           <button
             key={section.id}
             type="button"

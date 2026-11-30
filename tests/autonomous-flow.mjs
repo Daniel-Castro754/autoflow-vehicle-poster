@@ -71,7 +71,11 @@ console.log('✓ Somente falhas explicitamente transitórias entram na política
   try {
     const report = await runHealthCheck(db)
     assert.equal(report.recoveredCount, 1)
-    const event = db.prepare("SELECT id,details FROM publication_job_events WHERE publication_job_id=1 AND event_type='stalled_recovered'").get()
+    const event = db
+      .prepare(
+        "SELECT id,details FROM publication_job_events WHERE publication_job_id=1 AND event_type='stalled_recovered'",
+      )
+      .get()
     assert(Number.isInteger(event?.id))
     assert.equal(JSON.parse(event.details).remainingRetries, 2)
     await new Promise((resolve) => setImmediate(resolve))
@@ -271,25 +275,61 @@ console.log('✓ Somente falhas explicitamente transitórias entram na política
 
   const bestAccount = findBestAccountForVehicle(memDb, 1, 50)
   assert.equal(bestAccount?.id, 2, 'Deve selecionar perfil 2 com menor utilização hoje')
-  assert.equal(findBestAccountForVehicle(memDb, 1, 50, 'autopilot_recurring'), null, 'Recorrente aguarda sinal ativo')
-  assert.equal(findBestAccountForVehicle(memDb, 1, 50, 'autopilot_manual')?.id, 2, 'Prévia manual preserva compatibilidade com extensão antiga')
+  assert.equal(
+    findBestAccountForVehicle(memDb, 1, 50, 'autopilot_recurring'),
+    null,
+    'Recorrente aguarda sinal ativo',
+  )
+  assert.equal(
+    findBestAccountForVehicle(memDb, 1, 50, 'autopilot_manual')?.id,
+    2,
+    'Prévia manual preserva compatibilidade com extensão antiga',
+  )
   recordConsumerState(memDb, 1, 1, true)
   recordConsumerState(memDb, 1, 2, false)
   assert.equal(findBestAccountForVehicle(memDb, 1, 50, 'autopilot_recurring')?.id, 1)
   assert.equal(findBestAccountForVehicle(memDb, 1, 50, 'autopilot_manual')?.id, 1)
-  assert.equal(findBestAccountForVehicle(memDb, 1, 50)?.id, 2, 'Roteamento manual existente não mudou')
+  assert.equal(
+    findBestAccountForVehicle(memDb, 1, 50)?.id,
+    2,
+    'Roteamento manual existente não mudou',
+  )
   recordConsumerState(memDb, 1, 2, true)
   assert.equal(findBestAccountForVehicle(memDb, 1, 50, 'autopilot_recurring')?.id, 2)
   memDb.exec("INSERT INTO publication_jobs VALUES (106,1,2,996,'pending',datetime('now','-1 day'))")
-  assert.equal(findBestAccountForVehicle(memDb, 1, 50, 'autopilot_recurring')?.id, 1, 'Considera fila de dias anteriores')
-  memDb.exec("UPDATE social_accounts SET daily_limit_override=5 WHERE id=1")
-  assert.equal(findBestAccountForVehicle(memDb, 1, 50, 'autopilot_recurring')?.id, 2, 'Não ultrapassa limite')
-  recordConsumerState(memDb, 1, 2, true, Date.now()-301000)
-  assert.equal(findBestAccountForVehicle(memDb, 1, 50, 'autopilot_recurring'), null, 'Sinal expirado não autoriza nova atribuição')
-  assert.equal(findBestAccountForVehicle(memDb, 1, 50, 'autopilot_manual')?.id, 2, 'Manual pode agendar com sinal desconhecido')
+  assert.equal(
+    findBestAccountForVehicle(memDb, 1, 50, 'autopilot_recurring')?.id,
+    1,
+    'Considera fila de dias anteriores',
+  )
+  memDb.exec('UPDATE social_accounts SET daily_limit_override=5 WHERE id=1')
+  assert.equal(
+    findBestAccountForVehicle(memDb, 1, 50, 'autopilot_recurring')?.id,
+    2,
+    'Não ultrapassa limite',
+  )
+  recordConsumerState(memDb, 1, 2, true, Date.now() - 301000)
+  assert.equal(
+    findBestAccountForVehicle(memDb, 1, 50, 'autopilot_recurring'),
+    null,
+    'Sinal expirado não autoriza nova atribuição',
+  )
+  assert.equal(
+    findBestAccountForVehicle(memDb, 1, 50, 'autopilot_manual')?.id,
+    2,
+    'Manual pode agendar com sinal desconhecido',
+  )
   recordConsumerState(memDb, 1, 2, false)
-  assert.equal(findBestAccountForVehicle(memDb, 1, 50, 'autopilot_manual'), null, 'Pausado não recebe novos trabalhos do piloto')
-  assert.equal(memDb.prepare('SELECT COUNT(*) count FROM publication_jobs').get().count, 6, 'Seleção não modifica trabalhos existentes')
+  assert.equal(
+    findBestAccountForVehicle(memDb, 1, 50, 'autopilot_manual'),
+    null,
+    'Pausado não recebe novos trabalhos do piloto',
+  )
+  assert.equal(
+    memDb.prepare('SELECT COUNT(*) count FROM publication_jobs').get().count,
+    6,
+    'Seleção não modifica trabalhos existentes',
+  )
   console.log('✓ Roteador de contas e balanceamento autônomo validado.')
 }
 
@@ -856,8 +896,16 @@ try {
     body: JSON.stringify({ accountId, autoRun: false }),
   })
   const pausedPreview = await call('/ai/autopilot/preview', token)
-  assert(pausedPreview.diagnostics.profiles.find(p => p.id === accountId).reasons.some(r => r.code === 'consumer_paused'))
-  assert(pausedPreview.diagnostics.vehicles.find(v => v.id === autopilotVehicle.id).executionReasons.some(r => r.code === 'no_eligible_profile'))
+  assert(
+    pausedPreview.diagnostics.profiles
+      .find((p) => p.id === accountId)
+      .reasons.some((r) => r.code === 'consumer_paused'),
+  )
+  assert(
+    pausedPreview.diagnostics.vehicles
+      .find((v) => v.id === autopilotVehicle.id)
+      .executionReasons.some((r) => r.code === 'no_eligible_profile'),
+  )
   await call('/extension/presence', token, {
     method: 'POST',
     body: JSON.stringify({ accountId, autoRun: true }),
@@ -868,8 +916,16 @@ try {
   const diagnosticVehicle = (id) => pilotPreview.diagnostics.vehicles.find((v) => v.id === id)
   assert(diagnosticVehicle(autopilotVehicle.id).previewCandidate)
   assert.equal(diagnosticVehicle(autopilotVehicle.id).executionReasons.length, 0)
-  assert(diagnosticVehicle(incompleteAutopilotVehicle.id).executionReasons.some((r) => r.code === 'incomplete_vehicle'))
-  assert(diagnosticVehicle(duplicatePhotoVehicle.id).executionReasons.some((r) => r.code === 'shared_photo'))
+  assert(
+    diagnosticVehicle(incompleteAutopilotVehicle.id).executionReasons.some(
+      (r) => r.code === 'incomplete_vehicle',
+    ),
+  )
+  assert(
+    diagnosticVehicle(duplicatePhotoVehicle.id).executionReasons.some(
+      (r) => r.code === 'shared_photo',
+    ),
+  )
   const autopilotRes = await call('/ai/autopilot/run', token, {
     method: 'POST',
     body: JSON.stringify({ previewId: pilotPreview.previewId }),
@@ -904,7 +960,9 @@ try {
   const scheduled = existing.diagnostics.vehicles.find((v) => v.id === autopilotVehicle.id)
   assert(scheduled.previewReasons.some((r) => r.code === 'existing_job'))
   assert(scheduled.blockingJobs.length > 0)
-  testDb.prepare("UPDATE publication_jobs SET extension_visible=0 WHERE vehicle_id=?").run(autopilotVehicle.id)
+  testDb
+    .prepare('UPDATE publication_jobs SET extension_visible=0 WHERE vehicle_id=?')
+    .run(autopilotVehicle.id)
   const hidden = await call('/ai/autopilot/preview', token)
   const hiddenVehicle = hidden.diagnostics.vehicles.find((v) => v.id === autopilotVehicle.id)
   assert.equal(hiddenVehicle.previewCandidate, false)

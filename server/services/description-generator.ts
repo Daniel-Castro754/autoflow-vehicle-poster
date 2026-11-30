@@ -54,8 +54,8 @@ export function resolveAIProviderSettings(settings?: AIProviderSettings) {
           : configuredProvider === 'deepseek'
             ? { deepseek: deepseekApiKey }
             : configuredProvider === 'auto'
-            ? { gemini: geminiApiKey, openai: openaiApiKey }
-            : {},
+              ? { gemini: geminiApiKey, openai: openaiApiKey }
+              : {},
   }
 }
 
@@ -260,8 +260,11 @@ REGRAS:
   }
 
   // Explicit opt-in: keep the existing automatic provider chain unchanged.
-  const deepseekKey = (provider === 'deepseek' ? options?.apiKey : undefined) ||
-    options?.apiKeys?.deepseek || process.env.DEEPSEEK_API_KEY || ''
+  const deepseekKey =
+    (provider === 'deepseek' ? options?.apiKey : undefined) ||
+    options?.apiKeys?.deepseek ||
+    process.env.DEEPSEEK_API_KEY ||
+    ''
   if (provider === 'deepseek' && deepseekKey) {
     attemptedProviders.push('deepseek')
     const result = await deepseekText(deepseekKey, prompt)

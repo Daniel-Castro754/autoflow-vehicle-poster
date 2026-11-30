@@ -10,10 +10,14 @@ export async function deepseekText(
     return { ok: false, reason: 'Credencial ou entrada inválida.' }
   try {
     const response = await fetch('https://api.deepseek.com/chat/completions', {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(20000),
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
       body: JSON.stringify({
-        model, thinking: { type: 'disabled' }, messages: [{ role: 'user', content: prompt }],
+        model,
+        thinking: { type: 'disabled' },
+        messages: [{ role: 'user', content: prompt }],
         max_tokens: Math.min(1000, Math.max(8, Math.floor(options.maxTokens || 300))),
         stream: false,
       }),
@@ -22,7 +26,9 @@ export async function deepseekText(
       void response.body?.cancel().catch(() => {})
       return { ok: false, reason: 'DeepSeek indisponível (HTTP ' + response.status + ').' }
     }
-    const body = await response.json() as { choices?: Array<{finish_reason?:string;message?:{content?:unknown}}> }
+    const body = (await response.json()) as {
+      choices?: Array<{ finish_reason?: string; message?: { content?: unknown } }>
+    }
     const choice = body.choices?.[0]
     const content = choice?.message?.content
     if (typeof content !== 'string' || !content.trim() || choice?.finish_reason !== 'stop')

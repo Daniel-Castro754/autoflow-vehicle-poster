@@ -84,8 +84,14 @@ export async function handleOrganizationRoute(
         ? 'environment'
         : 'none'
     delete settings.geminiApiKey
-    settings.deepseekKeyConfigured = Boolean(settings.deepseekApiKey || process.env.DEEPSEEK_API_KEY)
-    settings.deepseekKeySource = settings.deepseekApiKey ? 'database' : process.env.DEEPSEEK_API_KEY ? 'environment' : 'none'
+    settings.deepseekKeyConfigured = Boolean(
+      settings.deepseekApiKey || process.env.DEEPSEEK_API_KEY,
+    )
+    settings.deepseekKeySource = settings.deepseekApiKey
+      ? 'database'
+      : process.env.DEEPSEEK_API_KEY
+        ? 'environment'
+        : 'none'
     delete settings.deepseekApiKey
     delete settings.openaiApiKey
     settings.alertTelegramConfigured = Boolean(
@@ -275,10 +281,12 @@ export async function handleOrganizationRoute(
     }
     const incomingGemini = typeof body.geminiApiKey === 'string' ? body.geminiApiKey.trim() : ''
     const incomingOpenai = typeof body.openaiApiKey === 'string' ? body.openaiApiKey.trim() : ''
-    const incomingDeepseek = typeof body.deepseekApiKey === 'string' ? body.deepseekApiKey.trim() : ''
+    const incomingDeepseek =
+      typeof body.deepseekApiKey === 'string' ? body.deepseekApiKey.trim() : ''
     if (
       (body.deepseekApiKey !== undefined && typeof body.deepseekApiKey !== 'string') ||
-      incomingDeepseek.length > 4096 || (body.clearDeepseekApiKey && incomingDeepseek) ||
+      incomingDeepseek.length > 4096 ||
+      (body.clearDeepseekApiKey && incomingDeepseek) ||
       incomingGemini.length > 4096 ||
       incomingOpenai.length > 4096 ||
       (body.clearGeminiApiKey && incomingGemini) ||
@@ -299,10 +307,15 @@ export async function handleOrganizationRoute(
         : incomingOpenai
           ? encryptCredential(incomingOpenai, auth.organizationId, 'openai_api_key')
           : currentAI.openaiApiKey
-    const deepseekApiKey = body.clearDeepseekApiKey === true ? '' : incomingDeepseek
-      ? encryptCredential(incomingDeepseek, auth.organizationId, 'deepseek_api_key')
-      : currentAI.deepseekApiKey
-    const aiProvider = ['auto', 'gemini', 'openai', 'deepseek', 'procedural'].includes(String(body.aiProvider))
+    const deepseekApiKey =
+      body.clearDeepseekApiKey === true
+        ? ''
+        : incomingDeepseek
+          ? encryptCredential(incomingDeepseek, auth.organizationId, 'deepseek_api_key')
+          : currentAI.deepseekApiKey
+    const aiProvider = ['auto', 'gemini', 'openai', 'deepseek', 'procedural'].includes(
+      String(body.aiProvider),
+    )
       ? String(body.aiProvider)
       : currentAI.aiProvider || 'auto'
     const targetGroups = Array.isArray(body.targetGroups)
@@ -540,9 +553,17 @@ export async function handleOrganizationRoute(
         send(res, 400, { error: 'Confirme a liberação do intervalo da tentativa com falha.' })
         return true
       }
-      const capacity = releaseFailedExecutionInterval(db, auth.organizationId, accountId, auth.userId)
+      const capacity = releaseFailedExecutionInterval(
+        db,
+        auth.organizationId,
+        accountId,
+        auth.userId,
+      )
       if (!capacity) {
-        send(res, 409, { error: 'Não há intervalo de tentativa com falha elegível para liberação. Outros bloqueios permanecem ativos.' })
+        send(res, 409, {
+          error:
+            'Não há intervalo de tentativa com falha elegível para liberação. Outros bloqueios permanecem ativos.',
+        })
         return true
       }
       res.setHeader('Cache-Control', 'no-store')

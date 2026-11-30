@@ -99,7 +99,14 @@ try {
   assert.equal(released.used, 1)
   assert.equal(released.failedIntervalReleased, true)
   await reject(release(), 409)
-  assert.equal(db.prepare("SELECT COUNT(*) n FROM publication_job_events WHERE event_type='failed_interval_released' AND created_by=?").get(org.id).n, 1)
+  assert.equal(
+    db
+      .prepare(
+        "SELECT COUNT(*) n FROM publication_job_events WHERE event_type='failed_interval_released' AND created_by=?",
+      )
+      .get(org.id).n,
+    1,
+  )
   db.prepare(
     'INSERT INTO publication_job_events(organization_id,publication_job_id,event_type,details) ' +
       "VALUES (?,?, 'filling_started', ?)",

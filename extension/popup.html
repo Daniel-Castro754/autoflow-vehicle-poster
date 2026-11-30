@@ -34,12 +34,18 @@
           <small id="capacityMeta"></small>
           <details id="capacitySettings" hidden>
             <summary>Configurações do perfil</summary>
-            <label>Intervalo em minutos (vazio = padrão da empresa)
+            <label
+              >Intervalo em minutos (vazio = padrão da empresa)
               <input id="intervalInput" type="number" min="0" max="1440" step="1" />
             </label>
             <button id="saveInterval" type="button">Salvar intervalo</button>
-            <button id="releaseInterval" type="button" disabled>Liberar intervalo de tentativa com falha</button>
-            <small>Não libera limite diário, publicação incerta, reserva ativa ou intervalo após publicação.</small>
+            <button id="releaseInterval" type="button" disabled>
+              Liberar intervalo de tentativa com falha
+            </button>
+            <small
+              >Não libera limite diário, publicação incerta, reserva ativa ou intervalo após
+              publicação.</small
+            >
           </details>
           <small id="capacityError" role="status"></small>
         </section>

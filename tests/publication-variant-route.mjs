@@ -113,7 +113,9 @@ try {
   })
   assert.equal(new Set([first.id, repeated.id, acrossProfiles.id]).size, 3)
   assert.equal(
-    db.prepare('SELECT COUNT(*) n FROM published_ads WHERE organization_id=1 AND vehicle_id=?').get(firstVehicle.id).n,
+    db
+      .prepare('SELECT COUNT(*) n FROM published_ads WHERE organization_id=1 AND vehicle_id=?')
+      .get(firstVehicle.id).n,
     3,
   )
 

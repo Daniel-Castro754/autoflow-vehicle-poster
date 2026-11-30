@@ -555,9 +555,11 @@ try {
     method: 'POST',
     body: JSON.stringify({ accountId: second.id }),
   })
-  assert(!(await call(`/extension/queue?accountId=${second.id}`, sellerToken)).jobs.some(
-    (item) => item.jobId === sellerPublication.id,
-  ))
+  assert(
+    !(await call(`/extension/queue?accountId=${second.id}`, sellerToken)).jobs.some(
+      (item) => item.jobId === sellerPublication.id,
+    ),
+  )
   await expectStatus(409, () =>
     call(`/extension/jobs/${sellerPublication.id}/prepare`, sellerToken, {
       method: 'POST',
