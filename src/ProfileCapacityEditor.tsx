@@ -81,71 +81,97 @@ export function ProfileCapacityEditor({ api, accountId }: { api: Api; accountId:
       </small>
     )
 
+  const usagePct =
+    capacity.dailyLimit > 0
+      ? Math.min(100, Math.round((capacity.used / capacity.dailyLimit) * 100))
+      : 0
+  const hasOverrides =
+    capacity.dailyLimitOverride !== null || capacity.intervalMinutesOverride !== null
+
   return (
     <form
       className="profile-capacity"
       onSubmit={(event) => void save(event)}
       aria-label="Limites operacionais do perfil"
     >
-      <div className="profile-capacity-heading">
-        <div className="profile-capacity-intro">
-          <h3>Capacidade do perfil</h3>
-          <p>Defina os limites de execução deste perfil.</p>
-        </div>
-        <div className="profile-capacity-today" aria-label="Atividade do perfil hoje">
-          <div className="profile-capacity-metric">
+      <div className="profile-capacity-summary" aria-label="Atividade do perfil hoje">
+        <div className="profile-capacity-bar-head">
+          <span>
             <strong>
-              {capacity.used} <span>de {capacity.dailyLimit}</span>
-            </strong>
-            <span>Execuções hoje</span>
-          </div>
-          <div className="profile-capacity-metric">
-            <strong>{capacity.queuedToday}</strong>
-            <span>Trabalhos criados hoje</span>
-          </div>
+              {capacity.used}/{capacity.dailyLimit}
+            </strong>{' '}
+            hoje
+          </span>
+          <span className="profile-capacity-meta">
+            {capacity.queuedToday} na fila · intervalo {capacity.intervalMinutes} min
+          </span>
+        </div>
+        <div
+          className="profile-capacity-track"
+          role="progressbar"
+          aria-valuenow={usagePct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label={`Uso diário: ${capacity.used} de ${capacity.dailyLimit}`}
+        >
+          <span
+            className={`profile-capacity-fill ${usagePct >= 90 ? 'is-high' : usagePct >= 70 ? 'is-mid' : ''}`}
+            style={{ width: `${usagePct}%` }}
+          />
         </div>
       </div>
-      <div className="profile-capacity-fields">
-        <label className="profile-capacity-field">
-          Limite diário
-          <input
-            type="number"
-            min="1"
-            max={capacity.organizationDailyLimit}
-            value={daily}
-            placeholder={String(capacity.organizationDailyLimit)}
-            onChange={(event) => setDaily(event.target.value)}
-            disabled={loading}
-          />
-          <span className="profile-capacity-hint">
-            Padrão da empresa: {capacity.organizationDailyLimit} por dia
+
+      <details className="profile-capacity-details">
+        <summary>
+          <span>Configurar limites</span>
+          <span className="profile-capacity-tag">
+            {hasOverrides ? 'Personalizado' : 'Padrão da empresa'}
           </span>
-        </label>
-        <label className="profile-capacity-field">
-          Intervalo entre execuções (min)
-          <input
-            type="number"
-            min="0"
-            max="1440"
-            value={minutes}
-            placeholder={String(capacity.organizationIntervalMinutes)}
-            onChange={(event) => setMinutes(event.target.value)}
-            disabled={loading}
-          />
-          <span className="profile-capacity-hint">
-            Padrão da empresa: {capacity.organizationIntervalMinutes} min
-          </span>
-        </label>
-      </div>
-      <div className="profile-capacity-footer">
-        <p className="profile-capacity-note">
-          Deixe um campo vazio para usar o padrão da empresa. Estes são limites internos, não regras
-          oficiais da plataforma.
-        </p>
-        <button type="submit" className="secondary" disabled={loading}>
-          {loading ? 'Salvando...' : 'Salvar limites'}
-        </button>
-      </div>
+        </summary>
+        <div className="profile-capacity-drawer">
+          <div className="profile-capacity-fields">
+            <label className="profile-capacity-field">
+              Limite diário
+              <input
+                type="number"
+                min="1"
+                max={capacity.organizationDailyLimit}
+                value={daily}
+                placeholder={String(capacity.organizationDailyLimit)}
+                onChange={(event) => setDaily(event.target.value)}
+                disabled={loading}
+              />
+              <span className="profile-capacity-hint">
+                Padrão: {capacity.organizationDailyLimit}/dia
+              </span>
+            </label>
+            <label className="profile-capacity-field">
+              Intervalo (min)
+              <input
+                type="number"
+                min="0"
+                max="1440"
+                value={minutes}
+                placeholder={String(capacity.organizationIntervalMinutes)}
+                onChange={(event) => setMinutes(event.target.value)}
+                disabled={loading}
+              />
+              <span className="profile-capacity-hint">
+                Padrão: {capacity.organizationIntervalMinutes} min
+              </span>
+            </label>
+          </div>
+          <div className="profile-capacity-footer">
+            <p className="profile-capacity-note">
+              Vazio usa o padrão da empresa (limites internos operacionais).
+            </p>
+            <button type="submit" className="secondary" disabled={loading}>
+              {loading ? 'Salvando...' : 'Salvar limites'}
+            </button>
+          </div>
+        </div>
+      </details>
+
       {capacity.nextAllowedAt && (
         <p className="profile-capacity-next-run">
           Próxima execução possível após {new Date(capacity.nextAllowedAt).toLocaleString('pt-BR')}.

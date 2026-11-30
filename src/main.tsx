@@ -11,6 +11,7 @@ import './central-autonomy.css'
 import './ui/primitives.css'
 import './ui/operations.css'
 import './ui/automation.css'
+import './ui/management.css'
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
