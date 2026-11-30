@@ -1408,6 +1408,72 @@ for (const code of [
     '✓ Voluntary release: exact generation, persisted marker, safety and evidence preservation, fresh policy required.',
   )
 }
+// 14. Extension restart (fresh worker context) preserves active pendingJob/pendingResults without duplicate dispatch.
+{
+  const initialCmd = managedCommand({
+    commandUid: 'cmd_restart_ext_01',
+    jobId: 22,
+    mode: 'full',
+    autoPublish: true,
+  })
+  const firstRun = await runConsumer(
+    {},
+    { pollResponse: managedPoll(true, 'full', initialCmd), startMode: 'full' },
+    managedSettings,
+  )
+  assert.equal(firstRun.stored.pendingJob.jobId, 22)
+  assert.equal(startRequests(firstRun).length, 1)
+
+  // Simulate MV3 service worker restart with persisted storage (active tab still running & unsent result in outbox).
+  const restarted = await runConsumer(
+    {},
+    {
+      pollResponse: managedPoll(true, 'full', initialCmd),
+      startMode: 'full',
+      contentActive: true,
+    },
+    {
+      ...managedSettings,
+      autoRun: true,
+      pendingResults: {
+        '21:prev-lease': {
+          jobId: 21,
+          accountId: 4,
+          leaseToken: 'prev-lease',
+          payload: {
+            leaseToken: 'prev-lease',
+            tabId: 9,
+            document: '/marketplace/create/vehicle',
+            documentId: 'doc-21',
+            published: true,
+            publishAttempted: true,
+          },
+          queuedAt: 0,
+          lastAttemptAt: 0,
+          attempts: 0,
+          version: 'v1',
+        },
+      },
+    },
+  )
+  restarted.stored.pendingJob = { ...firstRun.stored.pendingJob }
+  restarted.listeners.startup()
+  for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(
+    startRequests(restarted).length,
+    0,
+    'Restarted extension with active pendingJob must not duplicate execution',
+  )
+  assert.equal(
+    restarted.requests.filter((r) => r.url.includes('/fill-result')).length,
+    1,
+    'Restarted extension must deliver durable unsent results on startup',
+  )
+  assert.equal(Object.keys(restarted.stored.pendingResults).length, 0)
+  console.log(
+    '✓ Extension restart: preserves active execution without duplicate dispatch and delivers durable outbox.',
+  )
+}
 console.log(
   '✓ Managed Protocol 3 executor: server-decided dispatch (manual/supervised/full), publish guard forwarding, rejection of tampering/bypass, pause preservation and recovery.',
 )

@@ -32,18 +32,37 @@ somente perfis cujo comportamento existente foi revisado pelo operador.
 
 A primeira sondagem exige Docker saudável e API local pronta (porta 3333).
 A consulta de contas usa SQLite somente leitura dentro do container existente,
-sem tokens. Mapeamentos divergentes, pausas do servidor, trabalhos filling ou
-awaiting_confirmation, conta desconectada, manutenção e configuração inválida
-impedem abertura. Se algum processo Brave já estiver ativo antes da primeira
-abertura, a rodada toda é ignorada, inclusive processos em segundo plano.
-Não identifica janelas por perfil, não desativa restauração nativa do navegador
-e não garante ausência de corridas com abertura manual ou mudança de fila.
+sem tokens. Mapeamentos divergentes, pausas do servidor, trabalhos `filling` ou
+`awaiting_confirmation`, comandos centrais ativos em `central_execution_commands`,
+conta desconectada, manutenção e configuração inválida impedem abertura. No modo
+padrão, se algum processo Brave já estiver ativo antes da primeira abertura, a
+rodada toda é ignorada, inclusive processos em segundo plano.
 
 A recuperação periódica é opcional. Em modo central, continua sujeita à política central. No modo legado, somente um opt-in explícito `"legacyRecovery": true` no nível raiz de `brave-startup.json` permite a recuperação: exige piloto automático habilitado, proprietário ativo e último estado do consumidor registrado como habilitado. Um estado ausente ou pausado impede a abertura. A última observação não comprova o estado local atual. Não altera a configuração de autonomia nem reativa a extensão.
 
-Confira `start-brave-session.ps1 -PlanOnly -Recovery` e instale `install-brave-recovery-task.ps1 -Enable` somente após homologação explícita. A tarefa tenta apenas quando Brave está completamente fechado, respeita cooldown de 20 minutos e não fecha processos. Mantenha perfis não homologados desabilitados na configuração. Não recupera um perfil individual enquanto Brave está aberto, nem resolve autenticação ou trabalhos em revisão.
+### Recuperação individual segura de perfil offline (opcional)
+
+Quando um único perfil configurado ficar offline enquanto outros perfis do Brave permanecem abertos, é possível acionar a recuperação direcionada **sem encerrar ou reiniciar o processo do Brave**:
+
+```powershell
+# 1. Conferir o plano somente leitura (não abre janelas):
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-brave-session.ps1 -PlanOnly -Recovery -TargetProfileId <ID> -AllowIndividualProfileLaunch
+
+# 2. Executar somente se o plano retornar state="eligible" para o perfil alvo:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-brave-session.ps1 -Recovery -TargetProfileId <ID> -AllowIndividualProfileLaunch
+```
+
+Regras de segurança obrigatórias da recuperação individual:
+
+- Valida mapeamento único em `brave-startup.json`, `Local State` e SQLite.
+- Recusa abrir janela se o perfil tiver comunicado nos últimos 5 minutos (`profile_still_online`).
+- Recusa abrir janela se houver trabalho ativo (`filling`), em revisão (`awaiting_confirmation`), comando central ativo (`central_execution_commands`), pausa no servidor ou flag de manutenção.
+- Respeita o cooldown persistente de 20 minutos e mutex local.
+- **Nunca** utiliza `Stop-Process`, nunca reinicia o navegador e não trata abertura de janela como autorização automática de login ou publicação.
+
+Confira `start-brave-session.ps1 -PlanOnly -Recovery` e instale `install-brave-recovery-task.ps1 -Enable` somente após homologação explícita. A tarefa periódica padrão tenta apenas quando o Brave está completamente fechado, respeita cooldown de 20 minutos e não fecha processos. Mantenha perfis não homologados desabilitados na configuração.
 O marcador `%LOCALAPPDATA%\AutoFlow\brave-maintenance.flag` impede abertura;
-também respeita docker-maintenance.flag. Desabilitar a tarefa no Agendador
+também respeita `docker-maintenance.flag`. Desabilitar a tarefa no Agendador
 impede novas execuções automáticas, sem fechar janelas existentes.
 Não executa antes do login, nem quando Windows está suspenso/desligado.
 
