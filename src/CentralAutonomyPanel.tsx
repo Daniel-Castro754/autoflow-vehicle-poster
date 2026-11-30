@@ -1,275 +1,93 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  AlertTriangle,
+  ArrowRight,
+  ChevronDown,
+  History,
+  PauseCircle,
+  PlayCircle,
+  RefreshCcw,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Users,
+} from 'lucide-react'
+import {
+  buildPriorityPendings,
+  computeOperationalKpis,
+  executionStageLabels,
+  formatShortDateTime,
+  localPauseLabels,
+  modeDisplayLabels,
+  summarizeCentralControl,
+  summarizeProfileCard,
+  type AutonomyMode,
+  type AutonomyReport,
+  type PendingSeverity,
+  type ReadinessReportInput,
+} from './central-autonomy-view-model'
 
 type Api = <T>(path: string, options?: RequestInit) => Promise<T>
-type Mode = 'disabled' | 'manual' | 'supervised' | 'full'
-type PendingJobOption = {
-  id: number
-  vehicleTitle: string
-  scheduledAt: string | null
-  queuePriority: number
-}
-type ExecutorDiagnostics = {
-  availability:
-    | 'available'
-    | 'offline'
-    | 'server_paused'
-    | 'local_paused'
-    | 'busy'
-    | 'review_blocked'
-    | 'auth_required'
-    | 'security_check'
-  operationalState?:
-    'executing' | 'blocked' | 'recovering' | 'eligible' | 'available_standby' | 'offline'
-  extensionConnected: boolean
-  authConfirmed?: boolean
-  profileAvailable?: boolean
-  profileAuthorized?: boolean
-  profileEligibleForExecution?: boolean
-  profileExecuting?: boolean
-  profileBlocked?: boolean
-  profileRecovering?: boolean
-  recoveringJobId?: number | null
-  recoveryUntil?: string | null
-  lastSeenAt: string | null
-  protocolVersion: number | null
-  protocolCompatible: boolean
-  authState:
-    | 'ok'
-    | 'extension_auth_required'
-    | 'facebook_auth_required'
-    | 'security_checkpoint'
-    | 'unconfirmed'
-  executionState:
-    | 'idle'
-    | 'command_issued'
-    | 'command_acknowledged'
-    | 'filling'
-    | 'awaiting_confirmation'
-    | 'error'
-  currentJob: {
-    id: number
-    vehicleTitle: string
-    status: string
-    startedAt: string | null
-    commandUid: string | null
-  } | null
-  queue: {
-    pendingCount: number
-    nextScheduledAt: string | null
-    used: number
-    dailyLimit: number
-    remaining: number
-    retryAfterSeconds: number
-    nextAllowedAt: string | null
-  }
-  lastFailure: { jobId: number; errorCode: string; at: string } | null
-  nextPlannedAction: string
-  blockReason: string | null
-}
-type Profile = {
-  accountId: number
-  label: string
-  browserProfile: string | null
-  platform: string
-  desiredMode: Mode
-  observed: { state: string; activeJobs: number; reviewJobs: number; guidance: string } | null
-  desiredAutomaticConsumption: boolean
-  acknowledgedRevision: number | null
-  synchronization: {
-    state: string
-    protocol: number | null
-    localPause: string | null
-    observedAt: string | null
-  }
-  policySync?: {
-    sentRevision: number
-    receivedRevision: number | null
-    appliedRevision: number | null
-    state: 'applied' | 'received_not_applied' | 'sent_awaiting_receipt' | 'not_reported'
-  }
-  application: { revision: number; running: boolean; reportedAt: string } | null
-  pauseRelease: { eligible: boolean; pauseId: string | null; pending: boolean }
-  activeCommand?: {
-    commandUid: string
-    jobId: number
-    mode: string
-    autoPublish: boolean
-    triggerSource: string
-    deliveryState: string
-    ackState: string
-    policyRevision: number
-    expiresAt: string
-  } | null
-  lastDecision?: {
-    decision: string
-    reason: string
-    jobId: number | null
-    createdAt: string
-  } | null
-  executor?: ExecutorDiagnostics
-  pendingJobs?: PendingJobOption[]
-}
-type DecisionRow = {
-  id: number
-  accountId: number | null
-  accountLabel: string | null
-  jobId: number | null
-  decision: string
-  reason: string
-  autonomyMode: string
-  createdAt: string
-}
-type RecoveryRow = {
-  id: number
-  jobId: number
-  eventType: string
-  accountLabel: string | null
-  createdAt: string
-}
-type Report = {
-  protocolVersion?: number
-  orchestrationMode?: 'server_dispatched' | 'legacy_queue'
-  enforcement: 'staged_only' | 'managed_guard'
-  enabled: boolean
-  revision: number
-  truncated: boolean
-  summary?: {
-    onlineProfiles: number
-    offlineProfiles: number
-    compatibleProfiles: number
-    pendingJobsCount: number
-    activeJobsCount: number
-    reviewJobsCount: number
-    errorJobsCount: number
-    recoveries24h: number
-    openConflictsCount: number
-    alerts24h: number
-    modesCount: Record<Mode, number>
-  }
-  recentDecisions?: DecisionRow[]
-  recentRecoveries?: RecoveryRow[]
-  profiles: Profile[]
-  activationReadiness: {
-    ready: boolean
-    blockers: string[]
-    activeWork: number | null
-    activeCommands?: number | null
-    commandStateUnavailable?: boolean
-    compatibleAccountIds: number[]
-  }
-}
-
-const blockers: Record<string, string> = {
-  command_state_unavailable:
-    'Não foi possível verificar comandos ativos no orquestrador central. Ativação bloqueada por segurança.',
-  legacy_automation_enabled:
-    'Desative piloto recorrente e publicação automática nas Configurações.',
-  active_work: 'Há trabalhos ou reservas ativos. Aguarde a conclusão.',
-  inventory_limit: 'Inventário de perfis excede o limite.',
-  compatible_extension_required:
-    'Aguardando extensão compatível (Protocolo 3) com a revisão atual.',
-  already_managed: 'Gerenciamento central já ativado.',
-}
-const pauses: Record<string, string> = {
-  operator_pause: 'Pausa voluntária local',
-  maintenance_pause: 'Manutenção local',
-  authentication_required: 'Autenticação necessária',
-  facebook_not_ready: 'Marketplace não pronto',
-  dispatch_failed: 'Falha de execução',
-  result_conflict: 'Conflito de resultado',
-  legacy_unknown: 'Pausa antiga sem motivo identificado',
-  emergency_pause: 'Pausa de emergência — revisão local obrigatória',
-}
-const modeLabels: Record<Mode, string> = {
-  disabled: 'Desativado',
-  manual: 'Manual (disparo explícito)',
-  supervised: 'Supervisionado (preenchimento automático)',
-  full: 'Autônomo completo (full)',
-}
-const availabilityLabels: Record<ExecutorDiagnostics['availability'], string> = {
-  available: 'Disponível',
-  offline: 'Offline',
-  server_paused: 'Pausa no servidor',
-  local_paused: 'Pausa local',
-  busy: 'Em execução',
-  review_blocked: 'Bloqueado (revisão)',
-  auth_required: 'Autenticação pendente',
-  security_check: 'Verificação de segurança',
-}
-const authLabels: Record<ExecutorDiagnostics['authState'], string> = {
-  ok: 'Facebook verificado',
-  extension_auth_required: 'Sessão AutoFlow expirada',
-  facebook_auth_required: 'Login Facebook pendente',
-  security_checkpoint: 'Verificação externa pendente',
-  unconfirmed: 'Login não confirmado',
-}
-const executionLabels: Record<ExecutorDiagnostics['executionState'], string> = {
-  idle: 'Ocioso',
-  command_issued: 'Comando emitido',
-  command_acknowledged: 'Comando confirmado',
-  filling: 'Preenchendo',
-  awaiting_confirmation: 'Aguardando confirmação',
-  error: 'Com erro',
-}
-const operationalStateLabels: Record<
-  NonNullable<ExecutorDiagnostics['operationalState']>,
-  string
-> = {
-  executing: 'Em execução',
-  blocked: 'Bloqueado',
-  recovering: 'Em recuperação',
-  eligible: 'Elegível para execução',
-  available_standby: 'Disponível (sem autorização de despacho)',
-  offline: 'Offline / indisponível',
-}
-
-function formatDateTime(value: string | null | undefined) {
-  if (!value) return '—'
-  const normalized = /(?:Z|[+-]\d\d:\d\d)$/.test(value) ? value : value.replace(' ', 'T') + 'Z'
-  const ts = Date.parse(normalized)
-  return Number.isFinite(ts) ? new Date(ts).toLocaleString('pt-BR') : value
-}
-
-function status(profile: Profile, report: Report) {
-  const sync = profile.synchronization
-  if (report.enforcement === 'staged_only')
-    return sync.protocol === 3 && sync.state === 'received'
-      ? 'Compatibilidade Protocolo 3 reportada'
-      : 'Aguardando extensão Protocolo 3'
-  if (profile.observed?.state === 'execution_or_review') return 'Execução ou revisão pendente'
-  if (profile.observed?.state === 'server_paused') return 'Pausa no servidor'
-  if (sync.state === 'not_reported') return 'Sem sinal recente'
-  if (profile.pauseRelease?.pending) return 'Retomada voluntária solicitada — aguardando extensão'
-  if (sync.localPause && sync.localPause !== 'none') return pauses[sync.localPause] ?? 'Pausa local'
-  if (profile.application?.revision === report.revision) {
-    if (profile.application.running)
-      return profile.desiredMode === 'full'
-        ? 'Aplicado: autonomia integral (full)'
-        : 'Aplicado: consumo supervisionado'
-    if (profile.desiredMode === 'manual' && report.enabled)
-      return 'Aplicado: aguardando disparo manual'
-    return profile.desiredAutomaticConsumption
-      ? 'Aplicado: consumo impedido'
-      : 'Aplicado: consumo parado'
-  }
-  return sync.state === 'received'
-    ? 'Recebido, aplicação não confirmada'
-    : 'Aguardando sincronização'
-}
 
 type ConfirmState =
   | { kind: 'activate' }
   | { kind: 'enable' }
-  | { kind: 'authorize'; mode: Mode; accountIds: number[] }
+  | { kind: 'authorize'; mode: AutonomyMode; accountIds: number[] }
   | { kind: 'disable'; accountIds: number[] }
   | { kind: 'resume' }
   | { kind: 'dispatch'; accountId: number; jobId: number; label: string; vehicleTitle: string }
   | null
 
-export function CentralAutonomyPanel({ api }: { api: Api }) {
-  const [report, setReport] = useState<Report | null>(null)
+const severityMeta: Record<
+  PendingSeverity,
+  { heading: string; pillClass: string; badge: string; itemClass: string }
+> = {
+  blocker: {
+    heading: 'Bloqueadores da operação',
+    pillClass: 'sa-pill sa-pill--danger',
+    badge: 'Bloqueador',
+    itemClass: 'sa-pending-item sa-pending-item--blocker',
+  },
+  attention: {
+    heading: 'Atenção necessária',
+    pillClass: 'sa-pill sa-pill--warning',
+    badge: 'Atenção',
+    itemClass: 'sa-pending-item sa-pending-item--attention',
+  },
+  info: {
+    heading: 'Informações e recomendações',
+    pillClass: 'sa-pill',
+    badge: 'Informação',
+    itemClass: 'sa-pending-item',
+  },
+}
+
+const pillClassByTone: Record<string, string> = {
+  ok: 'sa-pill sa-pill--ok',
+  active: 'sa-pill sa-pill--active',
+  warning: 'sa-pill sa-pill--warning',
+  danger: 'sa-pill sa-pill--danger',
+  neutral: 'sa-pill',
+}
+
+export function CentralAutonomyPanel({
+  api,
+  readinessReport = null,
+  readinessError = '',
+  navigate,
+  refreshSignal = 0,
+  children,
+}: {
+  api: Api
+  readinessReport?: ReadinessReportInput | null
+  readinessError?: string
+  navigate?: (page: string) => void
+  refreshSignal?: number
+  children?: ReactNode
+}) {
+  const [report, setReport] = useState<AutonomyReport | null>(null)
   const [selected, setSelected] = useState<number[]>([])
-  const [batchMode, setBatchMode] = useState<Mode>('supervised')
+  const [batchMode, setBatchMode] = useState<AutonomyMode>('supervised')
   const [manualJobChoice, setManualJobChoice] = useState<Record<number, number>>({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -279,7 +97,8 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
   const revision = useRef<number | null>(null)
   const sequence = useRef(0)
   const mutation = useRef(false)
-  const accept = useCallback((next: Report) => {
+
+  const accept = useCallback((next: AutonomyReport) => {
     if (revision.current !== next.revision) {
       setSelected([])
       setConfirmation(null)
@@ -287,12 +106,13 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
     revision.current = next.revision
     setReport(next)
   }, [])
+
   const load = useCallback(
     async (signal?: AbortSignal) => {
       if (mutation.current || signal?.aborted) return
       const id = ++sequence.current
       try {
-        const next = await api<Report>('/operations/autonomy', signal ? { signal } : {})
+        const next = await api<AutonomyReport>('/operations/autonomy', signal ? { signal } : {})
         if (!signal?.aborted && id === sequence.current && !mutation.current) {
           accept(next)
           setError('')
@@ -310,6 +130,7 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
     },
     [api, accept],
   )
+
   useEffect(() => {
     // Schedule the initial read outside the effect body. Cancel this
     // polling lifetime on unmount/API change, including in-flight reads.
@@ -324,6 +145,16 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
     }
   }, [load])
 
+  useEffect(() => {
+    if (refreshSignal <= 0) return
+    const controller = new AbortController()
+    const trigger = window.setTimeout(() => void load(controller.signal), 0)
+    return () => {
+      controller.abort()
+      window.clearTimeout(trigger)
+    }
+  }, [refreshSignal, load])
+
   async function apply(
     action: 'activate' | 'enable' | 'authorize' | 'disable' | 'pause' | 'resume' | 'dispatch',
     payload?: ConfirmState,
@@ -335,7 +166,7 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
       payload && (payload.kind === 'authorize' || payload.kind === 'disable')
         ? payload.accountIds
         : selected
-    const targetMode: Mode =
+    const targetMode: AutonomyMode =
       payload && payload.kind === 'authorize'
         ? payload.mode
         : action === 'authorize'
@@ -385,7 +216,7 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
         setNotice(
           `Comando manual emitido para ${payload.label} (trabalho #${payload.jobId} — ${payload.vehicleTitle}).`,
         )
-        const refreshed = await api<Report>('/operations/autonomy')
+        const refreshed = await api<AutonomyReport>('/operations/autonomy')
         accept(refreshed)
         return
       }
@@ -408,7 +239,7 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
                   })),
                 }
       accept(
-        await api<Report>(
+        await api<AutonomyReport>(
           '/operations/autonomy' +
             (action === 'activate' ? '/activate' : action === 'resume' ? '/resume' : ''),
           {
@@ -432,201 +263,307 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
   }
 
   const managed = report?.enforcement === 'managed_guard'
-  const eligible =
+  const associatedProfiles =
     report?.profiles.filter((p) => p.platform === 'facebook' && p.browserProfile?.trim()) ?? []
-  const resumable = eligible.filter(
+  const resumable = associatedProfiles.filter(
     (p) => selected.includes(p.accountId) && p.pauseRelease?.eligible && p.pauseRelease.pauseId,
   )
   const hasActiveProfileMode = Boolean(
     report?.profiles.some((p) => ['manual', 'supervised', 'full'].includes(p.desiredMode)),
   )
 
+  const kpis = computeOperationalKpis(report, readinessReport)
+  const control = summarizeCentralControl(report, error)
+  const pendings = buildPriorityPendings(report, readinessReport, error, readinessError)
+  const groupedPendings: Record<PendingSeverity, typeof pendings> = {
+    blocker: pendings.filter((item) => item.severity === 'blocker'),
+    attention: pendings.filter((item) => item.severity === 'attention'),
+    info: pendings.filter((item) => item.severity === 'info'),
+  }
+  const decisionCount = report?.recentDecisions?.length ?? 0
+  const recoveryCount = report?.recentRecoveries?.length ?? 0
+
   return (
-    <article className="module-card" aria-label="Central de autonomia">
-      <div className="module-head">
-        <div>
-          <h2>Central de autonomia</h2>
-          <span>Orquestração central de executores (Protocolo {report?.protocolVersion ?? 3})</span>
-        </div>
-        <button
-          type="button"
-          className="readiness-button readiness-button--outline"
-          disabled={busy}
-          onClick={() => void load()}
-        >
-          Atualizar
-        </button>
-      </div>
+    <>
       {error && (
-        <p role="alert" className="health-error">
-          {error}
-        </p>
+        <div role="alert" className="sa-alert-strip sa-alert-strip--danger">
+          <p>{error}</p>
+        </div>
       )}
       {notice && (
-        <p role="status" className="health-note">
-          {notice}
-        </p>
+        <div role="status" className="sa-alert-strip sa-alert-strip--info">
+          <p>{notice}</p>
+        </div>
       )}
-      {!report ? (
-        <p className="health-note">
-          Política indisponível ou aguardando leitura. Nenhum comando habilitado.
-        </p>
-      ) : (
-        <>
+
+      {/* 2. Indicadores operacionais */}
+      <section className="sa-kpi-grid" aria-label="Indicadores operacionais">
+        <article className="sa-kpi-card">
+          <span className="sa-kpi-label">Perfis conectados</span>
+          <strong className="sa-kpi-value">
+            {kpis.connectedProfiles}/{kpis.totalProfiles}
+          </strong>
+          <span className="sa-kpi-sub">Com comunicação recente</span>
+        </article>
+        <article
+          className={
+            'sa-kpi-card' +
+            (kpis.eligibleProfiles > 0
+              ? ' sa-kpi-card--ok'
+              : managed && report?.enabled
+                ? ' sa-kpi-card--warning'
+                : '')
+          }
+        >
+          <span className="sa-kpi-label">Perfis elegíveis</span>
+          <strong className="sa-kpi-value">
+            {kpis.eligibleProfiles}/{kpis.totalProfiles}
+          </strong>
+          <span className="sa-kpi-sub">
+            {kpis.authorizedProfiles} autorizado(s) · {kpis.authConfirmedProfiles} Facebook
+            verificado
+          </span>
+        </article>
+        <article className="sa-kpi-card">
+          <span className="sa-kpi-label">Na fila</span>
+          <strong className="sa-kpi-value">{kpis.pendingJobs}</strong>
+          <span className="sa-kpi-sub">Prontos para despacho</span>
+        </article>
+        <article className="sa-kpi-card">
+          <span className="sa-kpi-label">Em execução</span>
+          <strong className="sa-kpi-value">{kpis.activeJobs}</strong>
+          <span className="sa-kpi-sub">Reserva ativa no momento</span>
+        </article>
+        <article className={'sa-kpi-card' + (kpis.reviewJobs > 0 ? ' sa-kpi-card--warning' : '')}>
+          <span className="sa-kpi-label">Aguardando revisão</span>
+          <strong className="sa-kpi-value">{kpis.reviewJobs}</strong>
+          <span className="sa-kpi-sub">
+            {kpis.reviewJobs > 0
+              ? 'Bloqueia novos despachos no perfil'
+              : 'Nenhuma revisão pendente'}
+          </span>
+        </article>
+        <article className={'sa-kpi-card' + (kpis.criticalCount > 0 ? ' sa-kpi-card--danger' : '')}>
+          <span className="sa-kpi-label">Conflitos e alertas</span>
+          <strong className="sa-kpi-value">{kpis.criticalCount}</strong>
+          <span className="sa-kpi-sub">
+            {kpis.openConflicts} conflito(s) · {kpis.openAlerts} alerta(s)
+          </span>
+        </article>
+      </section>
+
+      {/* 3. Controle central */}
+      <article className="sa-section" aria-label="Central de autonomia">
+        <div className="sa-section-head">
+          <div>
+            <h2>
+              <SlidersHorizontal size={16} aria-hidden="true" /> Controle central
+            </h2>
+            <span>
+              {report
+                ? `Revisão ${report.revision} · Orquestração central de executores`
+                : 'Consultando estado da política central'}
+            </span>
+          </div>
+          <div className="sa-action-group">
+            <span className={pillClassByTone[control.tone]}>{control.situationLabel}</span>
+            <button
+              type="button"
+              className="readiness-button readiness-button--outline sa-button-compact"
+              disabled={busy}
+              onClick={() => void load()}
+            >
+              <RefreshCcw size={14} aria-hidden="true" /> Atualizar
+            </button>
+          </div>
+        </div>
+
+        <dl className="sa-control-grid">
+          <div className="sa-control-metric">
+            <dt>Modo de operação</dt>
+            <dd>{control.operationModeLabel}</dd>
+          </div>
+          <div className="sa-control-metric">
+            <dt>Estado real da automação</dt>
+            <dd>{control.realAutomationState}</dd>
+          </div>
+          <div className="sa-control-metric">
+            <dt>Próxima ação recomendada</dt>
+            <dd>{control.nextRecommendedAction}</dd>
+          </div>
+        </dl>
+
+        {control.blockers.length > 0 && (
+          <div
+            role="status"
+            className={
+              'sa-alert-strip' +
+              (report?.activationReadiness.commandStateUnavailable ||
+              (report?.summary?.openConflictsCount ?? 0) > 0
+                ? ' sa-alert-strip--danger'
+                : '')
+            }
+          >
+            {control.blockers.map((blocker) => (
+              <p key={blocker.code}>
+                <strong>Bloqueio:</strong> {blocker.message}
+              </p>
+            ))}
+          </div>
+        )}
+
+        {!report ? (
           <p className="health-note">
-            {managed
-              ? report.enabled
-                ? 'Autorização global ligada'
-                : 'Autorização global desligada'
-              : 'Modo legado — controle central ainda não ativado'}{' '}
-            · Revisão {report.revision} · Orquestração:{' '}
-            {managed ? 'servidor decide o despacho (Protocolo 3)' : 'fila legada (staged)'}.
+            Política indisponível ou aguardando leitura. Nenhum comando habilitado.
           </p>
-          <p className="health-note">
-            Modos efetivos: desativado, manual (disparo explícito), supervisionado (preenchimento
-            automático) e autônomo completo (full, com revalidação antes da publicação). Estado
-            desejado e estado efetivo são exibidos separadamente; presença não comprova login.
-          </p>
-          {report.summary && (
-            <p className="health-note">
-              Perfis online: {report.summary.onlineProfiles} · offline:{' '}
-              {report.summary.offlineProfiles} · Protocolo 3: {report.summary.compatibleProfiles} ·
-              Fila pendente: {report.summary.pendingJobsCount} · Em execução:{' '}
-              {report.summary.activeJobsCount} · Em revisão: {report.summary.reviewJobsCount} ·
-              Recuperações (24h): {report.summary.recoveries24h} · Conflitos abertos:{' '}
-              {report.summary.openConflictsCount} · Alertas abertos: {report.summary.alerts24h}.
+        ) : !managed ? (
+          <div className="sa-control-actions">
+            <p className="health-note" style={{ margin: 0, flex: '1 1 320px' }}>
+              A migração para o controle central é definitiva e inicia com a execução parada
+              (autorização global desligada) para conferência segura dos perfis.
             </p>
-          )}
-          {!managed ? (
-            <div>
-              {report.activationReadiness.blockers.map((code) => (
-                <p className="health-note" key={code}>
-                  {blockers[code] ?? code}
-                </p>
-              ))}
-              <button
-                type="button"
-                className="readiness-button readiness-button--outline"
-                disabled={busy || !report.activationReadiness.ready || report.truncated}
-                onClick={() => setConfirmation({ kind: 'activate' })}
-              >
-                Preparar controle central (inicialmente parado)
-              </button>
-            </div>
-          ) : (
-            <>
-              <div className="module-head">
+            <button
+              type="button"
+              className="readiness-button readiness-button--primary"
+              disabled={busy || !report.activationReadiness.ready || report.truncated}
+              onClick={() => setConfirmation({ kind: 'activate' })}
+            >
+              <ShieldCheck size={15} aria-hidden="true" /> Preparar controle central
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="sa-control-actions">
+              <div className="sa-action-group">
                 <button
                   type="button"
-                  className="readiness-button readiness-button--outline"
-                  disabled={busy || !report.enabled}
-                  onClick={() => void apply('pause')}
-                >
-                  Pausar todos
-                </button>
-                <button
-                  type="button"
-                  className="readiness-button readiness-button--outline"
+                  className={
+                    'readiness-button ' +
+                    (!report.enabled ? 'readiness-button--primary' : 'readiness-button--outline')
+                  }
                   disabled={busy || report.enabled || report.truncated || !hasActiveProfileMode}
                   onClick={() => setConfirmation({ kind: 'enable' })}
                 >
-                  Autorizar consumo global
+                  <PlayCircle size={15} aria-hidden="true" /> Autorizar consumo global
                 </button>
-              </div>
-              <div className="module-head">
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={
-                      eligible.length > 0 && eligible.every((p) => selected.includes(p.accountId))
-                    }
-                    disabled={busy || report.truncated || !eligible.length}
-                    onChange={(e) => {
-                      setConfirmation(null)
-                      setSelected(e.target.checked ? eligible.map((p) => p.accountId) : [])
-                    }}
-                  />{' '}
-                  Selecionar todos os associados ({selected.length})
-                </label>
-                <select
-                  aria-label="Modo em lote para perfis selecionados"
-                  value={batchMode}
-                  disabled={busy || report.truncated}
-                  onChange={(e) => setBatchMode(e.target.value as Mode)}
-                >
-                  <option value="supervised">Supervisionado</option>
-                  <option value="full">Autônomo completo (full)</option>
-                  <option value="manual">Manual</option>
-                  <option value="disabled">Desativado</option>
-                </select>
                 <button
                   type="button"
-                  className="readiness-button readiness-button--outline"
-                  disabled={busy || report.truncated || !selected.length}
-                  onClick={() =>
-                    setConfirmation({
-                      kind: 'authorize',
-                      mode: batchMode,
-                      accountIds: selected,
-                    })
+                  className={
+                    'readiness-button ' +
+                    (report.enabled ? 'readiness-button--primary' : 'readiness-button--outline')
                   }
+                  disabled={busy || !report.enabled}
+                  onClick={() => void apply('pause')}
                 >
-                  Aplicar modo aos selecionados
-                </button>
-                <button
-                  type="button"
-                  className="readiness-button readiness-button--outline"
-                  disabled={busy || report.truncated || !selected.length}
-                  onClick={() => setConfirmation({ kind: 'disable', accountIds: selected })}
-                >
-                  Desautorizar selecionados
-                </button>
-                <button
-                  type="button"
-                  className="readiness-button readiness-button--outline"
-                  disabled={busy || report.truncated || !report.enabled || !resumable.length}
-                  onClick={() => {
-                    setResumeTargets(
-                      resumable.map((p) => ({
-                        accountId: p.accountId,
-                        pauseId: p.pauseRelease.pauseId!,
-                      })),
-                    )
-                    setConfirmation({ kind: 'resume' })
-                  }}
-                >
-                  Retomar pausas voluntárias ({resumable.length})
+                  <PauseCircle size={15} aria-hidden="true" /> Pausar todos
                 </button>
               </div>
-            </>
-          )}
-          {confirmation && (
-            <div
-              className="readiness-backup-panel"
-              role="group"
-              aria-label="Confirmar alteração de autonomia"
-            >
-              <p>
-                {confirmation.kind === 'activate'
-                  ? 'Ativar gerenciamento central sem iniciar consumo. A migração não retorna ao modo legado e exige extensões no Protocolo 3.'
-                  : confirmation.kind === 'enable'
-                    ? 'Ligar a autorização global da Central de Autonomia. Perfis configurados em supervisionado ou full poderão receber despachos do servidor; perfis em manual aguardam disparo explícito.'
-                    : confirmation.kind === 'authorize'
-                      ? `Definir modo "${modeLabels[confirmation.mode]}" para ${confirmation.accountIds.length} perfil(is).` +
-                        (confirmation.mode === 'full'
-                          ? ' No modo full, trabalhos elegíveis autorizados poderão ser publicados automaticamente após revalidação de política, estoque e conflitos.'
-                          : '')
-                      : confirmation.kind === 'resume'
-                        ? 'Solicitar retomada de ' +
-                          resumeTargets.length +
-                          ' pausa(s) voluntária(s) identificada(s). Emergência, manutenção, autenticação e revisão continuam bloqueadas. A entrega pode expirar.'
-                        : confirmation.kind === 'dispatch'
-                          ? `Disparar execução manual do trabalho #${confirmation.jobId} (${confirmation.vehicleTitle}) no perfil ${confirmation.label}? O preenchimento será executado sem autopublicação.`
-                          : 'Desautorizar os perfis selecionados para novas reservas. Trabalhos existentes serão preservados.'}
-              </p>
+              <span className="sa-meta-stamp">
+                {report.enabled
+                  ? 'Servidor despachando trabalhos autorizados'
+                  : 'Autorização global desligada · trabalhos existentes preservados'}
+              </span>
+            </div>
+
+            <div className="sa-batch-bar">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={
+                    associatedProfiles.length > 0 &&
+                    associatedProfiles.every((p) => selected.includes(p.accountId))
+                  }
+                  disabled={busy || report.truncated || !associatedProfiles.length}
+                  onChange={(e) => {
+                    setConfirmation(null)
+                    setSelected(e.target.checked ? associatedProfiles.map((p) => p.accountId) : [])
+                  }}
+                />
+                Selecionar todos os associados ({selected.length})
+              </label>
+              <select
+                className="sa-select"
+                aria-label="Modo em lote para perfis selecionados"
+                value={batchMode}
+                disabled={busy || report.truncated}
+                onChange={(e) => setBatchMode(e.target.value as AutonomyMode)}
+              >
+                <option value="supervised">Supervisionado</option>
+                <option value="full">Autônomo completo (full)</option>
+                <option value="manual">Manual</option>
+                <option value="disabled">Desativado</option>
+              </select>
               <button
                 type="button"
-                className="readiness-button readiness-button--outline"
+                className="readiness-button readiness-button--outline sa-button-compact"
+                disabled={busy || report.truncated || !selected.length}
+                onClick={() =>
+                  setConfirmation({
+                    kind: 'authorize',
+                    mode: batchMode,
+                    accountIds: selected,
+                  })
+                }
+              >
+                Aplicar modo aos selecionados
+              </button>
+              <button
+                type="button"
+                className="readiness-button readiness-button--outline sa-button-compact"
+                disabled={busy || report.truncated || !selected.length}
+                onClick={() => setConfirmation({ kind: 'disable', accountIds: selected })}
+              >
+                Desautorizar selecionados
+              </button>
+              <button
+                type="button"
+                className="readiness-button readiness-button--outline sa-button-compact"
+                disabled={busy || report.truncated || !report.enabled || !resumable.length}
+                onClick={() => {
+                  setResumeTargets(
+                    resumable.map((p) => ({
+                      accountId: p.accountId,
+                      pauseId: p.pauseRelease.pauseId!,
+                    })),
+                  )
+                  setConfirmation({ kind: 'resume' })
+                }}
+              >
+                Retomar pausas voluntárias ({resumable.length})
+              </button>
+            </div>
+          </>
+        )}
+
+        {confirmation && (
+          <div
+            className="readiness-backup-panel"
+            role="group"
+            aria-label="Confirmar alteração de autonomia"
+            style={{ marginBottom: 0 }}
+          >
+            <p style={{ marginTop: 0 }}>
+              {confirmation.kind === 'activate'
+                ? 'Ativar gerenciamento central sem iniciar consumo. A migração é definitiva (não retorna ao modo legado) e exige extensões no Protocolo 3.'
+                : confirmation.kind === 'enable'
+                  ? 'Ligar a autorização global da Central de Autonomia. Perfis configurados em supervisionado ou full poderão receber despachos do servidor; perfis em manual aguardam disparo explícito.'
+                  : confirmation.kind === 'authorize'
+                    ? `Definir modo "${modeDisplayLabels[confirmation.mode]}" para ${confirmation.accountIds.length} perfil(is).` +
+                      (confirmation.mode === 'full'
+                        ? ' No modo full, trabalhos elegíveis autorizados poderão ser publicados automaticamente após revalidação de política, estoque e conflitos.'
+                        : '')
+                    : confirmation.kind === 'resume'
+                      ? 'Solicitar retomada de ' +
+                        resumeTargets.length +
+                        ' pausa(s) voluntária(s) identificada(s). Emergência, manutenção, autenticação e revisão continuam bloqueadas. A entrega pode expirar.'
+                      : confirmation.kind === 'dispatch'
+                        ? `Disparar execução manual do trabalho #${confirmation.jobId} (${confirmation.vehicleTitle}) no perfil ${confirmation.label}? O preenchimento será executado sem autopublicação.`
+                        : 'Desautorizar os perfis selecionados para novas reservas. Trabalhos existentes serão preservados.'}
+            </p>
+            <div className="sa-action-group">
+              <button
+                type="button"
+                className="readiness-button readiness-button--primary sa-button-compact"
                 onClick={() => void apply(confirmation.kind, confirmation)}
                 disabled={busy}
               >
@@ -634,31 +571,79 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
               </button>
               <button
                 type="button"
-                className="readiness-button readiness-button--quiet"
+                className="readiness-button readiness-button--quiet sa-button-compact"
                 onClick={() => setConfirmation(null)}
               >
                 Cancelar
               </button>
             </div>
-          )}
-          {report.truncated && (
-            <p role="status" className="health-note">
-              Lista parcial; alterações coletivas indisponíveis.
-            </p>
-          )}
-          <div className="readiness-backup-list">
+          </div>
+        )}
+
+        {report?.truncated && (
+          <p role="status" className="health-note" style={{ margin: 0 }}>
+            Lista parcial; alterações coletivas indisponíveis.
+          </p>
+        )}
+      </article>
+
+      {/* 4. Perfis executores */}
+      <article className="sa-section" aria-label="Perfis executores">
+        <div className="sa-section-head">
+          <div>
+            <h2>
+              <Users size={16} aria-hidden="true" /> Perfis executores
+            </h2>
+            <span>
+              {report
+                ? `${report.profiles.length} perfil(is) cadastrado(s) · conexão, autorização e autenticação exibidas separadamente`
+                : 'Aguardando leitura dos perfis'}
+            </span>
+          </div>
+        </div>
+
+        {!report ? (
+          <p className="health-note" style={{ margin: 0 }}>
+            Nenhum perfil carregado enquanto a política central estiver indisponível.
+          </p>
+        ) : report.profiles.length === 0 ? (
+          <p className="health-note" style={{ margin: 0 }}>
+            Nenhum perfil social cadastrado nesta organização.
+          </p>
+        ) : (
+          <div className="sa-profile-grid">
             {report.profiles.map((profile) => {
+              const card = summarizeProfileCard(profile, report)
               const exec = profile.executor
               const pending = profile.pendingJobs ?? []
               const chosenJobId = manualJobChoice[profile.accountId] ?? pending[0]?.id ?? 0
               const chosenJob = pending.find((j) => j.id === chosenJobId) ?? pending[0]
+              const cardBorderClass =
+                card.tone === 'danger'
+                  ? ' sa-profile-card--danger'
+                  : card.tone === 'warning'
+                    ? ' sa-profile-card--warning'
+                    : card.tone === 'ok'
+                      ? ' sa-profile-card--ok'
+                      : ''
+              const lastContact =
+                profile.application?.reportedAt ??
+                profile.synchronization.observedAt ??
+                exec?.lastSeenAt ??
+                null
+
               return (
-                <div key={profile.accountId} className="readiness-backup-row">
-                  <div className="readiness-backup-info">
-                    {managed && (
-                      <label>
+                <article
+                  key={profile.accountId}
+                  className={'sa-profile-card' + cardBorderClass}
+                  aria-label={`Perfil ${profile.label}`}
+                >
+                  <div className="sa-profile-top">
+                    <div className="sa-profile-id">
+                      {managed && (
                         <input
                           type="checkbox"
+                          aria-label={`Selecionar perfil ${profile.label}`}
                           disabled={
                             busy ||
                             report.truncated ||
@@ -674,215 +659,396 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
                                 : ids.filter((id) => id !== profile.accountId),
                             )
                           }}
-                        />{' '}
-                        Selecionar{' '}
-                      </label>
-                    )}
-                    <strong>{profile.label}</strong>{' '}
-                    <small>
-                      ({profile.browserProfile || 'Sem associação Brave'} ·{' '}
-                      {exec?.extensionConnected ? 'Online' : 'Offline'} ·{' '}
-                      {exec?.protocolCompatible
-                        ? 'Protocolo 3'
-                        : exec?.protocolVersion
-                          ? `Protocolo ${exec.protocolVersion} (incompatível)`
-                          : 'Protocolo não reportado'}
-                      )
-                    </small>
-                    <p className="health-note">
-                      <strong>Estado desejado:</strong> {modeLabels[profile.desiredMode]} ·{' '}
-                      <strong>Estado efetivo:</strong>{' '}
-                      {exec ? availabilityLabels[exec.availability] : '—'}
-                      {exec?.operationalState
-                        ? ` (${operationalStateLabels[exec.operationalState]})`
-                        : ''}{' '}
-                      · {status(profile, report)}
-                    </p>
-                    {profile.policySync && (
-                      <p className="health-note">
-                        Política: enviada rev. {profile.policySync.sentRevision} · recebida{' '}
-                        {profile.policySync.receivedRevision !== null
-                          ? `rev. ${profile.policySync.receivedRevision}`
-                          : 'não confirmada'}{' '}
-                        · aplicada{' '}
-                        {profile.policySync.appliedRevision !== null
-                          ? `rev. ${profile.policySync.appliedRevision}`
-                          : 'não confirmada'}
-                      </p>
-                    )}
-                    {exec && (
-                      <>
-                        <p className="health-note">
-                          Diagnóstico operacional: Extensão{' '}
-                          {exec.extensionConnected ? 'conectada' : 'desconectada'} · Autenticação{' '}
-                          {exec.authConfirmed ? 'confirmada' : authLabels[exec.authState]} ·
-                          Disponível: {exec.profileAvailable ? 'Sim' : 'Não'} · Autorizado:{' '}
-                          {exec.profileAuthorized ? 'Sim' : 'Não'} · Elegível:{' '}
-                          {exec.profileEligibleForExecution ? 'Sim' : 'Não'} · Em execução:{' '}
-                          {exec.profileExecuting ? 'Sim' : 'Não'} · Bloqueado:{' '}
-                          {exec.profileBlocked ? 'Sim' : 'Não'} · Em recuperação:{' '}
-                          {exec.profileRecovering
-                            ? exec.recoveryUntil
-                              ? `Sim (até ${formatDateTime(exec.recoveryUntil)})`
-                              : 'Sim'
-                            : 'Não'}
-                        </p>
-                        <p className="health-note">
-                          Execução: {executionLabels[exec.executionState]}
-                          {exec.currentJob
-                            ? ` (Trabalho #${exec.currentJob.id} — ${exec.currentJob.vehicleTitle})`
-                            : ''}
-                          {profile.activeCommand
-                            ? ` · Comando ${profile.activeCommand.deliveryState}/${profile.activeCommand.ackState}`
-                            : ''}
-                        </p>
-                        <p className="health-note">
-                          Fila: {exec.queue.pendingCount} pendente(s) · Capacidade:{' '}
-                          {exec.queue.used}/{exec.queue.dailyLimit}
-                          {exec.queue.nextAllowedAt
-                            ? ` · Próxima liberação: ${formatDateTime(exec.queue.nextAllowedAt)}`
-                            : ''}
-                          {exec.queue.nextScheduledAt
-                            ? ` · Próximo agendado: ${formatDateTime(exec.queue.nextScheduledAt)}`
-                            : ''}
-                        </p>
-                        <p className="health-note">
-                          Próxima ação: {exec.nextPlannedAction}
-                          {exec.blockReason ? ` · Bloqueio: ${exec.blockReason}` : ''}
-                        </p>
-                        {exec.lastFailure && (
-                          <p className="health-note">
-                            Última falha: trabalho #{exec.lastFailure.jobId} (
-                            {exec.lastFailure.errorCode}) em {formatDateTime(exec.lastFailure.at)}
-                          </p>
+                        />
+                      )}
+                      <div>
+                        <strong>{profile.label}</strong>
+                        <span className="sa-meta-stamp" style={{ display: 'block', fontSize: 11 }}>
+                          {profile.browserProfile || 'Sem associação Brave'}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="sa-profile-badges">
+                      <span className={card.online ? 'sa-pill sa-pill--ok' : 'sa-pill'}>
+                        {card.connectionLabel}
+                      </span>
+                      <span className={pillClassByTone[card.tone]}>
+                        {card.currentSituationLabel}
+                      </span>
+                    </div>
+                  </div>
+
+                  <dl className="sa-profile-facts">
+                    <div>
+                      <dt>Modo configurado</dt>
+                      <dd>{card.configuredModeLabel}</dd>
+                    </div>
+                    <div>
+                      <dt>Situação atual</dt>
+                      <dd>{card.currentSituationLabel}</dd>
+                    </div>
+                    <div>
+                      <dt>Autenticação no Facebook</dt>
+                      <dd>{card.facebookAuthLabel}</dd>
+                    </div>
+                    <div>
+                      <dt>Capacidade operacional</dt>
+                      <dd>{card.capacitySummary}</dd>
+                    </div>
+                  </dl>
+
+                  {(card.policyOutdated || profile.pauseRelease?.pending) && (
+                    <div>
+                      <span className="sa-pill sa-pill--warning">{card.policyStatusLabel}</span>
+                    </div>
+                  )}
+
+                  {card.currentWorkLabel && (
+                    <div className="sa-profile-work">Trabalho atual: {card.currentWorkLabel}</div>
+                  )}
+
+                  {card.mainBlockReason && (
+                    <div
+                      className={
+                        'sa-profile-block' +
+                        (card.tone === 'danger' ? ' sa-profile-block--danger' : '')
+                      }
+                    >
+                      <strong>Bloqueio principal:</strong> {card.mainBlockReason}
+                    </div>
+                  )}
+
+                  <p className="sa-profile-next">
+                    <strong>Próxima ação:</strong> {card.nextRelevantAction}
+                  </p>
+
+                  {managed && profile.platform === 'facebook' && profile.browserProfile?.trim() && (
+                    <div className="sa-profile-controls">
+                      <select
+                        className="sa-select"
+                        aria-label={`Modo individual do perfil ${profile.label}`}
+                        value={profile.desiredMode}
+                        disabled={busy}
+                        onChange={(e) => {
+                          const nextMode = e.target.value as AutonomyMode
+                          if (nextMode === profile.desiredMode) return
+                          setConfirmation({
+                            kind: 'authorize',
+                            mode: nextMode,
+                            accountIds: [profile.accountId],
+                          })
+                        }}
+                      >
+                        <option value="disabled">Desativado</option>
+                        <option value="manual">Manual</option>
+                        <option value="supervised">Supervisionado</option>
+                        <option value="full">Autônomo completo (full)</option>
+                      </select>
+                      {report.enabled &&
+                        profile.desiredMode === 'manual' &&
+                        pending.length > 0 &&
+                        chosenJob && (
+                          <>
+                            <select
+                              className="sa-select"
+                              aria-label={`Trabalho para disparo manual em ${profile.label}`}
+                              value={chosenJob.id}
+                              disabled={busy}
+                              onChange={(e) =>
+                                setManualJobChoice((prev) => ({
+                                  ...prev,
+                                  [profile.accountId]: Number(e.target.value),
+                                }))
+                              }
+                            >
+                              {pending.map((item) => (
+                                <option key={item.id} value={item.id}>
+                                  #{item.id} — {item.vehicleTitle}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="readiness-button readiness-button--outline sa-button-compact"
+                              disabled={busy || !exec?.protocolCompatible}
+                              onClick={() =>
+                                setConfirmation({
+                                  kind: 'dispatch',
+                                  accountId: profile.accountId,
+                                  jobId: chosenJob.id,
+                                  label: profile.label,
+                                  vehicleTitle: chosenJob.vehicleTitle,
+                                })
+                              }
+                            >
+                              Disparar execução manual
+                            </button>
+                          </>
                         )}
-                      </>
-                    )}
-                    {profile.lastDecision && (
-                      <p className="health-note">
-                        Última decisão do orquestrador: {profile.lastDecision.reason} (
-                        {formatDateTime(profile.lastDecision.createdAt)})
-                      </p>
-                    )}
-                    {profile.observed?.guidance && (
-                      <p className="health-note">{profile.observed.guidance}</p>
-                    )}
-                    {managed &&
-                      profile.platform === 'facebook' &&
-                      profile.browserProfile?.trim() && (
-                        <div className="readiness-backup-actions">
-                          <select
-                            aria-label={`Modo individual do perfil ${profile.label}`}
-                            value={profile.desiredMode}
-                            disabled={busy}
-                            onChange={(e) => {
-                              const nextMode = e.target.value as Mode
-                              if (nextMode === profile.desiredMode) return
-                              setConfirmation({
-                                kind: 'authorize',
-                                mode: nextMode,
-                                accountIds: [profile.accountId],
-                              })
+                      {report.enabled &&
+                        profile.pauseRelease?.eligible &&
+                        profile.pauseRelease.pauseId && (
+                          <button
+                            type="button"
+                            className="readiness-button readiness-button--outline sa-button-compact"
+                            disabled={busy || report.truncated}
+                            onClick={() => {
+                              setResumeTargets([
+                                {
+                                  accountId: profile.accountId,
+                                  pauseId: profile.pauseRelease.pauseId!,
+                                },
+                              ])
+                              setConfirmation({ kind: 'resume' })
                             }}
                           >
-                            <option value="disabled">Desativado</option>
-                            <option value="manual">Manual</option>
-                            <option value="supervised">Supervisionado</option>
-                            <option value="full">Autônomo completo (full)</option>
-                          </select>
-                          {report.enabled &&
-                            profile.desiredMode === 'manual' &&
-                            pending.length > 0 &&
-                            chosenJob && (
-                              <>
-                                <select
-                                  aria-label={`Trabalho para disparo manual em ${profile.label}`}
-                                  value={chosenJob.id}
-                                  disabled={busy}
-                                  onChange={(e) =>
-                                    setManualJobChoice((prev) => ({
-                                      ...prev,
-                                      [profile.accountId]: Number(e.target.value),
-                                    }))
-                                  }
-                                >
-                                  {pending.map((item) => (
-                                    <option key={item.id} value={item.id}>
-                                      #{item.id} — {item.vehicleTitle}
-                                    </option>
-                                  ))}
-                                </select>
-                                <button
-                                  type="button"
-                                  className="readiness-button readiness-button--outline"
-                                  disabled={busy || !exec?.protocolCompatible}
-                                  onClick={() =>
-                                    setConfirmation({
-                                      kind: 'dispatch',
-                                      accountId: profile.accountId,
-                                      jobId: chosenJob.id,
-                                      label: profile.label,
-                                      vehicleTitle: chosenJob.vehicleTitle,
-                                    })
-                                  }
-                                >
-                                  Disparar execução manual
-                                </button>
-                              </>
-                            )}
-                        </div>
+                            Retomar pausa voluntária
+                          </button>
+                        )}
+                    </div>
+                  )}
+
+                  <details className="sa-profile-details">
+                    <summary>
+                      <span>Detalhes técnicos</span>
+                      <ChevronDown size={14} aria-hidden="true" />
+                    </summary>
+                    <div className="sa-profile-details-body">
+                      <p>
+                        <strong>Protocolo:</strong> {card.protocolLabel} ·{' '}
+                        <strong>Situação da política:</strong> {card.policyStatusLabel} ·{' '}
+                        <strong>Última comunicação:</strong> {formatShortDateTime(lastContact)}
+                      </p>
+                      <p>
+                        <strong>Instância técnica:</strong> omitida no painel por política de
+                        segurança (validada no servidor).
+                      </p>
+                      {profile.policySync && (
+                        <p>
+                          Política: enviada rev. {profile.policySync.sentRevision} · recebida{' '}
+                          {profile.policySync.receivedRevision !== null
+                            ? `rev. ${profile.policySync.receivedRevision}`
+                            : 'não confirmada'}{' '}
+                          · aplicada{' '}
+                          {profile.policySync.appliedRevision !== null
+                            ? `rev. ${profile.policySync.appliedRevision}`
+                            : 'não confirmada'}
+                        </p>
                       )}
-                    <small>
-                      {profile.application
-                        ? 'Aplicação reportada: ' + formatDateTime(profile.application.reportedAt)
-                        : profile.synchronization.observedAt
-                          ? 'Último sinal: ' + formatDateTime(profile.synchronization.observedAt)
-                          : exec?.lastSeenAt
-                            ? 'Última presença: ' + formatDateTime(exec.lastSeenAt)
-                            : 'Nenhum sinal recente'}
-                    </small>
-                  </div>
+                      {exec && (
+                        <>
+                          <p>
+                            Diagnóstico operacional: Extensão{' '}
+                            {exec.extensionConnected ? 'conectada' : 'desconectada'} · Autenticação{' '}
+                            {exec.authConfirmed ? 'confirmada' : card.facebookAuthLabel} ·
+                            Disponível: {exec.profileAvailable ? 'Sim' : 'Não'} · Autorizado:{' '}
+                            {exec.profileAuthorized ? 'Sim' : 'Não'} · Elegível:{' '}
+                            {exec.profileEligibleForExecution ? 'Sim' : 'Não'} · Em execução:{' '}
+                            {exec.profileExecuting ? 'Sim' : 'Não'} · Bloqueado:{' '}
+                            {exec.profileBlocked ? 'Sim' : 'Não'} · Em recuperação:{' '}
+                            {exec.profileRecovering
+                              ? exec.recoveryUntil
+                                ? `Sim (até ${formatShortDateTime(exec.recoveryUntil)})`
+                                : 'Sim'
+                              : 'Não'}
+                          </p>
+                          <p>
+                            Execução: {executionStageLabels[exec.executionState]}
+                            {exec.queue.nextAllowedAt
+                              ? ` · Próxima liberação: ${formatShortDateTime(exec.queue.nextAllowedAt)}`
+                              : ''}
+                            {exec.queue.nextScheduledAt
+                              ? ` · Próximo agendado: ${formatShortDateTime(exec.queue.nextScheduledAt)}`
+                              : ''}
+                          </p>
+                          {profile.activeCommand && (
+                            <p>
+                              Comando ativo: #{profile.activeCommand.jobId} (
+                              {profile.activeCommand.deliveryState}/{profile.activeCommand.ackState}
+                              , rev. {profile.activeCommand.policyRevision})
+                            </p>
+                          )}
+                          {exec.lastFailure && (
+                            <p>
+                              Última falha: trabalho #{exec.lastFailure.jobId} (
+                              {exec.lastFailure.errorCode}) em{' '}
+                              {formatShortDateTime(exec.lastFailure.at)}
+                            </p>
+                          )}
+                        </>
+                      )}
+                      {profile.synchronization.localPause &&
+                        profile.synchronization.localPause !== 'none' && (
+                          <p>
+                            Pausa local:{' '}
+                            {localPauseLabels[profile.synchronization.localPause] ??
+                              profile.synchronization.localPause}
+                          </p>
+                        )}
+                      {profile.lastDecision && (
+                        <p>
+                          Última decisão do orquestrador: {profile.lastDecision.reason} (
+                          {formatShortDateTime(profile.lastDecision.createdAt)})
+                        </p>
+                      )}
+                      {profile.observed?.guidance && <p>{profile.observed.guidance}</p>}
+                    </div>
+                  </details>
+                </article>
+              )
+            })}
+          </div>
+        )}
+      </article>
+
+      {/* 5. Pendências prioritárias */}
+      <article className="sa-section" aria-label="Pendências prioritárias">
+        <div className="sa-section-head">
+          <div>
+            <h2>
+              <AlertTriangle size={16} aria-hidden="true" /> Pendências prioritárias
+            </h2>
+            <span>
+              Lista consolidada sem duplicações, separando bloqueios globais e restrições por perfil
+            </span>
+          </div>
+          <div className="sa-action-group">
+            {groupedPendings.blocker.length > 0 && (
+              <span className="sa-pill sa-pill--danger">
+                {groupedPendings.blocker.length} bloqueador(es)
+              </span>
+            )}
+            {groupedPendings.attention.length > 0 && (
+              <span className="sa-pill sa-pill--warning">
+                {groupedPendings.attention.length} atenção
+              </span>
+            )}
+            {groupedPendings.info.length > 0 && (
+              <span className="sa-pill">{groupedPendings.info.length} informação(ões)</span>
+            )}
+            {pendings.length === 0 && <span className="sa-pill sa-pill--ok">Sem pendências</span>}
+          </div>
+        </div>
+
+        {pendings.length === 0 ? (
+          <p className="health-note" style={{ margin: 0 }}>
+            Nenhuma pendência operacional identificada no momento.
+          </p>
+        ) : (
+          <div className="sa-pending-groups">
+            {(['blocker', 'attention', 'info'] as PendingSeverity[]).map((severity) => {
+              const list = groupedPendings[severity]
+              if (!list.length) return null
+              const meta = severityMeta[severity]
+              return (
+                <div key={severity} className="sa-pending-group">
+                  <h3 className="sa-pending-group-title">
+                    <span className={meta.pillClass}>{meta.badge}</span>
+                    {meta.heading} ({list.length})
+                  </h3>
+                  {list.map((item) => (
+                    <div key={item.id} className={meta.itemClass}>
+                      <div className="sa-pending-copy">
+                        <div className="sa-pending-head">
+                          <span className="sa-pill">{item.scopeLabel}</span>
+                          <strong>{item.title}</strong>
+                        </div>
+                        <p>
+                          <b>Motivo:</b> {item.reason}
+                        </p>
+                        <p>
+                          <b>Consequência:</b> {item.consequence}
+                        </p>
+                        <p>
+                          <b>Ação recomendada:</b> {item.action}
+                        </p>
+                      </div>
+                      {item.destination && navigate && (
+                        <button
+                          type="button"
+                          className="readiness-button readiness-button--outline sa-button-compact"
+                          onClick={() => navigate(item.destination!)}
+                        >
+                          Abrir {item.destination} <ArrowRight size={14} aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
               )
             })}
           </div>
-          {((report.recentDecisions?.length ?? 0) > 0 ||
-            (report.recentRecoveries?.length ?? 0) > 0) && (
-            <details className="readiness-backup-panel">
-              <summary>
-                Histórico do orquestrador ({report.recentDecisions?.length ?? 0} decisões ·{' '}
-                {report.recentRecoveries?.length ?? 0} recuperações)
-              </summary>
-              {(report.recentDecisions?.length ?? 0) > 0 && (
-                <div>
-                  <p className="health-note">
-                    <strong>Decisões recentes</strong>
-                  </p>
-                  {report.recentDecisions!.slice(0, 10).map((d) => (
-                    <p key={d.id} className="health-note">
-                      [{formatDateTime(d.createdAt)}] {d.accountLabel || 'Org'} · {d.decision}:{' '}
-                      {d.reason}
-                    </p>
-                  ))}
-                </div>
+        )}
+      </article>
+
+      {/* 6. Integrações, segurança e recuperação + 7. Assistente de correção guiada (injetados na ordem exata pela página) */}
+      {children}
+
+      {/* 8. Histórico e detalhes técnicos */}
+      <details className="sa-collapsible" aria-label="Histórico e detalhes técnicos">
+        <summary className="sa-collapsible-summary">
+          <div className="sa-collapsible-title">
+            <History size={16} aria-hidden="true" />
+            <div>
+              <strong>Histórico e detalhes técnicos</strong>
+              <small>
+                Decisões recentes do orquestrador, recuperações automáticas e referências
+              </small>
+            </div>
+          </div>
+          <div className="sa-collapsible-meta">
+            <span className="sa-pill">{decisionCount} decisão(ões)</span>
+            <span className="sa-pill">{recoveryCount} recuperação(ões)</span>
+            <ChevronDown size={16} aria-hidden="true" />
+          </div>
+        </summary>
+        <div className="sa-collapsible-body">
+          <p className="health-note" style={{ margin: 0 }}>
+            <strong>Histórico do orquestrador:</strong> o servidor decide o despacho por perfil nos
+            modos desativado, manual, supervisionado e autônomo completo (full), com revalidação de
+            política, estoque e conflitos antes de qualquer publicação.
+          </p>
+          <div className="sa-history-grid">
+            <div className="sa-history-list">
+              <h3 className="sa-pending-group-title">Decisões recentes</h3>
+              {decisionCount > 0 ? (
+                report!.recentDecisions!.slice(0, 10).map((d) => (
+                  <div key={d.id} className="sa-history-row">
+                    <strong>{d.accountLabel || 'Organização'}</strong> · {d.decision} (
+                    {formatShortDateTime(d.createdAt)}) — {d.reason}
+                  </div>
+                ))
+              ) : (
+                <p className="health-note" style={{ margin: 0 }}>
+                  Nenhuma decisão recente registrada.
+                </p>
               )}
-              {(report.recentRecoveries?.length ?? 0) > 0 && (
-                <div>
-                  <p className="health-note">
-                    <strong>Recuperações automáticas recentes</strong>
-                  </p>
-                  {report.recentRecoveries!.slice(0, 8).map((r) => (
-                    <p key={r.id} className="health-note">
-                      [{formatDateTime(r.createdAt)}] Trabalho #{r.jobId} (
-                      {r.accountLabel || 'Perfil'}) · {r.eventType}
-                    </p>
-                  ))}
-                </div>
+            </div>
+            <div className="sa-history-list">
+              <h3 className="sa-pending-group-title">Recuperações automáticas recentes</h3>
+              {recoveryCount > 0 ? (
+                report!.recentRecoveries!.slice(0, 8).map((r) => (
+                  <div key={r.id} className="sa-history-row">
+                    <strong>Trabalho #{r.jobId}</strong> ({r.accountLabel || 'Perfil'}) ·{' '}
+                    {r.eventType} ({formatShortDateTime(r.createdAt)})
+                  </div>
+                ))
+              ) : (
+                <p className="health-note" style={{ margin: 0 }}>
+                  Nenhuma recuperação automática recente registrada.
+                </p>
               )}
-            </details>
+            </div>
+          </div>
+          {report?.summary && (
+            <p className="health-note" style={{ margin: 0 }}>
+              <ShieldAlert size={13} aria-hidden="true" /> Totais 24h:{' '}
+              {report.summary.recoveries24h} recuperação(ões) · {report.summary.errorJobsCount}{' '}
+              trabalho(s) em erro · {report.summary.compatibleProfiles} perfil(is) no Protocolo 3.
+            </p>
           )}
-        </>
-      )}
-    </article>
+        </div>
+      </details>
+    </>
   )
 }
