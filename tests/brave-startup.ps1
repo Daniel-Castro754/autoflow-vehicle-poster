@@ -105,4 +105,20 @@ $config.profiles[1].directory='..\Other'
 $rejected=$false
 try { Get-AutoFlowBravePlan $config $local $snapshot | Out-Null } catch {$rejected=$true}
 if (-not $rejected) { throw 'Diretorio inseguro aceito.' }
-Write-Host 'OK: Brave plan, explicit opt-in, mappings, tenant boundary, pause and unresolved work; no browser launched.'
+
+# Central active command fencing and safe individual profile recovery
+$config.profiles[1].directory='Profile 1'
+$snapshot.policy.managed=1; $snapshot.policy.enabled=1
+$snapshot.accounts[0] | Add-Member -NotePropertyName activeCommands -NotePropertyValue 1 -Force
+Assert-States 'execution_or_review,execution_or_review,disabled'
+$snapshot.accounts[0].activeCommands=0
+$snapshot.accounts[0] | Add-Member -NotePropertyName lastSeenAt -NotePropertyValue $now.AddMinutes(-2).ToString('o') -Force
+$indivOnline=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery -TargetProfileId 1 -IndividualProfileRecovery -Now $now | ForEach-Object {$_.state}) -join ','
+if ($indivOnline -cne 'profile_still_online,not_targeted,not_targeted') { throw ('Perfil online deveria bloquear recuperacao individual: '+$indivOnline) }
+$snapshot.accounts[0].lastSeenAt=$now.AddMinutes(-10).ToString('o')
+$indivOffline=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery -TargetProfileId 1 -IndividualProfileRecovery -Now $now | ForEach-Object {$_.state}) -join ','
+if ($indivOffline -cne 'eligible,not_targeted,not_targeted') { throw ('Perfil offline seguro deveria ser elegivel para recuperacao individual: '+$indivOffline) }
+$unknownRejected=$false
+try { Get-AutoFlowBravePlan $config $local $snapshot -Recovery -TargetProfileId 99 -IndividualProfileRecovery -Now $now | Out-Null } catch {$unknownRejected=$true}
+if (-not $unknownRejected) { throw 'TargetProfileId desconhecido aceito.' }
+Write-Host 'OK: Brave plan, explicit opt-in, active command fencing, safe individual recovery, mappings, tenant boundary, pause and unresolved work; no browser launched.'

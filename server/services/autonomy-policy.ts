@@ -6,7 +6,14 @@ import {
   currentPauseOffer,
   queuePauseRelease,
   pauseReleaseStatus,
+  readLiveExecutorPresence,
 } from './autonomy-sync.ts'
+import {
+  activeCommandForAccount,
+  latestDecisionForAccount,
+  listCentralOrchestratorHistory,
+} from './central-orchestrator.ts'
+import { profileCapacity, parseSqliteTimestamp } from './profile-capacity.ts'
 
 const modes = ['disabled', 'manual', 'supervised', 'full'] as const
 type Mode = (typeof modes)[number]
@@ -17,6 +24,10 @@ type Profile = {
   browserProfile: string | null
   ownerId: number
   platform: string
+  accountStatus: string
+  lastSeenAt: string | null
+  automationPaused: number
+  automationPauseReason: string | null
   mode: Mode
   updatedAt: string | null
 }
@@ -86,6 +97,8 @@ function policy(db: DatabaseSync, org: number) {
   return row
 }
 const profileSelect = `SELECT a.id,substr(a.label,1,120) label,a.browser_profile browserProfile,a.user_id ownerId,a.platform,
+  a.status accountStatus,a.last_seen_at lastSeenAt,COALESCE(a.automation_paused,0) automationPaused,
+  a.automation_pause_reason automationPauseReason,
   COALESCE(p.mode,'disabled') mode,p.updated_at updatedAt
   FROM social_accounts a LEFT JOIN autonomy_profile_policies p
     ON p.account_id=a.id AND p.organization_id=a.organization_id AND p.owner_user_id=a.user_id
@@ -163,35 +176,340 @@ function managementReadiness(db: DatabaseSync, org: number, p: Policy, rows: Pro
     compatibleAccountIds: compatible,
   }
 }
+function profileExecutorDiagnostics(
+  db: DatabaseSync,
+  org: number,
+  p: Policy,
+  row: Profile,
+  sync: ReturnType<typeof stagedSynchronization>,
+  observed: ReturnType<typeof profileSupervisionReport>['profiles'][number] | null,
+  activeCommand: ReturnType<typeof activeCommandForAccount>,
+  lastDecision: ReturnType<typeof latestDecisionForAccount>,
+  now: number,
+) {
+  const livePresence = readLiveExecutorPresence(db, org, row.id, now)
+  const seenMs = parseSqliteTimestamp(row.lastSeenAt)
+  const extensionConnected =
+    row.accountStatus === 'connected' &&
+    seenMs !== null &&
+    seenMs <= now + 60_000 &&
+    now - seenMs <= 300_000
+  const capacity = profileCapacity(db, org, row.id, now)
+
+  const currentJobRow = db
+    .prepare(
+      `SELECT j.id,j.status,j.started_at startedAt,
+       printf('%d %s %s',v.year,v.make,v.model) vehicleTitle
+       FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
+       WHERE j.organization_id=? AND j.social_account_id=?
+         AND j.status IN ('filling','awaiting_confirmation')
+       ORDER BY CASE j.status WHEN 'filling' THEN 0 ELSE 1 END, j.updated_at DESC
+       LIMIT 1`,
+    )
+    .get(org, row.id) as
+    { id: number; status: string; startedAt: string | null; vehicleTitle: string } | undefined
+
+  const pendingJobs = db
+    .prepare(
+      `SELECT j.id,j.scheduled_at scheduledAt,j.queue_priority queuePriority,
+       printf('%d %s %s',v.year,v.make,v.model) vehicleTitle
+       FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
+       WHERE j.organization_id=? AND j.social_account_id=? AND j.status='pending'
+         AND j.paused=0 AND j.extension_visible=1
+         AND v.status!='Vendido' AND v.sold_at IS NULL
+       ORDER BY j.queue_priority ASC, COALESCE(j.scheduled_at,j.created_at) ASC, j.id ASC
+       LIMIT 10`,
+    )
+    .all(org, row.id) as Array<{
+    id: number
+    scheduledAt: string | null
+    queuePriority: number
+    vehicleTitle: string
+  }>
+
+  const pendingCountRow = db
+    .prepare(
+      `SELECT COUNT(*) count, MIN(CASE WHEN scheduled_at IS NOT NULL AND datetime(scheduled_at)>CURRENT_TIMESTAMP THEN scheduled_at END) nextScheduledAt
+       FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
+       WHERE j.organization_id=? AND j.social_account_id=? AND j.status='pending'
+         AND j.paused=0 AND j.extension_visible=1 AND v.status!='Vendido' AND v.sold_at IS NULL`,
+    )
+    .get(org, row.id) as { count: number; nextScheduledAt: string | null }
+
+  const lastFailureRow = db
+    .prepare(
+      `SELECT id jobId,error_code errorCode,updated_at at
+       FROM publication_jobs
+       WHERE organization_id=? AND social_account_id=?
+         AND error_code IS NOT NULL AND TRIM(error_code)!=''
+       ORDER BY updated_at DESC, id DESC LIMIT 1`,
+    )
+    .get(org, row.id) as { jobId: number; errorCode: string; at: string } | undefined
+
+  const fbReason = livePresence?.facebookReason || ''
+  let authState:
+    | 'ok'
+    | 'extension_auth_required'
+    | 'facebook_auth_required'
+    | 'security_checkpoint'
+    | 'unconfirmed' = 'unconfirmed'
+  if (sync.localPause === 'authentication_required' || observed?.state === 'session_check')
+    authState = 'extension_auth_required'
+  else if (fbReason === 'facebook_checkpoint_required') authState = 'security_checkpoint'
+  else if (
+    fbReason === 'facebook_auth_required' ||
+    sync.localPause === 'facebook_not_ready' ||
+    observed?.state === 'facebook_check'
+  )
+    authState = 'facebook_auth_required'
+  else if (livePresence?.facebookReady === true) authState = 'ok'
+
+  let executionState:
+    | 'idle'
+    | 'command_issued'
+    | 'command_acknowledged'
+    | 'filling'
+    | 'awaiting_confirmation'
+    | 'error' = 'idle'
+  if (currentJobRow?.status === 'filling' || activeCommand?.deliveryState === 'started')
+    executionState = 'filling'
+  else if (activeCommand?.deliveryState === 'acknowledged') executionState = 'command_acknowledged'
+  else if (activeCommand) executionState = 'command_issued'
+  else if (currentJobRow?.status === 'awaiting_confirmation')
+    executionState = 'awaiting_confirmation'
+  else if (lastFailureRow && !pendingCountRow.count) executionState = 'error'
+
+  let availability:
+    | 'available'
+    | 'offline'
+    | 'server_paused'
+    | 'local_paused'
+    | 'busy'
+    | 'review_blocked'
+    | 'auth_required'
+    | 'security_check' = 'available'
+  let blockReason: string | null = null
+  let nextPlannedAction: string
+
+  if (!row.browserProfile?.trim()) {
+    availability = 'offline'
+    blockReason = 'Perfil sem associação com diretório Brave.'
+    nextPlannedAction = 'Associar perfil do Brave em Equipe e contas'
+  } else if (row.automationPaused) {
+    availability = 'server_paused'
+    blockReason = row.automationPauseReason || 'Automação pausada no servidor.'
+    nextPlannedAction = 'Revisar pausa no servidor antes de retomar'
+  } else if (authState === 'security_checkpoint') {
+    availability = 'security_check'
+    blockReason = 'Verificação de segurança externa pendente no Facebook.'
+    nextPlannedAction = 'Concluir verificação na aba aberta do Brave'
+  } else if (authState === 'extension_auth_required' || authState === 'facebook_auth_required') {
+    availability = 'auth_required'
+    blockReason =
+      authState === 'extension_auth_required'
+        ? 'Sessão da extensão expirada ou revogada.'
+        : 'Login ou formulário do Facebook indisponível.'
+    nextPlannedAction = 'Reautenticar perfil no Brave'
+  } else if (currentJobRow?.status === 'awaiting_confirmation' || (observed?.reviewJobs ?? 0) > 0) {
+    availability = 'review_blocked'
+    blockReason = currentJobRow
+      ? `Trabalho #${currentJobRow.id} aguardando revisão/confirmação.`
+      : 'Há trabalho aguardando revisão neste perfil.'
+    nextPlannedAction = 'Revisar resultado em Publicações'
+  } else if (currentJobRow?.status === 'filling' || activeCommand) {
+    availability = 'busy'
+    nextPlannedAction = currentJobRow
+      ? `Executando trabalho #${currentJobRow.id}`
+      : `Executando comando do trabalho #${activeCommand!.jobId}`
+  } else if (!extensionConnected) {
+    availability = 'offline'
+    blockReason = 'Extensão sem comunicação recente (> 5 min).'
+    nextPlannedAction = 'Abrir perfil no Brave ou aguardar reconexão'
+  } else if (sync.localPause && sync.localPause !== 'none') {
+    availability = 'local_paused'
+    blockReason = `Pausa local ativa (${sync.localPause}).`
+    nextPlannedAction =
+      sync.localPause === 'operator_pause'
+        ? 'Solicitar retomada voluntária no painel'
+        : 'Revisar pausa local na extensão'
+  } else if (p.centralManaged === 1 && p.enabled !== 1) {
+    blockReason = 'Autorização global da Central desligada.'
+    nextPlannedAction = 'Ligar autorização global para liberar despacho'
+  } else if (p.centralManaged === 1 && row.mode === 'disabled') {
+    blockReason = 'Perfil desativado na Central de Autonomia.'
+    nextPlannedAction = 'Alterar modo para manual, supervisionado ou full'
+  } else if (p.centralManaged === 1 && row.mode === 'manual') {
+    nextPlannedAction = pendingCountRow.count
+      ? `Pronto para disparo manual (${pendingCountRow.count} na fila)`
+      : 'Modo manual sem trabalhos pendentes'
+  } else if (capacity.blockedByDailyLimit) {
+    blockReason = `Limite diário atingido (${capacity.used}/${capacity.dailyLimit}).`
+    nextPlannedAction = 'Aguardar virada do limite diário'
+  } else if (capacity.retryAfterSeconds > 0) {
+    blockReason = `Intervalo operacional ativo (${Math.ceil(capacity.retryAfterSeconds / 60)} min).`
+    nextPlannedAction = capacity.nextAllowedAt
+      ? `Próxima liberação em ${capacity.nextAllowedAt}`
+      : 'Aguardar intervalo operacional'
+  } else if (pendingCountRow.count > 0) {
+    nextPlannedAction = pendingCountRow.nextScheduledAt
+      ? `Próximo agendamento em ${pendingCountRow.nextScheduledAt}`
+      : `Despacho imediato disponível (${pendingCountRow.count} na fila)`
+  } else {
+    nextPlannedAction = 'Fila vazia; aguardando novos veículos prontos'
+  }
+  if (!blockReason && lastDecision?.decision.startsWith('blocked_')) {
+    blockReason = lastDecision.reason
+  }
+
+  return {
+    executor: {
+      availability,
+      extensionConnected,
+      lastSeenAt: row.lastSeenAt,
+      protocolVersion: sync.protocol,
+      protocolCompatible: sync.protocol === 3,
+      authState,
+      executionState,
+      currentJob: currentJobRow
+        ? {
+            id: currentJobRow.id,
+            vehicleTitle: currentJobRow.vehicleTitle,
+            status: currentJobRow.status,
+            startedAt: currentJobRow.startedAt,
+            commandUid: activeCommand?.commandUid ?? null,
+          }
+        : null,
+      queue: {
+        pendingCount: pendingCountRow.count,
+        nextScheduledAt: pendingCountRow.nextScheduledAt,
+        used: capacity.used,
+        dailyLimit: capacity.dailyLimit,
+        remaining: Math.max(0, capacity.dailyLimit - capacity.used),
+        retryAfterSeconds: capacity.retryAfterSeconds,
+        nextAllowedAt: capacity.nextAllowedAt,
+      },
+      lastFailure: lastFailureRow ?? null,
+      nextPlannedAction,
+      blockReason,
+    },
+    pendingJobs,
+  }
+}
+
 export function autonomyPolicyReport(db: DatabaseSync, org: number) {
+  const now = Date.now()
   const p = policy(db, org)
   const rows = db.prepare(profileSelect + ' ORDER BY a.id LIMIT 251').all(org) as Profile[]
-  const observed = new Map(profileSupervisionReport(db, org).profiles.map((row) => [row.id, row]))
+  const observed = new Map(
+    profileSupervisionReport(db, org, now).profiles.map((row) => [row.id, row]),
+  )
   const existing = db
     .prepare(
       `SELECT autopilot_enabled autopilotEnabled,auto_advance autoAdvance,
     auto_publish autoPublish,require_confirmation requireConfirmation FROM organization_settings WHERE organization_id=?`,
     )
     .get(org)
+
+  const profiles = rows.slice(0, 250).map((row) => {
+    const application = reportedApplication(db, org, row.id, p.revision, now)
+    const sync = stagedSynchronization(db, org, row.id, p.revision, now)
+    const obs = observed.get(row.id) ?? null
+    const activeCommand = activeCommandForAccount(db, org, row.id)
+    const lastDecision = latestDecisionForAccount(db, org, row.id)
+    const diag = profileExecutorDiagnostics(
+      db,
+      org,
+      p,
+      row,
+      sync,
+      obs,
+      activeCommand,
+      lastDecision,
+      now,
+    )
+    return {
+      ...viewProfile(row, Boolean(p.enabled)),
+      observed: obs,
+      synchronization: {
+        ...sync,
+        applied: application !== null,
+      },
+      application,
+      acknowledgedRevision: application?.revision ?? null,
+      pauseRelease: pauseReleaseStatus(db, org, row.id, p.revision, now),
+      activeCommand,
+      lastDecision,
+      executor: diag.executor,
+      pendingJobs: diag.pendingJobs,
+    }
+  })
+
+  const jobCounts = db
+    .prepare(
+      `SELECT status,COUNT(*) count FROM publication_jobs WHERE organization_id=? GROUP BY status`,
+    )
+    .all(org) as Array<{ status: string; count: number }>
+  const countStatus = (s: string) => jobCounts.find((r) => r.status === s)?.count ?? 0
+  const recoveries24h = (
+    db
+      .prepare(
+        `SELECT COUNT(*) count FROM publication_job_events
+         WHERE organization_id=? AND datetime(created_at)>=datetime('now','-24 hours')
+           AND event_type IN ('stalled_recovered','auto_retry_scheduled','late_publish_confirmed','central_command_expired','reassigned')`,
+      )
+      .get(org) as { count: number }
+  ).count
+  let openConflictsCount: number
+  try {
+    openConflictsCount = (
+      db
+        .prepare(
+          `SELECT COUNT(*) count FROM publication_result_conflicts
+           WHERE organization_id=? AND resolved_at IS NULL`,
+        )
+        .get(org) as { count: number }
+    ).count
+  } catch {
+    openConflictsCount = 0
+  }
+  let alerts24h: number
+  try {
+    alerts24h = (
+      db
+        .prepare(
+          `SELECT COUNT(*) count FROM operational_incidents
+           WHERE organization_id=? AND status='open'`,
+        )
+        .get(org) as { count: number }
+    ).count
+  } catch {
+    alerts24h = 0
+  }
+  const history = listCentralOrchestratorHistory(db, org, 15)
+  const modesCount = { disabled: 0, manual: 0, supervised: 0, full: 0 }
+  for (const profile of profiles) modesCount[profile.desiredMode]++
+
   return {
     ...common(p),
     truncated: rows.length > 250,
     existingAutomation: existing ?? null,
     activationReadiness: managementReadiness(db, org, p, rows),
-    profiles: rows.slice(0, 250).map((row) => {
-      const application = reportedApplication(db, org, row.id, p.revision)
-      return {
-        ...viewProfile(row, Boolean(p.enabled)),
-        observed: observed.get(row.id) ?? null,
-        synchronization: {
-          ...stagedSynchronization(db, org, row.id, p.revision),
-          applied: application !== null,
-        },
-        application,
-        acknowledgedRevision: application?.revision ?? null,
-        pauseRelease: pauseReleaseStatus(db, org, row.id, p.revision),
-      }
-    }),
+    summary: {
+      onlineProfiles: profiles.filter((x) => x.executor.extensionConnected).length,
+      offlineProfiles: profiles.filter((x) => !x.executor.extensionConnected).length,
+      compatibleProfiles: profiles.filter((x) => x.executor.protocolCompatible).length,
+      pendingJobsCount: countStatus('pending'),
+      activeJobsCount: countStatus('filling'),
+      reviewJobsCount: countStatus('awaiting_confirmation'),
+      errorJobsCount: countStatus('error'),
+      recoveries24h,
+      openConflictsCount,
+      alerts24h,
+      modesCount,
+    },
+    recentDecisions: history.decisions.slice(0, 15),
+    recentRecoveries: history.recoveries.slice(0, 10),
+    profiles,
   }
 }
 export function autonomyProfilePolicy(db: DatabaseSync, org: number, accountId: number) {

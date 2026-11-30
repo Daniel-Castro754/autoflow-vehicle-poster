@@ -417,8 +417,27 @@ updates = [
 await naturalSweep()
 assert.equal(messages.length, controlBefore + 2)
 assert(messages.at(-2).text.includes('Controle central: autorizado'))
+assert(messages.at(-2).text.includes('protocolo 3'))
+assert(messages.at(-2).text.includes('Modos: full'))
 assert(!messages.at(-2).text.includes('Foreign'))
 assert(messages.at(-1).text.includes('não habilitada'))
+messages.splice(controlBefore)
+
+// Read-only /fila command reports queue, active commands, failures, recoveries and autonomy without DeepSeek or foreign leakage.
+updates = [
+  update(46, '/fila', 101),
+  update(47, '/fila', 100, -999),
+  update(48, '/fila@OtherBot'),
+  update(49, '/fila@AutoFlowVeiculosBot'),
+]
+await naturalSweep()
+assert.equal(messages.length, controlBefore + 1)
+assert(messages.at(-1).text.includes('fila e execuções'))
+assert(messages.at(-1).text.includes('Recuperações (24h):'))
+assert(messages.at(-1).text.includes('Controle central: autorizado'))
+assert(messages.at(-1).text.includes('Nenhuma ação foi executada.'))
+assert(!messages.at(-1).text.includes('Foreign'))
+assert(!messages.at(-1).text.includes('private-supervision-secret'))
 messages.splice(controlBefore)
 const grant = { userId: '100', action: 'pausar_autonomia_central' }
 const saveControl = (grants = [grant]) =>
@@ -441,7 +460,7 @@ assert.throws(() =>
   ),
 )
 saveControl()
-let nextId = 46
+let nextId = 50
 const control = () =>
   db.prepare('SELECT enabled,revision FROM autonomy_policies WHERE organization_id=1').get()
 const requestPause = async () => {

@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import { getAlertCredentials } from './credential-vault.ts'
 import { sendCommanderReply } from './commander-telegram-reply.ts'
-import { supervisorReport, centralAutonomyLines } from './supervisor-report.ts'
+import { supervisorReport, centralAutonomyLines, queueStatusLines } from './supervisor-report.ts'
 import { buildCommanderMenu, verifyCommanderMenu, type MenuScope } from './commander-inline-menu.ts'
 import { parseSqliteTimestamp } from './profile-capacity.ts'
 import { logger } from '../lib/logger.ts'
@@ -255,6 +255,22 @@ function statusText(db: DatabaseSync, org: number, now: number) {
     )
     .all(org) as Array<{ status: string; n: number }>
   const count = (status: string) => jobs.find((j) => j.status === status)?.n || 0
+  const recoveries24h = (
+    db
+      .prepare(
+        `SELECT COUNT(*) n FROM publication_job_events
+         WHERE organization_id=? AND datetime(created_at)>=datetime('now','-24 hours')
+           AND event_type IN ('stalled_recovered','auto_retry_scheduled','late_publish_confirmed','central_command_expired','reassigned')`,
+      )
+      .get(org) as { n: number }
+  ).n
+  const nextSched = db
+    .prepare(
+      `SELECT MIN(scheduled_at) nextAt FROM publication_jobs
+       WHERE organization_id=? AND status='pending' AND paused=0
+         AND scheduled_at IS NOT NULL AND datetime(scheduled_at)>CURRENT_TIMESTAMP`,
+    )
+    .get(org) as { nextAt: string | null }
   return [
     '📊 AutoFlow — status atual',
     'Veículos não marcados como vendidos: ' + stock,
@@ -262,6 +278,9 @@ function statusText(db: DatabaseSync, org: number, now: number) {
     'Em execução: ' + count('filling'),
     'Aguardando revisão: ' + count('awaiting_confirmation'),
     'Com erro: ' + count('error'),
+    'Recuperações (24h): ' + recoveries24h,
+    ...(nextSched?.nextAt ? ['Próximo agendamento: ' + nextSched.nextAt] : []),
+    ...centralAutonomyLines(db, org, true, now),
     'Perfis cadastrados: ' + all,
     ...profiles.map((p) => {
       const seen = parseSqliteTimestamp(p.seen)
@@ -292,7 +311,7 @@ function menuScope(row: Row, c: Credentials, userId: string): MenuScope {
 }
 function helpText(username: string) {
   return (
-    'AutoFlow AI Commander — consulta somente leitura\n/status — situação do sistema\n/supervisao — diagnóstico e orientações locais, sem DeepSeek\n/autonomia — estado do controle central\n/pausar_autonomia — proposta de pausa global, se autorizada. Retomada pelo painel.\n/meu_id — seu identificador\n/ajuda — comandos\n/menu — atalhos de consulta\n/ia pergunta — consulta DeepSeek, se ativada no painel.\nResponda diretamente a uma mensagem do bot para conversar. Menções simples @' +
+    'AutoFlow AI Commander — consulta somente leitura\n/status — situação do sistema e autonomia\n/fila — fila pendente, execuções, falhas, recuperações e agendamentos\n/supervisao — diagnóstico e orientações locais, sem DeepSeek\n/autonomia — estado detalhado do controle central e modos por perfil\n/pausar_autonomia — proposta de pausa global, se autorizada. Retomada pelo painel.\n/meu_id — seu identificador\n/ajuda — comandos\n/menu — atalhos de consulta\n/ia pergunta — consulta DeepSeek, se ativada no painel.\nResponda diretamente a uma mensagem do bot para conversar. Menções simples @' +
     username +
     ' dependem da entrega pelo Telegram.\n/limpar_memoria — limpa suas referências locais. /solicitar_pausa ID — demonstração de autorização, se permitida.\n/acoes ID — consultar ações reais elegíveis.\n/autorizar CÓDIGO ou /recusar CÓDIGO — decidir proposta. /pausar ID, /adiar ID AAAA-MM-DDTHH:MM-03:00, /cancelar_trabalho ID — propostas reais se autorizadas. Não publica nem retira anúncios.'
   )
@@ -513,7 +532,7 @@ function replyFor(
   const match = m.text
     .trim()
     .match(
-      /^\/(meu_id|ajuda|status|limpar_memoria|menu|supervisao|autonomia)(?:@([A-Za-z0-9_]+))?$/i,
+      /^\/(meu_id|ajuda|status|fila|limpar_memoria|menu|supervisao|autonomia)(?:@([A-Za-z0-9_]+))?$/i,
     )
   if (!match) {
     // Only a leading mention or a reply to this bot is a natural query.
@@ -557,6 +576,7 @@ function replyFor(
         '\nOperações reais exigem comandos explícitos e confirmação individual.',
     }
   if (command === 'ajuda') return helpText(username)
+  if (command === 'fila') return queueStatusLines(db, row.organization_id, now)
   if (command === 'supervisao') return supervisorReport(db, row.organization_id, false, now)
   if (command === 'autonomia')
     return [
