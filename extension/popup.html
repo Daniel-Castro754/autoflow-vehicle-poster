@@ -2,74 +2,129 @@
 <html lang="pt-BR">
   <head>
     <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AutoFlow — Executor Brave</title>
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
-    <header>
-      <span class="logo">A</span>
-      <div><strong>AutoFlow</strong><small>Brave · preenchimento assistido</small></div>
-      <i id="apiState"></i>
+    <header class="af-ext-header">
+      <span class="logo" aria-hidden="true">A</span>
+      <div class="af-ext-brand">
+        <strong>AutoFlow</strong>
+        <small>Brave · executor operacional</small>
+      </div>
+      <span class="af-ext-conn" title="Status de conexão com a API local">
+        <i id="apiState" aria-hidden="true"></i>
+      </span>
     </header>
-    <main>
-      <section id="loginView">
-        <h1>Conectar ao painel</h1>
-        <p>A sessão fica armazenada somente nesta extensão.</p>
-        <label>E-mail<input id="email" type="email" autocomplete="email" /></label>
-        <label>Senha<input id="password" type="password" autocomplete="current-password" /></label>
-        <button id="login">Entrar</button>
-        <div id="loginError" class="error"></div>
+
+    <main class="af-ext-main">
+      <section id="loginView" class="af-ext-card af-ext-login">
+        <div class="af-ext-login-head">
+          <h1>Conectar ao painel</h1>
+          <p>A sessão fica armazenada somente nesta extensão do Brave.</p>
+        </div>
+        <label>
+          <span>E-mail</span>
+          <input id="email" type="email" autocomplete="email" placeholder="operador@revenda.com" />
+        </label>
+        <label>
+          <span>Senha</span>
+          <input
+            id="password"
+            type="password"
+            autocomplete="current-password"
+            placeholder="Sua senha do AutoFlow"
+          />
+        </label>
+        <button id="login" type="button" class="af-btn-primary">Entrar</button>
+        <div id="loginError" class="error" role="alert"></div>
       </section>
-      <section id="queueView" hidden>
+
+      <section id="queueView" class="af-ext-workspace" hidden>
         <div class="userbar">
-          <div><small>Conectado como</small><strong id="userName">—</strong></div>
-          <button id="logout" class="link">Sair</button>
+          <div>
+            <small>Conectado como</small>
+            <strong id="userName">—</strong>
+          </div>
+          <button id="logout" type="button" class="link">Sair</button>
         </div>
+
         <div id="profileBox" class="profile-box">
-          <label>Perfil ativo do Brave<select id="accountSelect"></select></label
-          ><small id="profileMeta">A fila será filtrada por este perfil.</small>
+          <label>
+            <span>Perfil ativo do Brave</span>
+            <select id="accountSelect"></select>
+          </label>
+          <small id="profileMeta">A fila será filtrada por este perfil.</small>
         </div>
+
         <section class="capacity-box" aria-label="Intervalo operacional">
           <strong id="capacityState">Consultando intervalo...</strong>
           <div id="capacityTimer" class="capacity-timer" aria-label="Tempo restante">--:--</div>
           <small id="capacityMeta"></small>
-          <details id="capacitySettings" hidden>
+          <details id="capacitySettings" class="af-ext-details" hidden>
             <summary>Configurações do perfil</summary>
-            <label
-              >Intervalo em minutos (vazio = padrão da empresa)
-              <input id="intervalInput" type="number" min="0" max="1440" step="1" />
-            </label>
-            <button id="saveInterval" type="button">Salvar intervalo</button>
-            <button id="releaseInterval" type="button" disabled>
-              Liberar intervalo de tentativa com falha
-            </button>
-            <small
-              >Não libera limite diário, publicação incerta, reserva ativa ou intervalo após
-              publicação.</small
-            >
+            <div class="af-ext-details-body">
+              <label>
+                <span>Intervalo em minutos (vazio = padrão da empresa)</span>
+                <input id="intervalInput" type="number" min="0" max="1440" step="1" />
+              </label>
+              <div class="af-ext-btn-stack">
+                <button id="saveInterval" type="button" class="af-btn-primary">
+                  Salvar intervalo
+                </button>
+                <button id="releaseInterval" type="button" class="af-btn-secondary" disabled>
+                  Liberar intervalo de tentativa com falha
+                </button>
+              </div>
+              <small>
+                Não libera limite diário, publicação incerta, reserva ativa ou intervalo após
+                publicação.
+              </small>
+            </div>
           </details>
           <small id="capacityError" role="status"></small>
         </section>
-        <details>
+
+        <details class="af-ext-diag">
           <summary>Diagnóstico da automação</summary>
-          <small id="consumerDiagnostic">Nenhuma verificação registrada.</small>
-          <button id="exportDiagnostics" type="button">Exportar diagnóstico local (JSON)</button>
+          <div class="af-ext-diag-body">
+            <small id="consumerDiagnostic">Nenhuma verificação registrada.</small>
+            <button id="exportDiagnostics" type="button" class="af-btn-secondary">
+              Exportar diagnóstico local (JSON)
+            </button>
+          </div>
         </details>
+
         <div id="dispatchError" class="dispatch-error" role="alert" hidden></div>
+
         <button id="autoRun" class="auto-run" type="button">Iniciar consumo automático</button>
+
         <div class="heading">
           <div>
             <h1>Fila de publicação</h1>
             <p>Somente trabalhos destinados ao perfil ativo.</p>
           </div>
-          <button id="refresh" class="icon" title="Atualizar">↻</button>
+          <button
+            id="refresh"
+            type="button"
+            class="icon"
+            title="Atualizar"
+            aria-label="Atualizar fila"
+          >
+            ↻
+          </button>
         </div>
+
         <div id="queue" class="queue"></div>
+
         <div class="safety">
-          <strong id="automationTitle">Fluxo configurável</strong
-          ><span id="automationSummary">Carregando as regras da empresa...</span>
+          <strong id="automationTitle">Fluxo configurável</strong>
+          <span id="automationSummary">Carregando as regras da empresa...</span>
         </div>
       </section>
     </main>
+
     <script src="popup.js"></script>
   </body>
 </html>
