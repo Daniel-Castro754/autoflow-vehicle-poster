@@ -10,6 +10,8 @@ import {
   Edit3,
   FolderOpen,
   ImagePlus,
+  LayoutGrid,
+  List,
   MoreHorizontal,
   Plus,
   Search,
@@ -22,6 +24,7 @@ import {
 } from 'lucide-react'
 import { FieldLabel, HelpTip } from './HelpTip'
 import { DrawerFocusGuard } from './DrawerFocusGuard'
+import { KpiCard, KpiGrid } from './ui'
 import { ListingVariantsPanel } from './ListingVariantsPanel'
 import { PhotoCurationPanel } from './PhotoCurationPanel'
 import { enqueueSelectedVehicles, type BulkQueueOutcome } from './bulk-publication-queue'
@@ -184,6 +187,7 @@ export default function VehiclesView({
 }) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('Todos')
+  const [viewMode, setViewMode] = useState<'table' | 'cards'>('table')
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [menu, setMenu] = useState<MenuState | null>(null)
   const [editor, setEditor] = useState<VehicleRecord | null | undefined>(undefined)
@@ -755,67 +759,55 @@ export default function VehiclesView({
           </div>,
           document.body,
         )}
-      <div className="stats">
-        <article>
-          <span className="stat-icon blue">
-            <Car />
-          </span>
-          <div>
-            <small>Total no estoque</small>
-            <strong>{summary?.total ?? pagination.totalItems}</strong>
-            <em>veículos ativos</em>
-          </div>
-        </article>
-        <article>
-          <span className="stat-icon green">
-            <Check />
-          </span>
-          <div>
-            <small>Publicados</small>
-            <strong>
-              {summary?.published ?? vehicles.filter((v) => v.status === 'Publicado').length}
-            </strong>
-            <em>anúncios ativos</em>
-          </div>
-        </article>
-        <article>
-          <span className="stat-icon amber">
-            <Clock3 />
-          </span>
-          <div>
-            <small>Prontos para publicar</small>
-            <strong>
-              {summary?.readyStatus ?? vehicles.filter((v) => v.status === 'Pronto').length}
-            </strong>
-            <em>disponíveis para agendar</em>
-          </div>
-        </article>
-        <article>
-          <span className="stat-icon red">
-            <CircleAlert />
-          </span>
-          <div>
-            <small>Precisam de atenção</small>
-            <strong>
-              {summary?.attention ?? vehicles.filter((v) => v.status === 'Atenção').length}
-            </strong>
-            <em>revisar dados</em>
-          </div>
-        </article>
-      </div>
+      <KpiGrid columns={6} ariaLabel="Indicadores do estoque">
+        <KpiCard
+          label="Estoque total"
+          value={summary?.total ?? pagination.totalItems}
+          sub="veículos ativos"
+          icon={<Car size={15} />}
+          onClick={() => changeStatusFilter('Todos')}
+        />
+        <KpiCard
+          label="Prontos"
+          value={summary?.readyStatus ?? vehicles.filter((v) => v.status === 'Pronto').length}
+          sub="aptos para fila"
+          tone="info"
+          icon={<Clock3 size={15} />}
+          onClick={() => changeStatusFilter('Pronto')}
+        />
+        <KpiCard
+          label="Publicados"
+          value={summary?.published ?? vehicles.filter((v) => v.status === 'Publicado').length}
+          sub="anúncios ativos"
+          tone="ok"
+          icon={<Check size={15} />}
+          onClick={() => changeStatusFilter('Publicado')}
+        />
+        <KpiCard
+          label="Atenção"
+          value={summary?.attention ?? vehicles.filter((v) => v.status === 'Atenção').length}
+          sub="revisar cadastro"
+          tone={(summary?.attention ?? 0) > 0 ? 'danger' : 'neutral'}
+          icon={<CircleAlert size={15} />}
+          onClick={() => changeStatusFilter('Atenção')}
+        />
+        <KpiCard
+          label="Sem fotos"
+          value={summary?.noPhotos ?? 0}
+          sub="pendentes de mídia"
+          tone={(summary?.noPhotos ?? 0) > 0 ? 'warning' : 'ok'}
+          icon={<ImagePlus size={15} />}
+        />
+        <KpiCard
+          label="Vendidos"
+          value={vehicles.filter((v) => v.status === 'Vendido').length}
+          sub="na listagem atual"
+          icon={<Tag size={15} />}
+          onClick={() => changeStatusFilter('Vendido')}
+        />
+      </KpiGrid>
+
       <div className="vehicle-filter-section">
-        <div className="vehicle-filter-heading">
-          <div>
-            <h2>Estoque cadastrado</h2>
-            <p>Filtre por etapa e selecione veículos para gerenciar.</p>
-          </div>
-          {summary && (
-            <span className="vehicle-photo-warning">
-              <ImagePlus size={16} />
-              {summary.noPhotos ?? 0} sem fotos no estoque
-            </span>
-          )}
-        </div>
         <div
           className="vehicle-status-filters"
           role="group"
@@ -827,6 +819,7 @@ export default function VehiclesView({
             { label: 'Publicados', value: 'Publicado', count: summary?.published },
             { label: 'Atenção', value: 'Atenção', count: summary?.attention },
             { label: 'Rascunhos', value: 'Rascunho' },
+            { label: 'Vendidos', value: 'Vendido' },
           ].map((option) => (
             <button
               type="button"
@@ -840,11 +833,54 @@ export default function VehiclesView({
             </button>
           ))}
         </div>
+        <div className="vehicle-filter-meta">
+          {(query || status !== 'Todos') && (
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                setQuery('')
+                changeStatusFilter('Todos')
+              }}
+            >
+              <X size={14} /> Limpar filtros
+            </button>
+          )}
+          <div
+            className="vehicle-view-toggle"
+            role="group"
+            aria-label="Modo de visualização do estoque"
+          >
+            <button
+              type="button"
+              className={viewMode === 'table' ? 'active' : ''}
+              aria-pressed={viewMode === 'table'}
+              onClick={() => setViewMode('table')}
+            >
+              <List size={14} /> Tabela
+            </button>
+            <button
+              type="button"
+              className={viewMode === 'cards' ? 'active' : ''}
+              aria-pressed={viewMode === 'cards'}
+              onClick={() => setViewMode('cards')}
+            >
+              <LayoutGrid size={14} /> Cards
+            </button>
+          </div>
+          <span
+            className="vehicle-scope-note"
+            title="A consulta inclui os veículos da organização atual"
+          >
+            <Car size={14} />
+            Organização atual
+          </span>
+        </div>
       </div>
       <div className="panel vehicle-inventory-panel">
         <div className="toolbar">
           <div className="search">
-            <Search size={18} />
+            <Search size={17} />
             <input
               value={query}
               onChange={(event) => {
@@ -853,7 +889,7 @@ export default function VehiclesView({
                 setPageLoading(true)
                 setSelected(new Set())
               }}
-              placeholder="Marca, modelo, código ou responsável..."
+              placeholder="Buscar marca, modelo, código ou responsável..."
               aria-label="Buscar veículos no estoque"
             />
           </div>
@@ -867,13 +903,6 @@ export default function VehiclesView({
               <option key={item}>{item}</option>
             ))}
           </select>
-          <span
-            className="vehicle-scope-note"
-            title="A consulta inclui os veículos da organização atual"
-          >
-            <Car size={15} />
-            Organização atual
-          </span>
         </div>
         {selected.size > 0 && (
           <div className="bulk-bar">
@@ -908,100 +937,160 @@ export default function VehiclesView({
             </button>
           </div>
         )}
-        <div className="table-wrap" role="region" aria-label="Tabela de veículos" tabIndex={0}>
-          <table>
-            <thead>
-              <tr>
-                <th className="check-cell">
-                  <input
-                    type="checkbox"
-                    checked={allSelected}
-                    onChange={toggleAll}
-                    aria-label="Selecionar todos os veículos desta página"
-                  />
-                </th>
-                <th>VEÍCULO</th>
-                <th>PREÇO</th>
-                <th>QUILOMETRAGEM</th>
-                <th>RESPONSÁVEL</th>
-                <th>STATUS</th>
-                <th>FOTOS</th>
-                <th>ATUALIZADO</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((vehicle) => (
-                <tr key={vehicle.id} className={selected.has(vehicle.id) ? 'selected-row' : ''}>
-                  <td className="check-cell">
+        {viewMode === 'table' ? (
+          <div className="table-wrap" role="region" aria-label="Tabela de veículos" tabIndex={0}>
+            <table>
+              <thead>
+                <tr>
+                  <th className="check-cell">
                     <input
                       type="checkbox"
-                      checked={selected.has(vehicle.id)}
-                      onChange={() => toggleOne(vehicle.id)}
-                      aria-label={`Selecionar ${vehicle.year} ${vehicle.make} ${vehicle.model}`}
+                      checked={allSelected}
+                      onChange={toggleAll}
+                      aria-label="Selecionar todos os veículos desta página"
                     />
-                  </td>
-                  <td>
-                    <div className="vehicle">
-                      <Thumb vehicle={vehicle} />
-                      <div>
-                        <strong>
-                          {vehicle.year} {vehicle.make} {vehicle.model}
-                        </strong>
-                        <small>
-                          {vehicle.trim}
-                          {vehicle.stockCode ? ` · Estoque ${vehicle.stockCode}` : ''}
-                        </small>
-                      </div>
-                    </div>
-                  </td>
-                  <td>
-                    <strong>{money.format(vehicle.price)}</strong>
-                  </td>
-                  <td>{vehicle.km.toLocaleString('pt-BR')} km</td>
-                  <td>
-                    <div className="seller">
-                      <span>{vehicle.initials}</span>
-                      {vehicle.seller}
-                    </div>
-                  </td>
-                  <td>
-                    <Badge status={vehicle.status} />
-                  </td>
-                  <td>
-                    <span className={`image-status ${vehicle.imageCount ? 'has-images' : ''}`}>
-                      {vehicle.imageCount || 0}/20
-                    </span>
-                  </td>
-                  <td className="muted">
-                    {vehicle.updatedAt
-                      ? new Date(vehicle.updatedAt + 'Z').toLocaleDateString('pt-BR')
-                      : 'agora'}
-                  </td>
-                  <td className="actions-cell">
-                    <button
-                      className="row-more"
-                      onClick={(event) => toggleMenu(event, vehicle.id)}
-                      aria-label={`Ações de ${vehicle.year} ${vehicle.make} ${vehicle.model}`}
-                      aria-expanded={menu?.vehicleId === vehicle.id}
-                    >
-                      <MoreHorizontal />
-                    </button>
-                  </td>
+                  </th>
+                  <th>VEÍCULO</th>
+                  <th>PREÇO</th>
+                  <th>QUILOMETRAGEM</th>
+                  <th>RESPONSÁVEL</th>
+                  <th>STATUS</th>
+                  <th>FOTOS</th>
+                  <th>ATUALIZADO</th>
+                  <th />
                 </tr>
-              ))}
-            </tbody>
-          </table>
-          {!filtered.length && (
-            <div className="empty" role="status">
-              {pageLoading
-                ? 'Carregando veículos...'
-                : query || status !== 'Todos'
-                  ? 'Nenhum veículo corresponde aos filtros selecionados.'
-                  : 'Seu estoque está vazio. Cadastre o primeiro veículo para começar.'}
-            </div>
-          )}
-        </div>
+              </thead>
+              <tbody>
+                {filtered.map((vehicle) => (
+                  <tr key={vehicle.id} className={selected.has(vehicle.id) ? 'selected-row' : ''}>
+                    <td className="check-cell">
+                      <input
+                        type="checkbox"
+                        checked={selected.has(vehicle.id)}
+                        onChange={() => toggleOne(vehicle.id)}
+                        aria-label={`Selecionar ${vehicle.year} ${vehicle.make} ${vehicle.model}`}
+                      />
+                    </td>
+                    <td>
+                      <div className="vehicle">
+                        <Thumb vehicle={vehicle} />
+                        <div>
+                          <strong>
+                            {vehicle.year} {vehicle.make} {vehicle.model}
+                          </strong>
+                          <small>
+                            {vehicle.trim}
+                            {vehicle.stockCode ? ` · Estoque ${vehicle.stockCode}` : ''}
+                          </small>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      <strong>{money.format(vehicle.price)}</strong>
+                    </td>
+                    <td>{vehicle.km.toLocaleString('pt-BR')} km</td>
+                    <td>
+                      <div className="seller">
+                        <span>{vehicle.initials}</span>
+                        {vehicle.seller}
+                      </div>
+                    </td>
+                    <td>
+                      <Badge status={vehicle.status} />
+                    </td>
+                    <td>
+                      <span className={`image-status ${vehicle.imageCount ? 'has-images' : ''}`}>
+                        {vehicle.imageCount || 0}/20
+                      </span>
+                    </td>
+                    <td className="muted">
+                      {vehicle.updatedAt
+                        ? new Date(vehicle.updatedAt + 'Z').toLocaleDateString('pt-BR')
+                        : 'agora'}
+                    </td>
+                    <td className="actions-cell">
+                      <button
+                        className="row-more"
+                        onClick={(event) => toggleMenu(event, vehicle.id)}
+                        aria-label={`Ações de ${vehicle.year} ${vehicle.make} ${vehicle.model}`}
+                        aria-expanded={menu?.vehicleId === vehicle.id}
+                      >
+                        <MoreHorizontal />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {!filtered.length && (
+              <div className="empty" role="status">
+                {pageLoading
+                  ? 'Carregando veículos...'
+                  : query || status !== 'Todos'
+                    ? 'Nenhum veículo corresponde aos filtros selecionados.'
+                    : 'Seu estoque está vazio. Cadastre o primeiro veículo para começar.'}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="vehicle-card-grid" role="region" aria-label="Grade de veículos">
+            {filtered.map((vehicle) => (
+              <article key={vehicle.id} className="vehicle-grid-card">
+                <div className="vehicle-grid-card__media" style={{ background: vehicle.color }}>
+                  {vehicle.thumbnailUrl ? (
+                    <img src={vehicle.thumbnailUrl} alt="" />
+                  ) : (
+                    <Car size={28} strokeWidth={1.4} />
+                  )}
+                  {Boolean(vehicle.imageCount) && (
+                    <span className="photo-count">{vehicle.imageCount}/20</span>
+                  )}
+                </div>
+                <div className="vehicle-grid-card__top">
+                  <div className="vehicle-grid-card__body">
+                    <strong>
+                      {vehicle.year} {vehicle.make} {vehicle.model}
+                    </strong>
+                    <small>
+                      {vehicle.trim || 'Sem versão'} · {vehicle.km.toLocaleString('pt-BR')} km
+                    </small>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={selected.has(vehicle.id)}
+                    onChange={() => toggleOne(vehicle.id)}
+                    aria-label={`Selecionar ${vehicle.year} ${vehicle.make} ${vehicle.model}`}
+                  />
+                </div>
+                <div className="vehicle-grid-card__price">
+                  <span>{money.format(vehicle.price)}</span>
+                  <Badge status={vehicle.status} />
+                </div>
+                <div className="vehicle-grid-card__foot">
+                  <small>{vehicle.seller}</small>
+                  <button
+                    type="button"
+                    className="row-more"
+                    onClick={(event) => toggleMenu(event, vehicle.id)}
+                    aria-label={`Ações de ${vehicle.year} ${vehicle.make} ${vehicle.model}`}
+                    aria-expanded={menu?.vehicleId === vehicle.id}
+                  >
+                    <MoreHorizontal />
+                  </button>
+                </div>
+              </article>
+            ))}
+            {!filtered.length && (
+              <div className="empty" role="status">
+                {pageLoading
+                  ? 'Carregando veículos...'
+                  : query || status !== 'Todos'
+                    ? 'Nenhum veículo corresponde aos filtros selecionados.'
+                    : 'Seu estoque está vazio. Cadastre o primeiro veículo para começar.'}
+              </div>
+            )}
+          </div>
+        )}
         <footer className="panel-foot">
           <span role="status">
             {pageLoading

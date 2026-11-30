@@ -9,6 +9,7 @@ import './final-polish.css'
 import './zip-import.css'
 import './central-autonomy.css'
 import './ui/primitives.css'
+import './ui/operations.css'
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
