@@ -789,6 +789,68 @@ try {
   console.log(
     'OK: centralized recovery (backoff+jitter, sold fencing, uncertain fencing, late reconciliation & conflict quarantine) verified.',
   )
+
+  // 11. Global pause, individual server/local pause isolation, and unavailable profile fencing.
+  const vPauseA = await createReadyVehicle('Pulse Individual Pause', 14)
+  const vPauseB = await createReadyVehicle('Fastback Sibling Active', 15)
+  const pauseJobA = enqueueJob(vPauseA, fullAcc.id, 1)
+  const pauseJobB = enqueueJob(vPauseB, supAcc.id, 1)
+  // Clear pending commands on supAcc & fullAcc from earlier steps so we test clean isolation.
+  db.prepare(
+    "UPDATE central_execution_commands SET delivery_state='completed' WHERE social_account_id IN (?,?) AND delivery_state IN ('issued','delivered','acknowledged','started')",
+  ).run(fullAcc.id, supAcc.id)
+  db.prepare(
+    "UPDATE publication_jobs SET status='canceled' WHERE social_account_id IN (?,?) AND id NOT IN (?,?) AND status IN ('pending','filling','awaiting_confirmation')",
+  ).run(fullAcc.id, supAcc.id, pauseJobA, pauseJobB)
+
+  // 11a. Individual server pause on fullAcc blocks fullAcc while supAcc continues operating!
+  db.prepare(
+    "UPDATE social_accounts SET automation_paused=1,automation_pause_reason='Pausa individual teste' WHERE id=?",
+  ).run(fullAcc.id)
+  const pausedPoll = await poll(api, fullAcc.id, 'executor_full_001', policy.revision)
+  assert.equal(pausedPoll.command, null)
+  assert.equal(pausedPoll.decision, 'blocked_pause')
+
+  // 11b. Local pause (operator_pause / emergency_pause) blocks dispatch even when server is active.
+  db.prepare(
+    "UPDATE social_accounts SET automation_paused=0,automation_pause_reason='' WHERE id=?",
+  ).run(fullAcc.id)
+  const localPausedPoll = await poll(api, fullAcc.id, 'executor_full_001', policy.revision, {
+    localPause: 'emergency_pause',
+  })
+  assert.equal(localPausedPoll.command, null)
+  assert.equal(localPausedPoll.decision, 'blocked_local_pause')
+
+  // 11c. Unavailable profile (disconnected or missing Brave profile association) returns blocked_profile.
+  db.prepare("UPDATE social_accounts SET browser_profile='' WHERE id=?").run(fullAcc.id)
+  const unavailablePoll = await poll(api, fullAcc.id, 'executor_full_001', policy.revision)
+  assert.equal(unavailablePoll.command, null)
+  assert.equal(unavailablePoll.decision, 'blocked_profile')
+  db.prepare("UPDATE social_accounts SET browser_profile='Full Profile' WHERE id=?").run(fullAcc.id)
+
+  // 11d. Sibling profile (supAcc) still receives its dispatched job unaffected by fullAcc pauses!
+  const latestPol = await api('/operations/autonomy')
+  policy = latestPol
+  const siblingPoll = await poll(api, supAcc.id, 'executor_sup_001', policy.revision)
+  assert(
+    siblingPoll.command,
+    'Sibling profile must remain operational during individual pause on another profile',
+  )
+  assert.equal(siblingPoll.command.jobId, pauseJobB)
+
+  // 11e. Global pause immediately stops new dispatches across all profiles without erasing queued jobs.
+  policy = await patchPolicy({ expectedRevision: policy.revision, enabled: false })
+  const globalPausedPoll = await poll(api, fullAcc.id, 'executor_full_001', policy.revision)
+  assert.equal(globalPausedPoll.command, null)
+  assert.equal(globalPausedPoll.decision, 'blocked_policy')
+  assert.equal(
+    db.prepare('SELECT status FROM publication_jobs WHERE id=?').get(pauseJobA).status,
+    'pending',
+    'Global pause must preserve queued jobs untouched',
+  )
+  console.log(
+    'OK: global pause, individual server/local pause isolation, and unavailable profile fencing verified.',
+  )
 } finally {
   db.close()
   await server.close()

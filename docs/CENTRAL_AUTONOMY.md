@@ -343,25 +343,58 @@ Não há proposta ou execução via texto livre, IA ou callback de consulta.
   continuam sendo etapas humanas. Nenhuma instalação, autorização ou
   publicação foi realizada por este PR.
 
-## Próximas fases (não implementadas aqui)
+## Fase Final — Orquestração Central Integral (Protocolo 3 e Migration 41)
 
-B: separar pausa voluntária, emergência e bloqueios de segurança; protocolo
-de versão/ack por conta e instância; negar novas reservas automáticas sem
-política atual e verificar nas etapas críticas, preservar operações em revisão.
-Definir ativação/migração em duas fases com capacidade por extensão e
-comportamento fail-closed; nenhum cliente legado pode contornar uma pausa
-central após a ativação. Confirmar permissões de publicação independentes.
-C: painel, controles coletivos e individuais. D: inicializador host e
-recuperação. E: Telegram autorizado. F: homologação integrada.
+Com a conclusão da centralização, o servidor passa a ser a **única fonte de decisão operacional** no modo central (`central_managed = 1`), enquanto a extensão atua como executor subordinado no navegador Brave — preservando a autonomia do sistema sem exigir aprovação humana rotineira por trabalho autorizado.
 
-## Testes
+### 1. Persistência (Migration 41)
 
-npm run test:autonomy-policy (banco temporário, servidor de teste, offline).
-Também executar test:extension-consumer, test:presence, test:brave-profiles,
-test:profile-supervision, test:publish-safety, test:autonomous, npm test,
-lint, typecheck e build antes de implantar.
+Migration aditiva `41` (`server/database/migrations.ts`, mantendo as migrations 1–40 inalteradas e com checksum preservado):
 
-Migration aditiva com checksum: faça backup antes de atualizar o banco real.
-Não faça downgrade do código com banco migrado (o runner existente rejeita
-versões desconhecidas). Nenhuma migração de produção ou publicação real é
-necessária para testar a Fase A.
+- `central_execution_commands`: persiste cada comando de execução com `command_uid`, `organization_id`, `social_account_id`, `publication_job_id`, `authorized_instance_id`, `authorized_session_id`, `authorized_user_id`, `policy_revision`, `autonomy_mode`, `auto_publish`, `trigger_source`, `reservation_token`, `delivery_state`, `ack_state`, `delivery_attempts`, `expires_at`, `execution_tab_id`, `execution_document` e `execution_document_id`. Três índices parciais únicos garantem no máximo **1 comando ativo** por trabalho, por perfil e por instância executora — inclusive sob concorrência de múltiplos processos de servidor e reinicializações.
+- `central_orchestrator_decisions`: histórico persistido (retenção limitada por organização) das decisões e motivos do orquestrador central (`dispatched`, `manual_dispatched`, `command_acknowledged`, `command_rejected`, `execution_started`, `execution_completed`, `recovered_expired_command`, `command_revoked`, `recovered_transient`, `fenced_uncertain`, `fenced_conflict`, `reconciled_confirmed`, `blocked_*`).
+- `central_executor_presence`: presença persistida por `(organization_id, social_account_id)` com protocolo, instância, sessão, revisão, aplicação reportada, pausa local e estado do Facebook.
+
+### 2. Orquestrador Central Unificado e Protocolo Servidor–Executor v3
+
+- O scheduler recorrente existente (`autonomous-scheduler.ts`, `autopilot-coordinator.ts`, `accounts.ts`, `autopilot-diagnostics.ts`, `pending-job-reassignment.ts`) foi unificado ao controle central sem criar um segundo agendador concorrente.
+- Novos endpoints do Protocolo 3 (`server/routes/extension.ts`):
+  - `POST /api/extension/commands/poll`: recebe presença, revisão, pausa local, quarentena e prontidão do Facebook; seleciona transacionalmente (`BEGIN IMMEDIATE`) o próximo trabalho elegível para aquele perfil (respeitando prioridade, agendamento, limite diário, intervalo operacional, veículo não vendido, ausência de conflito/publicação incerta/duplicidade) e entrega um único comando persistido (com reenvio idempotente quando ainda ativo para a mesma instância/sessão).
+  - `POST /api/extension/commands/:commandUid/ack`: confirmação ou recusa idempotente (`accepted` / `rejected`), rejeitando instâncias estrangeiras, sessões revogadas, revisões obsoletas ou comandos expirados (`409`).
+  - `POST /api/extension/commands/:commandUid/start`: valida o comando ativo, reserva transacionalmente o trabalho em `publication_jobs`, vincula aba e documento `/marketplace/create/vehicle` e devolve `centralReservation` (`protocol: 3`) + `automation.autoPublish`.
+- Endpoints administrativos adicionais (`server/routes/autonomy-policy.ts`):
+  - `POST /api/operations/autonomy/dispatch`: disparo explícito por administrador ativo para perfis em modo `manual` (`confirm: "dispatch_manual_execution"`).
+  - `GET /api/operations/autonomy/history`: consulta decisões, comandos e recuperações recentes.
+- Em `central_managed = 1`, qualquer cliente legado ou Protocolo 2 tentando auto-selecionar trabalhos em `/extension/jobs/:id/prepare` é rejeitado (`409`). Antes da ativação (`central_managed = 0`), a compatibilidade legada permanece preservada.
+
+### 3. Diferenciação Efetiva dos Modos de Autonomia
+
+- **`disabled`**: nenhuma nova execução.
+- **`manual`**: nunca despacha automaticamente; executa apenas comandos emitidos explicitamente pelo operador em `/api/operations/autonomy/dispatch`, sempre com `autoPublish = false`.
+- **`supervised`**: despacho automático pelo orquestrador central, preenchimento automatizado e `autoPublish = false` (`publish-check` e `publish-started` permanecem bloqueados).
+- **`full`**: despacho automático + execução integral (`autoPublish = true`) sem confirmação humana rotineira por trabalho. Antes de cada publicação externa crítica (`publish-check` e `publish-started`), `centralPublishGuard` revalida ao vivo organização, perfil, instância, sessão ativa, comando iniciado, token de reserva, aba/documento/`documentId`, revisão vigente da política, `enabled = 1`, `mode = 'full'`, veículo não vendido, ausência de conflito aberto e ausência de duplicidade ativa. Qualquer alteração concorrente bloqueia imediatamente antes do clique final.
+
+### 4. Executor Subordinado na Extensão (`extension/background.js`, `extension/popup.js`)
+
+- Em modo central (`centralManagedSeen = true`), `consumeQueue()` delega exclusivamente para `consumeManagedCommand()` (Protocolo 3), nunca seleciona trabalhos em `GET /api/extension/queue` (`queue.jobs.find`) e bloqueia auto-disparo local no popup.
+- Encaminha `commandUid`, `instanceId` e `policyRevision` em `AUTOFLOW_PUBLISH_CHECK` e `AUTOFLOW_PUBLISH_STARTED`.
+- Preserva integralmente presença, autenticação, preenchimento, upload de fotos, fila durável `pendingResults`, quarentena de conflitos e pausa local de emergência com revisão separada.
+
+### 5. Recuperação Centralizada e Reconciliação (`publication-policy.ts`, `health-monitor.ts`)
+
+- Classificação explícita distingue falhas comprovadamente transitórias (`api_temporarily_unavailable`, `browser_closed`, `extension_offline`, `form_unavailable`, `marketplace_form_timeout`, `marketplace_navigation_timeout`, `proven_transient_failure`) de falhas que exigem intervenção (`credential_revoked`, `facebook_auth_required`, `facebook_checkpoint_required`, `operator_pause`, `maintenance_pause`, `emergency_pause`, `selector_layout_drift`, `photo_identity_unverified`, `publish_outcome_unknown`, `result_conflict`, `vehicle_data_invalid`).
+- Somente falhas comprovadamente transitórias recebem retentativa automática com backoff exponencial + jitter e respeito a `max_retries`.
+- Trabalhos travados com publicação incerta (`publish_attempt_at`), conflito aberto ou veículo vendido nunca voltam à fila por expiração de timeout; confirmações tardias confiáveis reconciliam o ledger automaticamente (`reconciled_confirmed`).
+
+### 6. Painel, Perfis Brave e Telegram Commander
+
+- `CentralAutonomyPanel.tsx` controla autorização global, modos individuais e em lote (`disabled`, `manual`, `supervised`, `full`), disparo manual, retomada voluntária e exibe separadamente **Estado desejado** e **Estado efetivo**, protocolo 3, fila/capacidade, próximo horário, última falha, decisões e recuperações.
+- `scripts/brave-startup-policy.ps1` e `scripts/start-brave-session.ps1` protegem comandos ativos em `central_execution_commands`, preservam `legacyRecovery` (PR #223) e adicionam recuperação individual segura opcional para perfil comprovadamente offline (`-TargetProfileId` + `-AllowIndividualProfileLaunch`) sem encerrar processos Brave.
+- Telegram Commander inclui `/autonomia` (com modos reais e protocolo 3), `/status` enriquecido, novo comando somente leitura `/fila`, mantendo `/pausar_autonomia`, confirmação em duas etapas, auditoria e não-dependência do Telegram.
+
+### 7. Guia de Migração e Testes
+
+- Para o roteiro completo de implantação em etapas, tratamento dos trabalhos históricos 3 e 4 e contenção segura, consulte [`docs/CENTRAL_AUTONOMY_MIGRATION.md`](./CENTRAL_AUTONOMY_MIGRATION.md).
+- Suíte de verificação: `npm run test:central-orchestrator`, `npm run test:autonomy-policy`, `npm run test:extension-consumer`, `npm run test:extension-resilience`, `npm run test:presence`, `npm run test:publish-safety`, `npm run test:queue`, `npm run test:autonomous`, `npm run test:brave-profiles`, `npm run typecheck`, `npm run lint`, `npm run build`, `npm run build:extension`, `npm test`, `npm run format:check` e `powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\brave-startup.ps1`.
+
+Migration aditiva com checksum (versão 41): faça backup verificável antes de atualizar o banco real. Não faça downgrade do código com banco migrado nem limpe storage das extensões.
