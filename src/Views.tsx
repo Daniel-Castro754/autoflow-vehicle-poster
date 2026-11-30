@@ -3970,30 +3970,29 @@ export function SettingsView({
           </button>
         </div>
       )}
-      <div className="settings-section-header">
-        <div>
-          <strong>Organize as configurações por assunto</strong>
-          <p>
-            Use a navegação abaixo para localizar cada opção. As alterações só serão aplicadas
-            quando você salvar.
-          </p>
+      <div className="settings-nav-sticky">
+        <div className="settings-section-header">
+          <div>
+            <strong>Categorias de configuração</strong>
+            <p>As alterações de todas as seções são aplicadas juntas ao salvar.</p>
+          </div>
+          <span>{groups.filter((group) => group.active).length} grupos ativos</span>
         </div>
-        <span>{groups.filter((group) => group.active).length} grupos ativos</span>
+        <nav className="settings-section-nav" aria-label="Seções de configurações">
+          {settingsSections.map((section) => (
+            <button
+              key={section.id}
+              type="button"
+              className={settingsSection === section.id ? 'active' : ''}
+              aria-label={`Ir para ${section.label}`}
+              onClick={() => jumpToSection(section.id)}
+            >
+              <strong>{section.label}</strong>
+              <small>{section.detail}</small>
+            </button>
+          ))}
+        </nav>
       </div>
-      <nav className="settings-section-nav" aria-label="Seções de configurações">
-        {settingsSections.map((section) => (
-          <button
-            key={section.id}
-            type="button"
-            className={settingsSection === section.id ? 'active' : ''}
-            aria-label={`Ir para ${section.label}`}
-            onClick={() => jumpToSection(section.id)}
-          >
-            <strong>{section.label}</strong>
-            <small>{section.detail}</small>
-          </button>
-        ))}
-      </nav>
       <form onSubmit={save}>
         <article id="settings-company" className="settings-card">
           <div className="settings-icon">
@@ -4024,7 +4023,12 @@ export function SettingsView({
           </div>
           <div className="settings-content">
             <h2>Fluxo do Marketplace</h2>
-            <p>Escolha exatamente até onde a extensão deve conduzir cada anúncio.</p>
+            <p>Escolha até onde a extensão conduz cada anúncio e gerencie os grupos.</p>
+            <div className="settings-autonomy-note">
+              <strong>Orquestração central:</strong> modos global/por perfil e pausas centrais ficam
+              em <em>Saúde e autonomia</em>. As opções abaixo definem o comportamento padrão dos
+              anúncios e do agendador de estoque.
+            </div>
             <div className="automation-options">
               <label className="toggle-label">
                 <span>
@@ -4370,7 +4374,7 @@ export function SettingsView({
               </FieldLabel>
               <textarea
                 name="descriptionTemplate"
-                rows={4}
+                rows={2}
                 defaultValue={data.settings.descriptionTemplate}
               />
               <small>Variáveis disponíveis: {'{ano} {marca} {modelo} {versao} {km}'}</small>
@@ -4384,10 +4388,9 @@ export function SettingsView({
           <div className="settings-content">
             <h2>Inteligência Artificial & Chaves de API</h2>
             <p>
-              Configure suas chaves da API Gemini, OpenAI ou DeepSeek para potencializar o gerador
-              de descrições e o leitor de anúncios.
+              Provedor prioritário e chaves de API para geração de descrições e leitura de anúncios.
             </p>
-            <div className="settings-fields">
+            <div className="settings-fields settings-ai-grid">
               <label>
                 <FieldLabel help="Selecione qual provedor de IA terá prioridade nas operações da plataforma.">
                   Provedor Preferencial
@@ -4403,15 +4406,14 @@ export function SettingsView({
                   <option value="deepseek">DeepSeek (Flash)</option>
                   <option value="procedural">Offline / Procedural (Sem API externa)</option>
                 </select>
+                <small>Usado como padrão na Central de IA e no agendador de estoque.</small>
               </label>
-            </div>
 
-            <div className="settings-fields" style={{ marginTop: 12 }}>
               <label>
                 <FieldLabel help="Chave de API do Google AI Studio. Gratuita e com alta velocidade para o modelo gemini-2.5-flash.">
                   Google Gemini API Key
                 </FieldLabel>
-                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                <div className="settings-key-row">
                   <input
                     name="geminiApiKey"
                     type="password"
@@ -4422,10 +4424,9 @@ export function SettingsView({
                     }}
                     placeholder={
                       geminiKeyConfigured
-                        ? 'Chave salva — digite apenas para substituir'
+                        ? 'Chave salva — digite para substituir'
                         : 'Cole a chave Gemini'
                     }
-                    style={{ flex: 1 }}
                   />
                   <button
                     type="button"
@@ -4434,21 +4435,20 @@ export function SettingsView({
                     disabled={testingKey === 'gemini'}
                   >
                     <Sparkles size={14} />
-                    {testingKey === 'gemini' ? 'Testando...' : 'Testar Gemini'}
+                    {testingKey === 'gemini' ? 'Testando...' : 'Testar'}
                   </button>
                 </div>
-                <small style={{ display: 'block', marginTop: 4, color: '#6b7c77' }}>
+                <small className="settings-key-meta">
                   {geminiKeyConfigured
                     ? 'Configurada (' +
-                      (geminiKeySource === 'database' ? 'banco local' : 'variável de ambiente') +
-                      '). Não é necessário preencher novamente.'
-                    : 'Ainda não configurada.'}{' '}
-                  Obtenha em{' '}
+                      (geminiKeySource === 'database' ? 'banco local' : 'ambiente') +
+                      ').'
+                    : 'Não configurada.'}{' '}
                   <a
                     href="https://aistudio.google.com/"
                     target="_blank"
                     rel="noreferrer"
-                    style={{ color: '#059669', textDecoration: 'underline' }}
+                    className="settings-key-link"
                   >
                     Google AI Studio
                   </a>
@@ -4456,7 +4456,7 @@ export function SettingsView({
                 {geminiKeySource === 'database' && (
                   <button
                     type="button"
-                    className="secondary"
+                    className="secondary settings-key-remove"
                     onClick={() => {
                       if (
                         window.confirm(
@@ -4477,7 +4477,7 @@ export function SettingsView({
                 <FieldLabel help="Opcional. Chave de API da OpenAI (compatível com modelos GPT-4o-mini).">
                   OpenAI API Key (Opcional)
                 </FieldLabel>
-                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                <div className="settings-key-row">
                   <input
                     name="openaiApiKey"
                     type="password"
@@ -4488,10 +4488,9 @@ export function SettingsView({
                     }}
                     placeholder={
                       openaiKeyConfigured
-                        ? 'Chave salva — digite apenas para substituir'
+                        ? 'Chave salva — digite para substituir'
                         : 'Cole a chave OpenAI'
                     }
-                    style={{ flex: 1 }}
                   />
                   <button
                     type="button"
@@ -4500,21 +4499,20 @@ export function SettingsView({
                     disabled={testingKey === 'openai'}
                   >
                     <Sparkles size={14} />
-                    {testingKey === 'openai' ? 'Testando...' : 'Testar OpenAI'}
+                    {testingKey === 'openai' ? 'Testando...' : 'Testar'}
                   </button>
                 </div>
-                <small style={{ display: 'block', marginTop: 4, color: '#6b7c77' }}>
+                <small className="settings-key-meta">
                   {openaiKeyConfigured
                     ? 'Configurada (' +
-                      (openaiKeySource === 'database' ? 'banco local' : 'variável de ambiente') +
-                      '). Não é necessário preencher novamente.'
-                    : 'Ainda não configurada.'}{' '}
-                  Obtenha em{' '}
+                      (openaiKeySource === 'database' ? 'banco local' : 'ambiente') +
+                      ').'
+                    : 'Não configurada.'}{' '}
                   <a
                     href="https://platform.openai.com/api-keys"
                     target="_blank"
                     rel="noreferrer"
-                    style={{ color: '#059669', textDecoration: 'underline' }}
+                    className="settings-key-link"
                   >
                     platform.openai.com
                   </a>
@@ -4522,7 +4520,7 @@ export function SettingsView({
                 {openaiKeySource === 'database' && (
                   <button
                     type="button"
-                    className="secondary"
+                    className="secondary settings-key-remove"
                     onClick={() => {
                       if (
                         window.confirm(
@@ -4538,11 +4536,12 @@ export function SettingsView({
                   </button>
                 )}
               </label>
+
               <label>
                 <FieldLabel help="Chave DeepSeek armazenada no cofre local. O teste faz uma chamada curta e pode consumir créditos.">
                   DeepSeek API Key
                 </FieldLabel>
-                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                <div className="settings-key-row">
                   <input
                     name="deepseekApiKey"
                     type="password"
@@ -4554,10 +4553,9 @@ export function SettingsView({
                     }}
                     placeholder={
                       deepseekKeyConfigured
-                        ? 'Chave salva — digite apenas para substituir'
+                        ? 'Chave salva — digite para substituir'
                         : 'Cole a chave DeepSeek'
                     }
-                    style={{ flex: 1 }}
                   />
                   <button
                     type="button"
@@ -4566,24 +4564,29 @@ export function SettingsView({
                     onClick={() => void testKey('deepseek')}
                   >
                     <Sparkles size={14} />
-                    {testingKey === 'deepseek' ? 'Testando...' : 'Testar DeepSeek'}
+                    {testingKey === 'deepseek' ? 'Testando...' : 'Testar'}
                   </button>
                 </div>
-                <small>
+                <small className="settings-key-meta">
                   {deepseekKeyConfigured
                     ? 'Configurada (' +
                       (deepseekKeySource === 'database' ? 'banco local' : 'ambiente') +
                       ').'
-                    : 'Ainda não configurada.'}{' '}
-                  Modelo: deepseek-flash.{' '}
+                    : 'Não configurada.'}{' '}
+                  Modelo: deepseek-flash ·{' '}
+                  <a
+                    href="https://platform.deepseek.com/api_keys"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="settings-key-link"
+                  >
+                    Obter chave
+                  </a>
                 </small>
-                <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noreferrer">
-                  Obter chave
-                </a>
                 {deepseekKeySource === 'database' && (
                   <button
                     type="button"
-                    className="secondary"
+                    className="secondary settings-key-remove"
                     onClick={() => {
                       if (
                         window.confirm(
@@ -4603,15 +4606,7 @@ export function SettingsView({
 
             {testKeyStatus && (
               <div
-                style={{
-                  marginTop: 10,
-                  padding: '8px 12px',
-                  borderRadius: 6,
-                  fontSize: 12,
-                  background: testKeyStatus.startsWith('✓') ? '#f0fdf4' : '#fef2f2',
-                  color: testKeyStatus.startsWith('✓') ? '#166534' : '#991b1b',
-                  border: '1px solid currentColor',
-                }}
+                className={`settings-key-status ${testKeyStatus.startsWith('✓') ? 'is-ok' : 'is-error'}`}
               >
                 {testKeyStatus}
               </div>
@@ -4745,7 +4740,7 @@ export function SettingsView({
                 </div>
               ))}
             </div>
-            <div style={{ marginTop: 14, display: 'flex', gap: 10, alignItems: 'center' }}>
+            <div className="settings-alert-test-row">
               <button
                 type="button"
                 className="secondary"
@@ -4758,77 +4753,101 @@ export function SettingsView({
                 <Bell size={15} />
                 {testingAlert ? 'Enviando teste...' : 'Testar envio de alerta'}
               </button>
-              <small style={{ color: '#81908c' }}>
+              <small className="settings-key-meta">
                 {!(alertTelegramConfigured && alertChatConfigured) && !alertWebhookConfigured
                   ? 'Salve as integrações para habilitar o teste'
                   : 'Testa somente os valores salvos (não as edições pendentes)'}
               </small>
             </div>
-            <TelegramMonitorSettings api={api} />
-            <CommanderSettingsPanel api={api} />
-          </div>
-        </article>
-        <article id="settings-appearance" className="settings-card">
-          <div className="settings-icon">
-            <Palette />
-          </div>
-          <div className="settings-content">
-            <h2>Aparência</h2>
-            <p>O tema é salvo somente neste navegador.</p>
-            <div className="theme-options">
-              <button
-                type="button"
-                className={theme === 'light' ? 'selected' : ''}
-                aria-pressed={theme === 'light'}
-                onClick={() => onThemeChange('light')}
-              >
-                <span>
-                  <Sun />
-                </span>
+            <details className="settings-subpanel">
+              <summary>
                 <div>
-                  <strong>Tema claro</strong>
-                  <small>Maior luminosidade</small>
+                  <strong>Notificações operacionais no Telegram</strong>
+                  <small>Categorias periódicas e resumo diário às 21h30</small>
                 </div>
-                <Check />
-              </button>
-              <button
-                type="button"
-                className={theme === 'dark' ? 'selected' : ''}
-                aria-pressed={theme === 'dark'}
-                onClick={() => onThemeChange('dark')}
-              >
-                <span>
-                  <Moon />
-                </span>
+                <span className="settings-subpanel-badge">Expandir</span>
+              </summary>
+              <div className="settings-subpanel-body">
+                <TelegramMonitorSettings api={api} />
+              </div>
+            </details>
+            <details className="settings-subpanel">
+              <summary>
                 <div>
-                  <strong>Tema escuro</strong>
-                  <small>Conforto em ambientes escuros</small>
+                  <strong>AI Commander (Telegram + DeepSeek)</strong>
+                  <small>Receptor de consultas somente leitura, permissões e diagnóstico</small>
                 </div>
+                <span className="settings-subpanel-badge">Expandir</span>
+              </summary>
+              <div className="settings-subpanel-body">
+                <CommanderSettingsPanel api={api} />
+              </div>
+            </details>
+          </div>
+        </article>
+        <div className="settings-pair-grid">
+          <article id="settings-appearance" className="settings-card">
+            <div className="settings-icon">
+              <Palette />
+            </div>
+            <div className="settings-content">
+              <h2>Aparência</h2>
+              <p>O tema é salvo somente neste navegador.</p>
+              <div className="theme-options">
+                <button
+                  type="button"
+                  className={theme === 'light' ? 'selected' : ''}
+                  aria-pressed={theme === 'light'}
+                  onClick={() => onThemeChange('light')}
+                >
+                  <span>
+                    <Sun />
+                  </span>
+                  <div>
+                    <strong>Tema claro</strong>
+                    <small>Maior luminosidade</small>
+                  </div>
+                  <Check />
+                </button>
+                <button
+                  type="button"
+                  className={theme === 'dark' ? 'selected' : ''}
+                  aria-pressed={theme === 'dark'}
+                  onClick={() => onThemeChange('dark')}
+                >
+                  <span>
+                    <Moon />
+                  </span>
+                  <div>
+                    <strong>Tema escuro</strong>
+                    <small>Conforto em ambientes escuros</small>
+                  </div>
+                  <Check />
+                </button>
+              </div>
+            </div>
+          </article>
+          <article id="settings-security" className="settings-card security-settings">
+            <div className="settings-icon">
+              <ShieldCheck />
+            </div>
+            <div className="settings-content">
+              <h2>Segurança das contas</h2>
+              <p>
+                Credenciais do Facebook não são aceitas nem armazenadas. Cada sessão permanece no
+                perfil local do Brave utilizado pelo vendedor.
+              </p>
+              <div className="policy-row">
                 <Check />
-              </button>
+                <span>Cookies e senhas fora do servidor</span>
+              </div>
+              <div className="policy-row">
+                <Check />
+                <span>Interrupção automática quando campos ou grupos falham</span>
+              </div>
             </div>
-          </div>
-        </article>
-        <article id="settings-security" className="settings-card security-settings">
-          <div className="settings-icon">
-            <ShieldCheck />
-          </div>
-          <div className="settings-content">
-            <h2>Segurança das contas</h2>
-            <p>
-              Credenciais do Facebook não são aceitas nem armazenadas. Cada sessão permanece no
-              perfil local do Brave utilizado pelo vendedor.
-            </p>
-            <div className="policy-row">
-              <Check />
-              <span>Cookies e senhas fora do servidor</span>
-            </div>
-            <div className="policy-row">
-              <Check />
-              <span>Interrupção automática quando campos ou grupos falham</span>
-            </div>
-          </div>
-        </article>
+          </article>
+        </div>
         <div className="settings-save">
           <div className="settings-save-copy">
             <strong>Aplicar alterações da organização</strong>
