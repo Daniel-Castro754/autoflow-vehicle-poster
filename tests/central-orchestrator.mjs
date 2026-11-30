@@ -8,6 +8,7 @@ import { startTestServer, createApiClient, pickFreePort } from './helpers/server
 import { registerSqliteFunctions } from '../server/database/schema.ts'
 import { createAutonomousScheduler } from '../server/services/autonomous-scheduler.ts'
 import { expireStaleExecutionCommands } from '../server/services/central-orchestrator.ts'
+import { runHealthCheck } from '../server/services/health-monitor.ts'
 
 async function spawnSecondServer(dataDir) {
   const port = await pickFreePort()
@@ -677,6 +678,117 @@ try {
   assert(history.decisions.length > 0)
   assert(history.commands.length > 0)
   console.log('OK: unified scheduler integration and persisted orchestrator history verified.')
+
+  // 10. Centralized recovery (Etapa 5): transient backoff+jitter, sold fencing, uncertain publication fencing, late reconciliation, conflict quarantine!
+  // 10a. Stalled transient job without publish evidence recovers with exponential backoff+jitter (scheduled_at > now) and increments retry_count.
+  const vStall = await createReadyVehicle('Civic Transient Stall', 11)
+  const stallJobId = enqueueJob(vStall, fullAcc.id, 1)
+  db.prepare(
+    `UPDATE publication_jobs
+     SET status='filling',started_at=datetime('now','-45 minutes'),lease_expires_at=datetime('now','-10 minutes'),
+         lease_token='abcdef0123456789abcdef0123456789abcdef0123456789',lease_owner='executor_full_001',
+         retry_count=0,max_retries=3
+     WHERE id=?`,
+  ).run(stallJobId)
+  await runHealthCheck(db, { autoRecover: true })
+  const recoveredStall = db
+    .prepare(
+      'SELECT status,retry_count retryCount,scheduled_at scheduledAt FROM publication_jobs WHERE id=?',
+    )
+    .get(stallJobId)
+  assert.equal(recoveredStall.status, 'pending')
+  assert.equal(recoveredStall.retryCount, 1)
+  assert(
+    recoveredStall.scheduledAt && Date.parse(recoveredStall.scheduledAt) > Date.now(),
+    'Central stalled recovery must apply exponential backoff + jitter',
+  )
+
+  // 10b. Stalled job whose vehicle was sold must NEVER be requeued!
+  const vSoldStall = await createReadyVehicle('HRV Sold Stall', 12)
+  const soldStallJobId = enqueueJob(vSoldStall, fullAcc.id, 1)
+  db.prepare(
+    `UPDATE publication_jobs
+     SET status='filling',started_at=datetime('now','-45 minutes'),lease_expires_at=datetime('now','-10 minutes'),
+         lease_token='fedcba9876543210fedcba9876543210fedcba9876543210',lease_owner='executor_full_001',
+         retry_count=0,max_retries=3
+     WHERE id=?`,
+  ).run(soldStallJobId)
+  db.prepare("UPDATE vehicles SET status='Vendido',sold_at=CURRENT_TIMESTAMP WHERE id=?").run(
+    vSoldStall,
+  )
+  await runHealthCheck(db, { autoRecover: true })
+  const fencedSold = db
+    .prepare('SELECT status,paused,extension_visible visible FROM publication_jobs WHERE id=?')
+    .get(soldStallJobId)
+  assert.equal(fencedSold.status, 'awaiting_confirmation')
+  assert.equal(fencedSold.paused, 1)
+  assert.equal(fencedSold.visible, 0)
+
+  // 10c. Stalled job with publish_attempt_at (uncertain publish) is NEVER released on timeout, and late confirmed result reconciles cleanly!
+  const vUncertain = await createReadyVehicle('Compass Late Reconcile', 13)
+  const uncertainJobId = enqueueJob(vUncertain, fullAcc.id, 1)
+  const lateLease = '11223344556677889900aabbccddeeff1122334455667788'
+  db.prepare(
+    `UPDATE publication_jobs
+     SET status='filling',started_at=datetime('now','-45 minutes'),lease_expires_at=datetime('now','-10 minutes'),
+         publish_attempt_at=datetime('now','-40 minutes'),lease_token=?,lease_owner='executor_full_001',
+         execution_tab_id=77,execution_document='/marketplace/create/vehicle',execution_document_id='doc_late_reconcile_01'
+     WHERE id=?`,
+  ).run(lateLease, uncertainJobId)
+  await runHealthCheck(db, { autoRecover: true })
+  const fencedUncertain = db
+    .prepare('SELECT status,paused,last_lease_token lastLease FROM publication_jobs WHERE id=?')
+    .get(uncertainJobId)
+  assert.equal(fencedUncertain.status, 'awaiting_confirmation')
+  assert.equal(fencedUncertain.paused, 1)
+  assert.equal(fencedUncertain.lastLease, lateLease)
+
+  // Late reliable confirmation reconciles the job into completed + ledger!
+  const reconciled = await api(`/extension/jobs/${uncertainJobId}/fill-result`, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      leaseToken: lateLease,
+      tabId: 77,
+      document: '/marketplace/create/vehicle',
+      documentId: 'doc_late_reconcile_01',
+      published: true,
+      publishAttempted: true,
+      resultUrl: 'https://www.facebook.com/marketplace/item/777888999000/',
+      extensionVersion: '0.14.0',
+    }),
+  })
+  assert.equal(reconciled.status, 'completed')
+  const reconciledDecision = db
+    .prepare(
+      "SELECT decision FROM central_orchestrator_decisions WHERE publication_job_id=? AND decision='reconciled_confirmed'",
+    )
+    .get(uncertainJobId)
+  assert(reconciledDecision, 'Late reliable confirmation must log reconciled_confirmed decision')
+
+  // 10d. Contradictory result from foreign lease triggers conflict quarantine (409) and logs fenced_conflict!
+  await expectStatus(
+    api(`/extension/jobs/${uncertainJobId}/fill-result`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        leaseToken: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        tabId: 77,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_wrong_01',
+        published: false,
+        error: 'contradictory report',
+      }),
+    }),
+    409,
+  )
+  const conflictDecision = db
+    .prepare(
+      "SELECT decision FROM central_orchestrator_decisions WHERE publication_job_id=? AND decision='fenced_conflict'",
+    )
+    .get(uncertainJobId)
+  assert(conflictDecision, 'Contradictory result must log fenced_conflict decision')
+  console.log(
+    'OK: centralized recovery (backoff+jitter, sold fencing, uncertain fencing, late reconciliation & conflict quarantine) verified.',
+  )
 } finally {
   db.close()
   await server.close()

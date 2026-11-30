@@ -14,6 +14,7 @@ import {
   CentralCommandError,
   completeExecutionCommand,
   pollExecutionCommand,
+  recordOrchestratorDecision,
   startExecutionCommand,
 } from '../services/central-orchestrator.ts'
 import {
@@ -1260,6 +1261,14 @@ export async function handleExtensionRoute(
         incomingLeaseToken,
         b,
       )
+      recordOrchestratorDecision(db, {
+        organizationId: auth.organizationId,
+        accountId: job.accountId,
+        jobId: job.id,
+        decision: 'fenced_conflict',
+        reason: `Conflito de resultado registrado (${conflictCode}); trabalho mantido em quarentena.`,
+        details: { conflictId, conflictCode },
+      })
       return send(res, 409, {
         error: 'Resultado em conflito. Preserve as evidências e revise o trabalho em Publicações.',
         conflictCode,
@@ -1466,6 +1475,19 @@ export async function handleExtensionRoute(
           'retry_scheduled',
           failureCode || 'transient_retry',
         )
+        recordOrchestratorDecision(db, {
+          organizationId: auth.organizationId,
+          accountId: targetAccountId,
+          jobId: job.id,
+          decision: 'recovered_transient',
+          reason: `Falha transitória (${failureCode}) reagendada com backoff (${Math.round(delayMs / 1000)}s).`,
+          details: {
+            attempt: retriesUsed + 1,
+            maxRetries,
+            nextScheduledAt,
+            rerouted: nextPriority !== null,
+          },
+        })
         return send(res, 200, {
           ok: true,
           status: 'pending',
@@ -1663,6 +1685,18 @@ export async function handleExtensionRoute(
           'completed',
           latePublished ? 'late_publish_confirmed' : 'published',
         )
+        if (latePublished)
+          recordOrchestratorDecision(db, {
+            organizationId: auth.organizationId,
+            accountId: job.accountId,
+            jobId: job.id,
+            decision: 'reconciled_confirmed',
+            reason: `Publicação tardia do trabalho #${job.id} reconciliada automaticamente com evidência confiável.`,
+            details: {
+              externalListingId: listing.externalListingId,
+              canonicalUrl: listing.canonicalUrl,
+            },
+          })
         db.exec('COMMIT')
       } catch (error) {
         db.exec('ROLLBACK')
