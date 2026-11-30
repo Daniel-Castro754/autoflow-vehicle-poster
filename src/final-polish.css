@@ -73,19 +73,19 @@ body,
   min-width: 0;
   gap: clamp(8px, 1.5vw, 18px);
 }
-.app-shell header .theme-quick,
-.app-shell header .icon-btn,
-.app-shell header .mobile-menu {
+.app-shell > main > header .theme-quick,
+.app-shell > main > header .icon-btn,
+.app-shell > main > header .mobile-menu {
   min-width: 40px;
   min-height: 40px;
   display: grid;
   place-items: center;
   border-radius: var(--af-radius-sm);
 }
-.app-shell header .mobile-menu {
+.app-shell > main > header .mobile-menu {
   display: none;
 }
-.app-shell header .sync {
+.app-shell > main > header .sync {
   white-space: nowrap;
   font-size: 12px;
 }
@@ -283,7 +283,7 @@ body,
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
   }
-  .app-shell header .mobile-menu {
+  .app-shell > main > header .mobile-menu {
     display: grid;
     color: var(--af-text);
     border: 1px solid var(--af-border);
@@ -316,7 +316,7 @@ body,
     z-index: 100;
     background: #06120ebd;
   }
-  .app-shell header {
+  .app-shell > main > header {
     padding-inline: 16px;
   }
   .app-shell .content {

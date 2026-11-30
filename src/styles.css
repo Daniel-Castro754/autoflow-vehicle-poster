@@ -159,7 +159,7 @@ select {
 main {
   min-width: 0;
 }
-header {
+.app-shell > main > header {
   height: 65px;
   background: #fff;
   border-bottom: 1px solid #e1e7e5;
@@ -1860,7 +1860,7 @@ td {
 .theme-dark main {
   background: #111a18;
 }
-.theme-dark header {
+.theme-dark.app-shell > main > header {
   background: #17231f;
   border-color: #2b3935;
 }
