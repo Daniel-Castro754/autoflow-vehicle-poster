@@ -1,0 +1,254 @@
+/* AutoFlow UI/UX 2.0 — Etapa 3: Automação (Central de IA compacta com navegação por abas) */
+
+.ai-center-page {
+  display: grid;
+  gap: 12px;
+}
+
+.ai-center-page .title-row {
+  margin-bottom: 0;
+}
+
+.ai-center-page .ai-workflow-intro {
+  margin: 0;
+  padding: 10px 14px;
+  gap: 12px;
+}
+
+.ai-center-page .ai-workflow-intro h2 {
+  font-size: 14.5px;
+  margin: 2px 0;
+}
+
+.ai-center-page .ai-workflow-intro p {
+  font-size: 12px;
+  margin: 0;
+}
+
+.ai-center-page .ai-kpi-grid {
+  margin: 0;
+  gap: 10px;
+}
+
+.ai-center-page .ai-kpi-card {
+  padding: 11px 13px;
+  gap: 4px;
+}
+
+.ai-center-page .ai-preflight {
+  margin: 0;
+  padding: 9px 13px;
+}
+
+/* Navegação interna das 6 ferramentas de IA */
+.ai-hub-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--af-border);
+  background: var(--af-surface);
+}
+
+.ai-hub-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 5px 11px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--af-muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ai-hub-tabs button:hover {
+  background: var(--af-surface-muted);
+  color: var(--af-text);
+}
+
+.ai-hub-tabs button.active {
+  background: var(--af-ok-bg);
+  border-color: var(--af-ok-border);
+  color: var(--af-ok-fg);
+  font-weight: 700;
+}
+
+.ai-hub-tab-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--af-surface-muted);
+  color: var(--af-muted);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.ai-hub-tabs button.active .ai-hub-tab-count {
+  background: var(--af-surface);
+  color: var(--af-ok-fg);
+}
+
+.ai-hub-panel {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ai-center-page .ai-two-column-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.ai-center-page .ai-card {
+  padding: 13px 15px;
+  margin: 0;
+  min-width: 0;
+}
+
+.ai-center-page .module-head {
+  padding-bottom: 9px;
+  margin-bottom: 10px;
+}
+
+.ai-center-page .ai-pipeline-steps {
+  margin: 0 0 12px;
+  gap: 7px;
+}
+
+.ai-center-page .ai-pipeline-steps li {
+  padding: 7px 10px;
+}
+
+.ai-legacy-note {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--af-info-border);
+  background: var(--af-info-bg);
+  color: var(--af-info-fg);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ai-provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.ai-provider-tile {
+  display: grid;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--af-border);
+  background: var(--af-surface-muted);
+}
+
+.ai-provider-tile__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ai-provider-tile strong {
+  font-size: 13px;
+  color: var(--af-text);
+}
+
+.ai-provider-tile small {
+  font-size: 11px;
+  color: var(--af-muted);
+}
+
+.ai-examples-collapse {
+  border: 1px solid var(--af-border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  background: var(--af-surface-muted);
+}
+
+.ai-examples-collapse summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--af-text);
+}
+
+.ai-examples-collapse .ai-prompt-chips {
+  margin-top: 8px;
+  margin-bottom: 0;
+}
+
+.ai-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.ai-compare-box {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--af-border);
+  background: var(--af-surface);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ai-compare-box strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  color: var(--af-muted);
+}
+
+.ai-catalog-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--af-border);
+  border-radius: 8px;
+}
+
+.ai-catalog-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.ai-catalog-table-wrap th,
+.ai-catalog-table-wrap td {
+  padding: 7px 9px;
+  text-align: left;
+  border-bottom: 1px solid var(--af-border);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.ai-catalog-table-wrap th {
+  background: var(--af-surface-muted);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--af-muted);
+}
+
+@media (max-width: 1020px) {
+  .ai-center-page .ai-two-column-grid,
+  .ai-compare-grid {
+    grid-template-columns: 1fr;
+  }
+}

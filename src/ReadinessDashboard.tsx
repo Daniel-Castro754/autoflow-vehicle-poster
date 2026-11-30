@@ -348,7 +348,7 @@ export function ReadinessDashboard({
   return (
     <section className="content readiness-dashboard" aria-label="Saúde e autonomia">
       {/* 1. Cabeçalho compacto */}
-      <header className="sa-header">
+      <div className="sa-header">
         <div className="sa-header-copy">
           <span className="page-kicker">PAINEL OPERACIONAL</span>
           <h1>Saúde e autonomia</h1>
@@ -368,7 +368,7 @@ export function ReadinessDashboard({
             {refreshing ? 'Atualizando...' : 'Atualizar tudo'}
           </button>
         </div>
-      </header>
+      </div>
 
       {/* 2. Indicadores operacionais, 3. Controle central, 4. Perfis executores, 5. Pendências prioritárias, [children = 6 & 7], 8. Histórico */}
       <CentralAutonomyPanel
@@ -430,26 +430,24 @@ export function ReadinessDashboard({
                   return (
                     <div key={id} className="sa-pending-group">
                       <h3 className="sa-pending-group-title">{title}</h3>
-                      <div className="sa-checks-grid">
+                      <div className="sa-status-list">
                         {checks.map((item) => (
-                          <div key={item.id} className="sa-check-card">
-                            <div className="sa-check-head">
-                              <strong>{item.title}</strong>
-                              <span className={pillByStatus[item.status]}>
-                                {textByStatus[item.status]}
-                              </span>
-                            </div>
+                          <div key={item.id} className="sa-status-row">
+                            <strong>{item.title}</strong>
+                            <span className={pillByStatus[item.status]}>
+                              {textByStatus[item.status]}
+                            </span>
                             <p>{item.detail}</p>
-                            {item.page && item.page !== 'Saúde e autonomia' && (
-                              <div>
-                                <button
-                                  type="button"
-                                  className="readiness-button readiness-button--quiet sa-button-compact"
-                                  onClick={() => navigate(item.page)}
-                                >
-                                  Abrir {item.page} <ArrowRight size={14} aria-hidden="true" />
-                                </button>
-                              </div>
+                            {item.page && item.page !== 'Saúde e autonomia' ? (
+                              <button
+                                type="button"
+                                className="readiness-button readiness-button--quiet sa-button-compact"
+                                onClick={() => navigate(item.page)}
+                              >
+                                Abrir {item.page} <ArrowRight size={13} aria-hidden="true" />
+                              </button>
+                            ) : (
+                              <span />
                             )}
                           </div>
                         ))}
