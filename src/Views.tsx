@@ -37,7 +37,6 @@ import {
   Sun,
   TrendingUp,
   Upload,
-  Users,
   WalletCards,
   Wifi,
   WifiOff,
@@ -54,6 +53,7 @@ import { OverviewPriorities } from './OverviewPriorities'
 import { ListingExpiryPanel } from './ListingExpiryPanel'
 import { TelegramMonitorSettings } from './TelegramMonitorSettings'
 import { CommanderSettingsPanel } from './CommanderSettingsPanel'
+import { KpiCard, KpiGrid, StatusBadge } from './ui'
 
 type ApiFn = <T = Record<string, unknown>>(path: string, options?: RequestInit) => Promise<T>
 type Vehicle = {
@@ -66,6 +66,7 @@ type Vehicle = {
   status: string
   seller: string
   imageCount?: number
+  thumbnailUrl?: string
   updatedAt?: string
 }
 type AccountOption = {
@@ -320,20 +321,27 @@ export function OverviewView({
   canManage: boolean
 }) {
   const [data, setData] = useState<OverviewData | null>(null)
+  const [pubStats, setPubStats] = useState<GlobalStats['publications'] | null>(null)
+  const [autoProfiles, setAutoProfiles] = useState<AutomationProfile[] | null>(null)
   const [overviewError, setOverviewError] = useState(false)
   const [monitoringOpen, setMonitoringOpen] = useState(false)
   useEffect(() => {
     let mounted = true
-    api<OverviewData>('/overview')
-      .then((result) => {
-        if (mounted) {
-          setData(result)
-          setOverviewError(false)
-        }
-      })
-      .catch(() => {
-        if (mounted) setOverviewError(true)
-      })
+    void Promise.allSettled([
+      api<OverviewData>('/overview'),
+      api<GlobalStats>('/stats/global'),
+      api<{ profiles: AutomationProfile[] }>('/automation/overview'),
+    ]).then(([ov, st, au]) => {
+      if (!mounted) return
+      if (ov.status === 'fulfilled') {
+        setData(ov.value)
+        setOverviewError(false)
+      } else {
+        setOverviewError(true)
+      }
+      if (st.status === 'fulfilled') setPubStats(st.value.publications)
+      if (au.status === 'fulfilled') setAutoProfiles(au.value.profiles)
+    })
     return () => {
       mounted = false
     }
@@ -342,19 +350,39 @@ export function OverviewView({
   const total = stats.total ?? vehicles.length
   const published =
     stats.published ?? vehicles.filter((vehicle) => vehicle.status === 'Publicado').length
+  const ready = stats.ready ?? vehicles.filter((vehicle) => vehicle.status === 'Pronto').length
+  const attention =
+    stats.attention ?? vehicles.filter((vehicle) => vehicle.status === 'Atenção').length
+  const draft = Math.max(0, total - published - ready - attention)
   const publishedPercent = total > 0 ? Math.round((published / total) * 100) : 0
+  const onlineProfiles = autoProfiles ? autoProfiles.filter((p) => p.online).length : null
+  const totalProfiles = autoProfiles ? autoProfiles.length : null
+  const executingProfiles = autoProfiles
+    ? autoProfiles.filter((p) => p.currentJob?.status === 'filling').length
+    : 0
+  const pendingJobs = pubStats ? Number(pubStats.pending ?? 0) : null
+  const completedJobs = pubStats ? Number(pubStats.completed ?? 0) : null
+  const scheduledJobs = pubStats ? Number(pubStats.scheduled ?? 0) : null
+  const errorJobs = pubStats ? Number(pubStats.errors ?? 0) : null
+
   return (
-    <section className="content">
+    <section className="content overview-page">
       <div className="title-row">
         <div>
           <span className="page-kicker">PAINEL OPERACIONAL</span>
           <h1>Visão geral</h1>
-          <p>Acompanhe o estoque e mantenha a equipe em movimento.</p>
+          <p>Resumo executivo do estoque, fila de publicações e saúde operacional.</p>
         </div>
-        <button className="primary" onClick={() => navigate('Publicações')}>
-          <Send size={18} />
-          Abrir fila
-        </button>
+        <div className="title-actions">
+          <button className="secondary" type="button" onClick={() => navigate('Veículos')}>
+            <Car size={16} />
+            Estoque
+          </button>
+          <button className="primary" type="button" onClick={() => navigate('Publicações')}>
+            <Send size={16} />
+            Abrir fila
+          </button>
+        </div>
       </div>
       {overviewError && (
         <p className="overview-priority-error" role="status">
@@ -374,60 +402,139 @@ export function OverviewView({
             <strong>{publishedPercent}%</strong>
             <span>do estoque publicado</span>
           </div>
-          <div
-            className="overview-progress-track"
-            role="progressbar"
-            aria-label="Porcentagem do estoque publicado"
-            aria-valuenow={publishedPercent}
-            aria-valuemin={0}
-            aria-valuemax={100}
-          >
-            <span style={{ width: `${publishedPercent}%` }} />
+          {total > 0 ? (
+            <>
+              <div
+                className="overview-dist-bar"
+                role="progressbar"
+                aria-label="Distribuição do estoque por situação"
+                aria-valuenow={publishedPercent}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                {published > 0 && (
+                  <span
+                    className="overview-dist-seg--pub"
+                    style={{ width: `${(published / total) * 100}%` }}
+                  />
+                )}
+                {ready > 0 && (
+                  <span
+                    className="overview-dist-seg--ready"
+                    style={{ width: `${(ready / total) * 100}%` }}
+                  />
+                )}
+                {draft > 0 && (
+                  <span
+                    className="overview-dist-seg--draft"
+                    style={{ width: `${(draft / total) * 100}%` }}
+                  />
+                )}
+                {attention > 0 && (
+                  <span
+                    className="overview-dist-seg--att"
+                    style={{ width: `${(attention / total) * 100}%` }}
+                  />
+                )}
+              </div>
+              <div className="overview-dist-legend">
+                <span>
+                  <i className="overview-dist-seg--pub" /> Publicados: {published}
+                </span>
+                <span>
+                  <i className="overview-dist-seg--ready" /> Prontos: {ready}
+                </span>
+                <span>
+                  <i className="overview-dist-seg--draft" /> Rascunhos: {draft}
+                </span>
+                <span>
+                  <i className="overview-dist-seg--att" /> Atenção: {attention}
+                </span>
+              </div>
+            </>
+          ) : (
+            <div className="overview-progress-track">
+              <span style={{ width: '0%' }} />
+            </div>
+          )}
+        </div>
+        <div className="overview-automation-box">
+          <div className="overview-automation-box__head">
+            <span className="overview-automation-box__title">Situação da automação</span>
+            <StatusBadge
+              tone={
+                onlineProfiles === null
+                  ? 'neutral'
+                  : onlineProfiles > 0
+                    ? 'ok'
+                    : totalProfiles && totalProfiles > 0
+                      ? 'warning'
+                      : 'neutral'
+              }
+            >
+              {onlineProfiles === null
+                ? 'Consultando'
+                : `${onlineProfiles}/${totalProfiles} online`}
+            </StatusBadge>
           </div>
+          <p>
+            {pubStats
+              ? `${pendingJobs} na fila · ${executingProfiles} em execução · ${completedJobs} concluídas`
+              : 'Acompanhamento de fila e executores em tempo real.'}
+          </p>
         </div>
       </div>
-      <div className="stats overview-stats">
-        <article>
-          <span className="stat-icon blue">
-            <Car />
-          </span>
-          <div>
-            <small>Estoque ativo</small>
-            <strong>{stats.total ?? vehicles.length}</strong>
-            <em>veículos</em>
-          </div>
-        </article>
-        <article>
-          <span className="stat-icon green">
-            <Check />
-          </span>
-          <div>
-            <small>Publicados</small>
-            <strong>{stats.published || 0}</strong>
-            <em>anúncios ativos</em>
-          </div>
-        </article>
-        <article>
-          <span className="stat-icon amber">
-            <Clock3 />
-          </span>
-          <div>
-            <small>Prontos para fila</small>
-            <strong>{stats.ready || 0}</strong>
-            <em>aguardando ação</em>
-          </div>
-        </article>
-        <article>
-          <span className="stat-icon red">
-            <CircleAlert />
-          </span>
-          <div>
-            <small>Pendências</small>
-            <strong>{stats.attention || 0}</strong>
-            <em>requer revisão</em>
-          </div>
-        </article>
-      </div>
+
+      <KpiGrid columns={6} ariaLabel="Indicadores principais">
+        <KpiCard
+          label="Estoque ativo"
+          value={total}
+          sub="veículos cadastrados"
+          icon={<Car size={15} />}
+          onClick={() => navigate('Veículos')}
+        />
+        <KpiCard
+          label="Aptos à fila"
+          value={ready}
+          sub="prontos para publicar"
+          tone={ready > 0 ? 'info' : 'neutral'}
+          icon={<Clock3 size={15} />}
+          onClick={() => navigate('Veículos')}
+        />
+        <KpiCard
+          label="Publicados"
+          value={published}
+          sub={`${completedJobs ?? published} concluídas`}
+          tone={published > 0 ? 'ok' : 'neutral'}
+          icon={<Check size={15} />}
+          onClick={() => navigate('Publicações')}
+        />
+        <KpiCard
+          label="Na fila"
+          value={pendingJobs !== null ? pendingJobs : '—'}
+          sub={scheduledJobs !== null ? `${scheduledJobs} agendadas` : 'consultando'}
+          tone={pendingJobs && pendingJobs > 0 ? 'info' : 'neutral'}
+          icon={<Send size={15} />}
+          onClick={() => navigate('Publicações')}
+        />
+        <KpiCard
+          label="Perfis online"
+          value={onlineProfiles !== null ? `${onlineProfiles}/${totalProfiles}` : '—'}
+          sub={executingProfiles > 0 ? `${executingProfiles} em execução` : 'com sinal recente'}
+          tone={onlineProfiles && onlineProfiles > 0 ? 'ok' : 'neutral'}
+          icon={<Wifi size={15} />}
+          onClick={() => navigate(canManage ? 'Saúde e autonomia' : 'Equipe e contas')}
+        />
+        <KpiCard
+          label="Pendências"
+          value={attention + (errorJobs ?? 0)}
+          sub={`${attention} estoque · ${errorJobs ?? 0} erros`}
+          tone={attention + (errorJobs ?? 0) > 0 ? 'danger' : 'ok'}
+          icon={<CircleAlert size={15} />}
+          onClick={() => navigate(attention > 0 ? 'Veículos' : 'Publicações')}
+        />
+      </KpiGrid>
+
       <OverviewPriorities
         api={api}
         vehicles={vehicles}
@@ -442,6 +549,7 @@ export function OverviewView({
           })
         }}
       />
+
       <div className="overview-grid">
         <article className="module-card">
           <div className="module-head">
@@ -449,65 +557,109 @@ export function OverviewView({
               <h2>Estoque recente</h2>
               <span>Últimos veículos atualizados</span>
             </div>
-            <button onClick={() => navigate('Veículos')}>Ver todos</button>
+            <button type="button" onClick={() => navigate('Veículos')}>
+              Ver todos
+            </button>
           </div>
-          <div className="compact-list">
-            {vehicles.slice(0, 4).map((v) => (
-              <div key={v.id}>
-                <span className="mini-car">
-                  <Car />
-                </span>
-                <div>
-                  <strong>
-                    {v.year} {v.make} {v.model}
-                  </strong>
-                  <small>
-                    {money.format(v.price)} · {v.seller}
-                  </small>
-                </div>
-                <span
-                  className={`simple-status ${v.status
-                    .toLowerCase()
-                    .normalize('NFD')
-                    .replace(/[\u0300-\u036f]/g, '')}`}
-                >
-                  {v.status}
-                </span>
-              </div>
-            ))}
-          </div>
+          {vehicles.length > 0 ? (
+            <div className="overview-recent-table-wrap">
+              <table className="overview-recent-table" aria-label="Estoque recente">
+                <thead>
+                  <tr>
+                    <th>Veículo</th>
+                    <th>Preço</th>
+                    <th>Responsável</th>
+                    <th>Situação</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {vehicles.slice(0, 5).map((v) => (
+                    <tr key={v.id}>
+                      <td>
+                        <div className="overview-recent-vehicle">
+                          <span className="overview-recent-thumb">
+                            {v.thumbnailUrl ? (
+                              <img src={v.thumbnailUrl} alt="" />
+                            ) : (
+                              <Car size={15} aria-hidden="true" />
+                            )}
+                          </span>
+                          <div>
+                            <strong>
+                              {v.year} {v.make} {v.model}
+                            </strong>
+                            <small>{v.km.toLocaleString('pt-BR')} km</small>
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <strong>{money.format(v.price)}</strong>
+                      </td>
+                      <td>{v.seller}</td>
+                      <td>
+                        <span
+                          className={`simple-status ${v.status
+                            .toLowerCase()
+                            .normalize('NFD')
+                            .replace(/[\u0300-\u036f]/g, '')}`}
+                        >
+                          {v.status}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+              Nenhum veículo cadastrado ainda.
+            </p>
+          )}
         </article>
         <article className="module-card quick-card">
           <div className="module-head">
             <div>
               <h2>Ações rápidas</h2>
-              <span>Atalhos da operação</span>
+              <span>Atalhos diretos</span>
             </div>
           </div>
-          <button onClick={() => navigate('Veículos')}>
-            <Car />
-            <div>
-              <strong>Gerenciar estoque</strong>
-              <small>Cadastre e revise veículos</small>
-            </div>
-            <ExternalLink />
-          </button>
-          <button onClick={() => navigate('Publicações')}>
-            <Send />
-            <div>
-              <strong>Preparar publicações</strong>
-              <small>Distribua veículos por perfil</small>
-            </div>
-            <ExternalLink />
-          </button>
-          <button onClick={() => navigate('Equipe e contas')}>
-            <Users />
-            <div>
-              <strong>Equipe e contas</strong>
-              <small>Gerencie acessos e perfis</small>
-            </div>
-            <ExternalLink />
-          </button>
+          <div className="overview-quick-grid">
+            <button type="button" onClick={() => navigate('Veículos')}>
+              <Car size={17} />
+              <div>
+                <strong>Gerenciar estoque</strong>
+                <small>Cadastrar, importar e revisar fotos</small>
+              </div>
+              <ExternalLink size={14} />
+            </button>
+            <button type="button" onClick={() => navigate('Publicações')}>
+              <Send size={17} />
+              <div>
+                <strong>Fila de publicações</strong>
+                <small>Agendar e acompanhar resultados</small>
+              </div>
+              <ExternalLink size={14} />
+            </button>
+            <button type="button" onClick={() => navigate('Central de IA')}>
+              <Bot size={17} />
+              <div>
+                <strong>Central de IA</strong>
+                <small>Piloto, descrições e diagnóstico</small>
+              </div>
+              <ExternalLink size={14} />
+            </button>
+            {canManage && (
+              <button type="button" onClick={() => navigate('Saúde e autonomia')}>
+                <ShieldCheck size={17} />
+                <div>
+                  <strong>Saúde e autonomia</strong>
+                  <small>Políticas centrais e perfis executores</small>
+                </div>
+                <ExternalLink size={14} />
+              </button>
+            )}
+          </div>
         </article>
       </div>
       <details
@@ -985,10 +1137,11 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
   const selectedErrorIds = filteredJobs
     .filter((job) => job.status === 'error' && selected.has(job.id))
     .map((job) => job.id)
-  const pending = publicationStats.pending ?? 0,
-    completed = publicationStats.completed ?? 0,
-    errors = publicationStats.errors ?? 0
-  const scheduledCount = publicationStats.scheduled
+  const pending = Number(publicationStats.pending ?? 0),
+    completed = Number(publicationStats.completed ?? 0),
+    errors = Number(publicationStats.errors ?? 0),
+    scheduledCount = Number(publicationStats.scheduled ?? 0),
+    extensionAvailable = Number(publicationStats.extensionAvailable ?? 0)
   const eligibleReassignAccounts = reassignIds
     ? accounts.filter(
         (account) =>
@@ -1028,103 +1181,150 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
     const date = value ? new Date(value) : new Date(clock + 60000)
     return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
   }
+  const reviewProfilesCount = profiles.filter(
+    (profile) => profile.currentJob?.status === 'awaiting_confirmation',
+  ).length
+  const executingProfilesCount = profiles.filter(
+    (profile) => profile.currentJob?.status === 'filling',
+  ).length
   return (
     <section className="content publications-page">
       <div className="title-row">
         <div>
           <span className="page-kicker">OPERAÇÃO E ACOMPANHAMENTO</span>
           <h1>Publicações</h1>
-          <p>Controle a fila, acompanhe os perfis Brave e revise cada resultado.</p>
+          <p>Gerencie a fila, acompanhe os perfis Brave e revise cada execução.</p>
         </div>
-        <div className="action-with-help">
-          <button className="primary" onClick={() => setOpen(true)}>
-            <Plus size={18} />
-            Adicionar à fila
+        <div className="title-actions">
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => void load()}
+            aria-label="Atualizar dados das publicações"
+          >
+            <RotateCcw size={15} />
+            Atualizar
           </button>
-          <HelpTip
-            text="A fila distribui um veículo para um perfil local do Brave e respeita o fluxo definido em Configurações."
-            placement="bottom"
-          />
+          <div className="action-with-help">
+            <button className="primary" type="button" onClick={() => setOpen(true)}>
+              <Plus size={17} />
+              Adicionar à fila
+            </button>
+            <HelpTip
+              text="A fila distribui um veículo para um perfil local do Brave e respeita o fluxo definido em Configurações."
+              placement="bottom"
+            />
+          </div>
         </div>
       </div>
       {message && (
         <div className="inline-message">
           {message}
-          <button onClick={() => setMessage('')}>
+          <button type="button" aria-label="Fechar aviso" onClick={() => setMessage('')}>
             <X />
           </button>
         </div>
       )}
-      <div className="stats">
-        <article>
-          <span className="stat-icon amber">
-            <Clock3 />
-          </span>
-          <div>
-            <small>Pendentes</small>
-            <strong>{pending}</strong>
-            <em>na fila</em>
-          </div>
-        </article>
-        <article>
-          <span className="stat-icon green">
-            <Check />
-          </span>
-          <div>
-            <small>Concluídas</small>
-            <strong>{completed}</strong>
-            <em>confirmadas</em>
-          </div>
-        </article>
-        <article>
-          <span className="stat-icon red">
-            <CircleAlert />
-          </span>
-          <div>
-            <small>Com erro</small>
-            <strong>{errors}</strong>
-            <em>requer atenção</em>
-          </div>
-        </article>
-        <article>
-          <span className="stat-icon blue">
-            <Laptop />
-          </span>
-          <div>
-            <small>Perfis locais</small>
-            <strong>{accounts.length}</strong>
-            <em>associados</em>
-          </div>
-        </article>
-      </div>
-      <ListingExpiryPanel
-        api={api}
-        refreshVersion={refreshVersion}
-        onChanged={async () => {
-          await load()
-          await reload()
-        }}
-      />
+      <KpiGrid columns={6} ariaLabel="Indicadores de publicações">
+        <KpiCard
+          label="Na fila"
+          value={pending}
+          sub={`${extensionAvailable} elegíveis p/ despacho`}
+          tone={pending > 0 ? 'info' : 'neutral'}
+          icon={<Clock3 size={15} />}
+          onClick={() => {
+            setView('queue')
+            setQueueStatus('pending')
+            setQueuePage(1)
+            setSelected(new Set())
+          }}
+        />
+        <KpiCard
+          label="Agendadas"
+          value={scheduledCount}
+          sub="aguardando horário"
+          icon={<CalendarClock size={15} />}
+          onClick={() => {
+            setView('queue')
+            setQueueSituation('scheduled')
+            setQueuePage(1)
+            setSelected(new Set())
+          }}
+        />
+        <KpiCard
+          label="Em execução"
+          value={executingProfilesCount}
+          sub={`${onlineProfiles}/${profiles.length} perfis online`}
+          tone={executingProfilesCount > 0 ? 'info' : 'neutral'}
+          icon={<Activity size={15} />}
+          onClick={() => setView('central')}
+        />
+        <KpiCard
+          label="Em revisão"
+          value={reviewProfilesCount}
+          sub="aguardando confirmação"
+          tone={reviewProfilesCount > 0 ? 'warning' : 'neutral'}
+          icon={<Eye size={15} />}
+          onClick={() => {
+            setView('queue')
+            setQueueStatus('awaiting_confirmation')
+            setQueuePage(1)
+            setSelected(new Set())
+          }}
+        />
+        <KpiCard
+          label="Concluídas"
+          value={completed}
+          sub="confirmadas"
+          tone={completed > 0 ? 'ok' : 'neutral'}
+          icon={<Check size={15} />}
+          onClick={() => {
+            setView('queue')
+            setQueueStatus('completed')
+            setQueuePage(1)
+            setSelected(new Set())
+          }}
+        />
+        <KpiCard
+          label="Com erro"
+          value={errors}
+          sub={errors > 0 ? 'requer atenção' : 'sem falhas abertas'}
+          tone={errors > 0 ? 'danger' : 'ok'}
+          icon={<CircleAlert size={15} />}
+          onClick={() => {
+            setView('queue')
+            setQueueStatus('error')
+            setQueuePage(1)
+            setSelected(new Set())
+          }}
+        />
+      </KpiGrid>
+
       <section className="publication-workflow" aria-label="Organização das publicações">
-        <div className="publication-workflow-heading">
-          <div>
-            <h2>Operação de publicações</h2>
-            <p>Acompanhe a execução ou filtre os trabalhos que precisam de ação.</p>
-          </div>
-          <div className="publication-workflow-status">
-            <span className={onlineProfiles > 0 ? 'online' : 'offline'} />
-            {onlineProfiles} de {profiles.length} perfis online
-          </div>
+        <div
+          className="publication-view-tabs"
+          role="group"
+          aria-label="Modo de visualização das publicações"
+        >
+          <button
+            type="button"
+            className={view === 'central' ? 'active' : ''}
+            aria-pressed={view === 'central'}
+            onClick={() => setView('central')}
+          >
+            <Activity size={15} />
+            Central de automação
+          </button>
+          <button
+            type="button"
+            className={view === 'queue' ? 'active' : ''}
+            aria-pressed={view === 'queue'}
+            onClick={() => setView('queue')}
+          >
+            <ListChecks size={15} />
+            Fila e histórico
+          </button>
         </div>
-        {profiles.length === 0 && (
-          <div className="publication-setup-note" role="status">
-            <CircleAlert size={18} />
-            <span>
-              Nenhum perfil local do Brave associado. Cadastre um em Equipe e contas antes de
-              publicar.
-            </span>
-          </div>
-        )}
         <div className="publication-quick-filters" aria-label="Acessos rápidos à fila">
           <button
             type="button"
@@ -1135,7 +1335,18 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
               setSelected(new Set())
             }}
           >
-            <Clock3 size={16} /> Ver pendentes <strong>{pending}</strong>
+            <Clock3 size={15} /> Ver pendentes <strong>{pending}</strong>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setView('queue')
+              setQueueStatus('awaiting_confirmation')
+              setQueuePage(1)
+              setSelected(new Set())
+            }}
+          >
+            <Eye size={15} /> Em revisão <strong>{reviewProfilesCount}</strong>
           </button>
           <button
             type="button"
@@ -1146,7 +1357,7 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
               setSelected(new Set())
             }}
           >
-            <CircleAlert size={16} /> Revisar erros <strong>{errors}</strong>
+            <CircleAlert size={15} /> Revisar erros <strong>{errors}</strong>
           </button>
           <button
             type="button"
@@ -1157,43 +1368,23 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
               setSelected(new Set())
             }}
           >
-            <ListChecks size={16} /> Todos os trabalhos
+            <ListChecks size={15} /> Todos os trabalhos
           </button>
         </div>
+        <div className="publication-workflow-status">
+          <span className={onlineProfiles > 0 ? 'online' : 'offline'} />
+          {onlineProfiles} de {profiles.length} perfis online
+        </div>
       </section>
-      <div
-        className="publication-view-tabs"
-        role="group"
-        aria-label="Modo de visualização das publicações"
-      >
-        <button
-          type="button"
-          className={view === 'central' ? 'active' : ''}
-          aria-pressed={view === 'central'}
-          onClick={() => setView('central')}
-        >
-          <Activity />
-          Central de automação
-        </button>
-        <button
-          type="button"
-          className={view === 'queue' ? 'active' : ''}
-          aria-pressed={view === 'queue'}
-          onClick={() => setView('queue')}
-        >
-          <ListChecks />
-          Fila e histórico
-        </button>
-        <button
-          type="button"
-          className="refresh-view"
-          onClick={() => void load()}
-          aria-label="Atualizar dados das publicações"
-        >
-          <RotateCcw />
-          Atualizar
-        </button>
-      </div>
+      {profiles.length === 0 && (
+        <div className="publication-setup-note" role="status">
+          <CircleAlert size={18} />
+          <span>
+            Nenhum perfil local do Brave associado. Cadastre um em Equipe e contas antes de
+            publicar.
+          </span>
+        </div>
+      )}
       {view === 'central' ? (
         <div className="automation-center">
           <div className="automation-summary">
@@ -1454,7 +1645,7 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
                 ? 'Atualizando...'
                 : `Exibindo ${filteredJobs.length} de ${queuePagination.totalItems} registros`}
             </span>
-            <small>{publicationStats.extensionAvailable} disponíveis na extensão</small>
+            <small>{extensionAvailable} disponíveis na extensão</small>
             <small>
               {scheduledCount} agendado{scheduledCount === 1 ? '' : 's'}
             </small>
@@ -1798,6 +1989,14 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
           </div>
         </div>
       )}
+      <ListingExpiryPanel
+        api={api}
+        refreshVersion={refreshVersion}
+        onChanged={async () => {
+          await load()
+          await reload()
+        }}
+      />
       {open && (
         <div className="overlay" onMouseDown={() => setOpen(false)}>
           <aside className="drawer" onMouseDown={(e) => e.stopPropagation()}>
@@ -3771,30 +3970,29 @@ export function SettingsView({
           </button>
         </div>
       )}
-      <div className="settings-section-header">
-        <div>
-          <strong>Organize as configurações por assunto</strong>
-          <p>
-            Use a navegação abaixo para localizar cada opção. As alterações só serão aplicadas
-            quando você salvar.
-          </p>
+      <div className="settings-nav-sticky">
+        <div className="settings-section-header">
+          <div>
+            <strong>Categorias de configuração</strong>
+            <p>As alterações de todas as seções são aplicadas juntas ao salvar.</p>
+          </div>
+          <span>{groups.filter((group) => group.active).length} grupos ativos</span>
         </div>
-        <span>{groups.filter((group) => group.active).length} grupos ativos</span>
+        <nav className="settings-section-nav" aria-label="Seções de configurações">
+          {settingsSections.map((section) => (
+            <button
+              key={section.id}
+              type="button"
+              className={settingsSection === section.id ? 'active' : ''}
+              aria-label={`Ir para ${section.label}`}
+              onClick={() => jumpToSection(section.id)}
+            >
+              <strong>{section.label}</strong>
+              <small>{section.detail}</small>
+            </button>
+          ))}
+        </nav>
       </div>
-      <nav className="settings-section-nav" aria-label="Seções de configurações">
-        {settingsSections.map((section) => (
-          <button
-            key={section.id}
-            type="button"
-            className={settingsSection === section.id ? 'active' : ''}
-            aria-label={`Ir para ${section.label}`}
-            onClick={() => jumpToSection(section.id)}
-          >
-            <strong>{section.label}</strong>
-            <small>{section.detail}</small>
-          </button>
-        ))}
-      </nav>
       <form onSubmit={save}>
         <article id="settings-company" className="settings-card">
           <div className="settings-icon">
@@ -3825,7 +4023,12 @@ export function SettingsView({
           </div>
           <div className="settings-content">
             <h2>Fluxo do Marketplace</h2>
-            <p>Escolha exatamente até onde a extensão deve conduzir cada anúncio.</p>
+            <p>Escolha até onde a extensão conduz cada anúncio e gerencie os grupos.</p>
+            <div className="settings-autonomy-note">
+              <strong>Orquestração central:</strong> modos global/por perfil e pausas centrais ficam
+              em <em>Saúde e autonomia</em>. As opções abaixo definem o comportamento padrão dos
+              anúncios e do agendador de estoque.
+            </div>
             <div className="automation-options">
               <label className="toggle-label">
                 <span>
@@ -4171,7 +4374,7 @@ export function SettingsView({
               </FieldLabel>
               <textarea
                 name="descriptionTemplate"
-                rows={4}
+                rows={2}
                 defaultValue={data.settings.descriptionTemplate}
               />
               <small>Variáveis disponíveis: {'{ano} {marca} {modelo} {versao} {km}'}</small>
@@ -4185,10 +4388,9 @@ export function SettingsView({
           <div className="settings-content">
             <h2>Inteligência Artificial & Chaves de API</h2>
             <p>
-              Configure suas chaves da API Gemini, OpenAI ou DeepSeek para potencializar o gerador
-              de descrições e o leitor de anúncios.
+              Provedor prioritário e chaves de API para geração de descrições e leitura de anúncios.
             </p>
-            <div className="settings-fields">
+            <div className="settings-fields settings-ai-grid">
               <label>
                 <FieldLabel help="Selecione qual provedor de IA terá prioridade nas operações da plataforma.">
                   Provedor Preferencial
@@ -4204,15 +4406,14 @@ export function SettingsView({
                   <option value="deepseek">DeepSeek (Flash)</option>
                   <option value="procedural">Offline / Procedural (Sem API externa)</option>
                 </select>
+                <small>Usado como padrão na Central de IA e no agendador de estoque.</small>
               </label>
-            </div>
 
-            <div className="settings-fields" style={{ marginTop: 12 }}>
               <label>
                 <FieldLabel help="Chave de API do Google AI Studio. Gratuita e com alta velocidade para o modelo gemini-2.5-flash.">
                   Google Gemini API Key
                 </FieldLabel>
-                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                <div className="settings-key-row">
                   <input
                     name="geminiApiKey"
                     type="password"
@@ -4223,10 +4424,9 @@ export function SettingsView({
                     }}
                     placeholder={
                       geminiKeyConfigured
-                        ? 'Chave salva — digite apenas para substituir'
+                        ? 'Chave salva — digite para substituir'
                         : 'Cole a chave Gemini'
                     }
-                    style={{ flex: 1 }}
                   />
                   <button
                     type="button"
@@ -4235,21 +4435,20 @@ export function SettingsView({
                     disabled={testingKey === 'gemini'}
                   >
                     <Sparkles size={14} />
-                    {testingKey === 'gemini' ? 'Testando...' : 'Testar Gemini'}
+                    {testingKey === 'gemini' ? 'Testando...' : 'Testar'}
                   </button>
                 </div>
-                <small style={{ display: 'block', marginTop: 4, color: '#6b7c77' }}>
+                <small className="settings-key-meta">
                   {geminiKeyConfigured
                     ? 'Configurada (' +
-                      (geminiKeySource === 'database' ? 'banco local' : 'variável de ambiente') +
-                      '). Não é necessário preencher novamente.'
-                    : 'Ainda não configurada.'}{' '}
-                  Obtenha em{' '}
+                      (geminiKeySource === 'database' ? 'banco local' : 'ambiente') +
+                      ').'
+                    : 'Não configurada.'}{' '}
                   <a
                     href="https://aistudio.google.com/"
                     target="_blank"
                     rel="noreferrer"
-                    style={{ color: '#059669', textDecoration: 'underline' }}
+                    className="settings-key-link"
                   >
                     Google AI Studio
                   </a>
@@ -4257,7 +4456,7 @@ export function SettingsView({
                 {geminiKeySource === 'database' && (
                   <button
                     type="button"
-                    className="secondary"
+                    className="secondary settings-key-remove"
                     onClick={() => {
                       if (
                         window.confirm(
@@ -4278,7 +4477,7 @@ export function SettingsView({
                 <FieldLabel help="Opcional. Chave de API da OpenAI (compatível com modelos GPT-4o-mini).">
                   OpenAI API Key (Opcional)
                 </FieldLabel>
-                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                <div className="settings-key-row">
                   <input
                     name="openaiApiKey"
                     type="password"
@@ -4289,10 +4488,9 @@ export function SettingsView({
                     }}
                     placeholder={
                       openaiKeyConfigured
-                        ? 'Chave salva — digite apenas para substituir'
+                        ? 'Chave salva — digite para substituir'
                         : 'Cole a chave OpenAI'
                     }
-                    style={{ flex: 1 }}
                   />
                   <button
                     type="button"
@@ -4301,21 +4499,20 @@ export function SettingsView({
                     disabled={testingKey === 'openai'}
                   >
                     <Sparkles size={14} />
-                    {testingKey === 'openai' ? 'Testando...' : 'Testar OpenAI'}
+                    {testingKey === 'openai' ? 'Testando...' : 'Testar'}
                   </button>
                 </div>
-                <small style={{ display: 'block', marginTop: 4, color: '#6b7c77' }}>
+                <small className="settings-key-meta">
                   {openaiKeyConfigured
                     ? 'Configurada (' +
-                      (openaiKeySource === 'database' ? 'banco local' : 'variável de ambiente') +
-                      '). Não é necessário preencher novamente.'
-                    : 'Ainda não configurada.'}{' '}
-                  Obtenha em{' '}
+                      (openaiKeySource === 'database' ? 'banco local' : 'ambiente') +
+                      ').'
+                    : 'Não configurada.'}{' '}
                   <a
                     href="https://platform.openai.com/api-keys"
                     target="_blank"
                     rel="noreferrer"
-                    style={{ color: '#059669', textDecoration: 'underline' }}
+                    className="settings-key-link"
                   >
                     platform.openai.com
                   </a>
@@ -4323,7 +4520,7 @@ export function SettingsView({
                 {openaiKeySource === 'database' && (
                   <button
                     type="button"
-                    className="secondary"
+                    className="secondary settings-key-remove"
                     onClick={() => {
                       if (
                         window.confirm(
@@ -4339,11 +4536,12 @@ export function SettingsView({
                   </button>
                 )}
               </label>
+
               <label>
                 <FieldLabel help="Chave DeepSeek armazenada no cofre local. O teste faz uma chamada curta e pode consumir créditos.">
                   DeepSeek API Key
                 </FieldLabel>
-                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                <div className="settings-key-row">
                   <input
                     name="deepseekApiKey"
                     type="password"
@@ -4355,10 +4553,9 @@ export function SettingsView({
                     }}
                     placeholder={
                       deepseekKeyConfigured
-                        ? 'Chave salva — digite apenas para substituir'
+                        ? 'Chave salva — digite para substituir'
                         : 'Cole a chave DeepSeek'
                     }
-                    style={{ flex: 1 }}
                   />
                   <button
                     type="button"
@@ -4367,24 +4564,29 @@ export function SettingsView({
                     onClick={() => void testKey('deepseek')}
                   >
                     <Sparkles size={14} />
-                    {testingKey === 'deepseek' ? 'Testando...' : 'Testar DeepSeek'}
+                    {testingKey === 'deepseek' ? 'Testando...' : 'Testar'}
                   </button>
                 </div>
-                <small>
+                <small className="settings-key-meta">
                   {deepseekKeyConfigured
                     ? 'Configurada (' +
                       (deepseekKeySource === 'database' ? 'banco local' : 'ambiente') +
                       ').'
-                    : 'Ainda não configurada.'}{' '}
-                  Modelo: deepseek-flash.{' '}
+                    : 'Não configurada.'}{' '}
+                  Modelo: deepseek-flash ·{' '}
+                  <a
+                    href="https://platform.deepseek.com/api_keys"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="settings-key-link"
+                  >
+                    Obter chave
+                  </a>
                 </small>
-                <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noreferrer">
-                  Obter chave
-                </a>
                 {deepseekKeySource === 'database' && (
                   <button
                     type="button"
-                    className="secondary"
+                    className="secondary settings-key-remove"
                     onClick={() => {
                       if (
                         window.confirm(
@@ -4404,15 +4606,7 @@ export function SettingsView({
 
             {testKeyStatus && (
               <div
-                style={{
-                  marginTop: 10,
-                  padding: '8px 12px',
-                  borderRadius: 6,
-                  fontSize: 12,
-                  background: testKeyStatus.startsWith('✓') ? '#f0fdf4' : '#fef2f2',
-                  color: testKeyStatus.startsWith('✓') ? '#166534' : '#991b1b',
-                  border: '1px solid currentColor',
-                }}
+                className={`settings-key-status ${testKeyStatus.startsWith('✓') ? 'is-ok' : 'is-error'}`}
               >
                 {testKeyStatus}
               </div>
@@ -4546,7 +4740,7 @@ export function SettingsView({
                 </div>
               ))}
             </div>
-            <div style={{ marginTop: 14, display: 'flex', gap: 10, alignItems: 'center' }}>
+            <div className="settings-alert-test-row">
               <button
                 type="button"
                 className="secondary"
@@ -4559,77 +4753,101 @@ export function SettingsView({
                 <Bell size={15} />
                 {testingAlert ? 'Enviando teste...' : 'Testar envio de alerta'}
               </button>
-              <small style={{ color: '#81908c' }}>
+              <small className="settings-key-meta">
                 {!(alertTelegramConfigured && alertChatConfigured) && !alertWebhookConfigured
                   ? 'Salve as integrações para habilitar o teste'
                   : 'Testa somente os valores salvos (não as edições pendentes)'}
               </small>
             </div>
-            <TelegramMonitorSettings api={api} />
-            <CommanderSettingsPanel api={api} />
-          </div>
-        </article>
-        <article id="settings-appearance" className="settings-card">
-          <div className="settings-icon">
-            <Palette />
-          </div>
-          <div className="settings-content">
-            <h2>Aparência</h2>
-            <p>O tema é salvo somente neste navegador.</p>
-            <div className="theme-options">
-              <button
-                type="button"
-                className={theme === 'light' ? 'selected' : ''}
-                aria-pressed={theme === 'light'}
-                onClick={() => onThemeChange('light')}
-              >
-                <span>
-                  <Sun />
-                </span>
+            <details className="settings-subpanel">
+              <summary>
                 <div>
-                  <strong>Tema claro</strong>
-                  <small>Maior luminosidade</small>
+                  <strong>Notificações operacionais no Telegram</strong>
+                  <small>Categorias periódicas e resumo diário às 21h30</small>
                 </div>
-                <Check />
-              </button>
-              <button
-                type="button"
-                className={theme === 'dark' ? 'selected' : ''}
-                aria-pressed={theme === 'dark'}
-                onClick={() => onThemeChange('dark')}
-              >
-                <span>
-                  <Moon />
-                </span>
+                <span className="settings-subpanel-badge">Expandir</span>
+              </summary>
+              <div className="settings-subpanel-body">
+                <TelegramMonitorSettings api={api} />
+              </div>
+            </details>
+            <details className="settings-subpanel">
+              <summary>
                 <div>
-                  <strong>Tema escuro</strong>
-                  <small>Conforto em ambientes escuros</small>
+                  <strong>AI Commander (Telegram + DeepSeek)</strong>
+                  <small>Receptor de consultas somente leitura, permissões e diagnóstico</small>
                 </div>
+                <span className="settings-subpanel-badge">Expandir</span>
+              </summary>
+              <div className="settings-subpanel-body">
+                <CommanderSettingsPanel api={api} />
+              </div>
+            </details>
+          </div>
+        </article>
+        <div className="settings-pair-grid">
+          <article id="settings-appearance" className="settings-card">
+            <div className="settings-icon">
+              <Palette />
+            </div>
+            <div className="settings-content">
+              <h2>Aparência</h2>
+              <p>O tema é salvo somente neste navegador.</p>
+              <div className="theme-options">
+                <button
+                  type="button"
+                  className={theme === 'light' ? 'selected' : ''}
+                  aria-pressed={theme === 'light'}
+                  onClick={() => onThemeChange('light')}
+                >
+                  <span>
+                    <Sun />
+                  </span>
+                  <div>
+                    <strong>Tema claro</strong>
+                    <small>Maior luminosidade</small>
+                  </div>
+                  <Check />
+                </button>
+                <button
+                  type="button"
+                  className={theme === 'dark' ? 'selected' : ''}
+                  aria-pressed={theme === 'dark'}
+                  onClick={() => onThemeChange('dark')}
+                >
+                  <span>
+                    <Moon />
+                  </span>
+                  <div>
+                    <strong>Tema escuro</strong>
+                    <small>Conforto em ambientes escuros</small>
+                  </div>
+                  <Check />
+                </button>
+              </div>
+            </div>
+          </article>
+          <article id="settings-security" className="settings-card security-settings">
+            <div className="settings-icon">
+              <ShieldCheck />
+            </div>
+            <div className="settings-content">
+              <h2>Segurança das contas</h2>
+              <p>
+                Credenciais do Facebook não são aceitas nem armazenadas. Cada sessão permanece no
+                perfil local do Brave utilizado pelo vendedor.
+              </p>
+              <div className="policy-row">
                 <Check />
-              </button>
+                <span>Cookies e senhas fora do servidor</span>
+              </div>
+              <div className="policy-row">
+                <Check />
+                <span>Interrupção automática quando campos ou grupos falham</span>
+              </div>
             </div>
-          </div>
-        </article>
-        <article id="settings-security" className="settings-card security-settings">
-          <div className="settings-icon">
-            <ShieldCheck />
-          </div>
-          <div className="settings-content">
-            <h2>Segurança das contas</h2>
-            <p>
-              Credenciais do Facebook não são aceitas nem armazenadas. Cada sessão permanece no
-              perfil local do Brave utilizado pelo vendedor.
-            </p>
-            <div className="policy-row">
-              <Check />
-              <span>Cookies e senhas fora do servidor</span>
-            </div>
-            <div className="policy-row">
-              <Check />
-              <span>Interrupção automática quando campos ou grupos falham</span>
-            </div>
-          </div>
-        </article>
+          </article>
+        </div>
         <div className="settings-save">
           <div className="settings-save-copy">
             <strong>Aplicar alterações da organização</strong>

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react'
 import { CommanderQueryCatalog } from './CommanderQueryCatalog'
+import { StatusBadge } from './ui'
 import {
   Sparkles,
   Bot,
@@ -211,6 +212,9 @@ export function AiCenterView({
   const [approvedDescriptionIds, setApprovedDescriptionIds] = useState<number[]>([])
   const [message, setMessage] = useState('')
   const [auditError, setAuditError] = useState(false)
+  const [activeTab, setActiveTab] = useState<
+    'pilot' | 'assistant' | 'parser' | 'descriptions' | 'diagnostics' | 'providers'
+  >('pilot')
 
   const loadAudit = useCallback(async () => {
     try {
@@ -692,413 +696,354 @@ export function AiCenterView({
           </div>
         </div>
       )}
-      <article className="module-card" aria-label="Provedores e histórico da IA">
-        <div className="module-head">
-          <div>
-            <h2>Provedores e histórico da IA</h2>
-            <span>Eventos operacionais, sem armazenar textos completos nem chaves de API.</span>
-          </div>
-          <button className="secondary" type="button" onClick={() => void refreshAiHistory()}>
-            <RotateCcw size={15} /> Atualizar histórico
+      <nav className="ai-hub-tabs" role="tablist" aria-label="Ferramentas da Central de IA">
+        {[
+          { id: 'pilot' as const, label: 'Piloto e automação', icon: Zap },
+          { id: 'assistant' as const, label: 'Assistente de comandos', icon: Bot },
+          { id: 'parser' as const, label: 'Cadastro inteligente', icon: Copy },
+          {
+            id: 'descriptions' as const,
+            label: 'Otimização de descrições',
+            icon: FileText,
+            count: audit?.unoptimizedDescriptions,
+          },
+          {
+            id: 'diagnostics' as const,
+            label: 'Diagnóstico do estoque',
+            icon: Gauge,
+            count: audit?.recommendations.length,
+          },
+          { id: 'providers' as const, label: 'Provedores e histórico', icon: Sparkles },
+        ].map(({ id, label, icon: Icon, count }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === id}
+            className={activeTab === id ? 'active' : ''}
+            onClick={() => setActiveTab(id)}
+          >
+            <Icon size={14} aria-hidden="true" />
+            {label}
+            {typeof count === 'number' && count > 0 && (
+              <span className="ai-hub-tab-count">{count}</span>
+            )}
           </button>
-        </div>
-        <p>
-          Preferência: <strong>{providerStatus?.preference || 'carregando'}</strong>. Gemini:{' '}
-          {providerStatus?.geminiConfigured ? 'configurado' : 'não configurado'}. OpenAI:{' '}
-          {providerStatus?.openaiConfigured ? 'configurada' : 'não configurada'}. DeepSeek:{' '}
-          {providerStatus?.deepseekConfigured ? 'configurado' : 'não configurado'}. Fallback
-          disponível: procedural (offline).
-        </p>
-        <p style={{ fontSize: 13 }}>
-          O provedor configurado pode não ser o utilizado. A geração de descrições identifica o
-          provedor real em cada proposta.
-        </p>
-        <div style={{ maxHeight: 220, overflowY: 'auto' }}>
-          {aiHistory.length ? (
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Horário (UTC)</th>
-                  <th>Operação</th>
-                  <th>Resultado</th>
-                  <th>Provedor</th>
-                  <th>Itens</th>
-                </tr>
-              </thead>
-              <tbody>
-                {aiHistory.slice(0, 20).map((event) => (
-                  <tr key={event.id}>
-                    <td>{event.createdAt}</td>
-                    <td>{event.action}</td>
-                    <td>{event.outcome}</td>
-                    <td>{event.provider || '—'}</td>
-                    <td>{event.items}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <p>Nenhuma operação registrada neste ambiente.</p>
-          )}
-        </div>
-      </article>
-      <CommanderQueryCatalog api={api} />
-      {/* Main Grid: Autopilot + Command Agent */}
-      <div className="ai-two-column-grid">
-        {/* Left Column: Autopilot Console & Quick Actions */}
-        <div className="ai-column">
-          <article className="module-card ai-card">
-            <div className="module-head">
-              <div>
-                <h2>
-                  <Zap size={18} style={{ color: '#10b981', display: 'inline', marginRight: 6 }} />
-                  Piloto automático
-                </h2>
-                <span>Preparação e agendamento conforme suas regras</span>
+        ))}
+      </nav>
+
+      <div className="ai-hub-panel" role="tabpanel">
+        {activeTab === 'pilot' && (
+          <div className="ai-two-column-grid">
+            <article className="module-card ai-card">
+              <div className="module-head">
+                <div>
+                  <h2>
+                    <Zap
+                      size={17}
+                      style={{ color: '#10b981', display: 'inline', marginRight: 6 }}
+                    />
+                    Piloto automático
+                  </h2>
+                  <span>Preparação e agendamento de fila conforme suas regras</span>
+                </div>
               </div>
-            </div>
 
-            <ol className="ai-pipeline-steps">
-              <li>
-                <strong>Preparar textos</strong>
-                <span>Enriquecer as descrições elegíveis conforme as configurações.</span>
-              </li>
-              <li>
-                <strong>Selecionar estoque</strong>
-                <span>Identificar veículos prontos e ainda não programados.</span>
-              </li>
-              <li>
-                <strong>Distribuir perfis</strong>
-                <span>Respeitar os perfis e limites de automação disponíveis.</span>
-              </li>
-              <li>
-                <strong>Agendar publicações</strong>
-                <span>Aplicar as janelas sugeridas sem ignorar confirmações de segurança.</span>
-              </li>
-            </ol>
+              <p className="ai-legacy-note">
+                <strong>Agendamento vs. Autonomia central:</strong> o piloto automático seleciona
+                veículos elegíveis e os agenda na fila. O despacho e o modo operacional de cada
+                perfil (manual, supervisionado ou full) são governados em{' '}
+                <strong>Saúde e autonomia</strong>.
+              </p>
 
-            <div className="ai-actions-bar">
-              <button
-                type="button"
-                className="primary ai-big-btn"
-                onClick={handleRunAutopilot}
-                disabled={runningAutopilot}
-              >
-                <Sparkles size={18} />
-                {runningAutopilot ? 'Executando piloto...' : 'Executar piloto automático'}
-              </button>
+              <ol className="ai-pipeline-steps">
+                <li>
+                  <strong>Preparar textos</strong>
+                  <span>Enriquecer descrições elegíveis conforme as configurações.</span>
+                </li>
+                <li>
+                  <strong>Selecionar estoque</strong>
+                  <span>Identificar veículos prontos e ainda não programados.</span>
+                </li>
+                <li>
+                  <strong>Distribuir perfis</strong>
+                  <span>Respeitar os perfis e limites de automação disponíveis.</span>
+                </li>
+                <li>
+                  <strong>Agendar publicações</strong>
+                  <span>Aplicar janelas sugeridas preservando confirmações de segurança.</span>
+                </li>
+              </ol>
 
-              <button
-                type="button"
-                className="secondary"
-                onClick={handleBatchOptimize}
-                disabled={optimizingBatch}
-                title="Gera copies de IA para todos os carros que estiverem sem texto"
-              >
-                <FileText size={16} />
-                {optimizingBatch ? 'Preparando prévia...' : 'Revisar descrições com IA'}
-              </button>
-            </div>
+              <div className="ai-actions-bar">
+                <button
+                  type="button"
+                  className="primary ai-big-btn"
+                  onClick={handleRunAutopilot}
+                  disabled={runningAutopilot}
+                >
+                  <Sparkles size={17} />
+                  {runningAutopilot ? 'Executando piloto...' : 'Executar piloto automático'}
+                </button>
 
-            {pilotError && <p role="status">{pilotError}</p>}
-            {pilotDiagnostic && (
-              <section className="ai-result-box" aria-label="Diagnóstico do piloto automático">
-                <strong>Diagnóstico da prévia</strong>
-                <p>
-                  Estoque: {pilotDiagnostic.totalVehicles} · Candidatos:{' '}
-                  {pilotDiagnostic.previewCandidateCount} · Passaram nas verificações iniciais:{' '}
-                  {pilotDiagnostic.passingInitialChecks}
-                </p>
-                <p>
-                  Agendamento recorrente:{' '}
-                  {pilotDiagnostic.recurringEnabled ? 'Ativo' : 'Desativado'}
-                </p>
-                {pilotDiagnostic.recurringEnabled && pilotDiagnostic.nextRunAt && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    setActiveTab('descriptions')
+                    void handleBatchOptimize()
+                  }}
+                  disabled={optimizingBatch}
+                  title="Gera propostas de descrição para veículos elegíveis"
+                >
+                  <FileText size={15} />
+                  {optimizingBatch ? 'Preparando prévia...' : 'Revisar descrições com IA'}
+                </button>
+              </div>
+
+              {pilotError && <p role="status">{pilotError}</p>}
+              {pilotDiagnostic && (
+                <section className="ai-result-box" aria-label="Diagnóstico do piloto automático">
+                  <strong>Diagnóstico da prévia</strong>
                   <p>
-                    Próxima rodada prevista (Brasília):{' '}
-                    {new Date(
-                      pilotDiagnostic.nextRunAt.replace(' ', 'T') +
-                        (/(?:Z|[+-]\d\d:\d\d)$/.test(pilotDiagnostic.nextRunAt) ? '' : 'Z'),
-                    ).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}
+                    Estoque: {pilotDiagnostic.totalVehicles} · Candidatos:{' '}
+                    {pilotDiagnostic.previewCandidateCount} · Passaram nas verificações iniciais:{' '}
+                    {pilotDiagnostic.passingInitialChecks}
                   </p>
-                )}
-                {pilotDiagnostic.lastStatus && (
                   <p>
-                    Última rodada: {pilotDiagnostic.lastStatus} · Trabalhos criados:{' '}
-                    {pilotDiagnostic.lastJobsCreated ?? 0}
+                    Agendamento recorrente:{' '}
+                    {pilotDiagnostic.recurringEnabled ? 'Ativo' : 'Desativado'}
                   </p>
-                )}
-                <strong>Veículos analisados</strong>
-                {pilotDiagnostic.vehicles.map((v) => (
-                  <div
-                    key={v.id}
-                    style={{ padding: '10px 0', borderBottom: '1px solid var(--line, #ccc)' }}
-                  >
-                    <strong>
-                      {v.title} (#{v.id})
-                    </strong>
+                  {pilotDiagnostic.recurringEnabled && pilotDiagnostic.nextRunAt && (
                     <p>
-                      {v.status} · {v.photoCount} foto(s) ·{' '}
-                      {v.previewCandidate && !v.executionReasons.length
-                        ? 'Passou nas verificações iniciais'
-                        : 'Requer revisão'}
+                      Próxima rodada prevista (Brasília):{' '}
+                      {new Date(
+                        pilotDiagnostic.nextRunAt.replace(' ', 'T') +
+                          (/(?:Z|[+-]\d\d:\d\d)$/.test(pilotDiagnostic.nextRunAt) ? '' : 'Z'),
+                      ).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}
                     </p>
-                    {[...v.previewReasons, ...v.executionReasons].map((r) => (
-                      <p key={r.code}>{r.message}</p>
-                    ))}
-                    {v.blockingJobs.map((j) => (
-                      <div key={j.id}>
-                        <p>
-                          Trabalho #{j.id} ·{' '}
-                          {j.reviewKind ? reviewLabels[j.reviewKind] || j.status : j.status} ·{' '}
-                          {j.accountLabel}
-                          {!j.visible && ' · Oculto da extensão'}
-                          {Boolean(j.paused) && ' · Pausado'}
-                        </p>
-                        {j.status === 'awaiting_confirmation' && (
-                          <>
-                            <button
-                              className="secondary"
-                              disabled={runningAutopilot}
-                              onClick={() => void reconcilePilotJob(j.id, j.accountLabel, true)}
-                            >
-                              Confirmar publicado
-                            </button>
-                            <button
-                              className="secondary"
-                              disabled={runningAutopilot}
-                              onClick={() => void reconcilePilotJob(j.id, j.accountLabel, false)}
-                            >
-                              Encerrar: não publicado
-                            </button>
-                          </>
-                        )}
-                        <button className="small-action" onClick={() => navigate('Publicações')}>
-                          Abrir publicações
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ))}
-                <strong>Perfis</strong>
-                {pilotDiagnostic.profiles.map((p) => (
-                  <div key={p.id}>
+                  )}
+                  {pilotDiagnostic.lastStatus && (
                     <p>
-                      {p.label} · {p.queuedToday}/{p.dailyLimit} trabalhos hoje ·{' '}
-                      {p.canSchedule ? 'Disponível para agendamento' : 'Indisponível'}
+                      Última rodada: {pilotDiagnostic.lastStatus} · Trabalhos criados:{' '}
+                      {pilotDiagnostic.lastJobsCreated ?? 0}
                     </p>
-                    <p>
-                      Consumo na extensão:{' '}
-                      {p.consumer?.state === 'enabled'
-                        ? 'Ativado (último sinal)'
-                        : p.consumer?.state === 'paused'
-                          ? 'Pausado (último sinal)'
-                          : 'Não informado ou sinal expirado'}
-                    </p>
-                    {p.reasons.map((r) => (
-                      <p key={r.code}>{r.message}</p>
-                    ))}
-                  </div>
-                ))}
-                <p>Diagnóstico informativo; a execução revalida todos os requisitos.</p>
-              </section>
-            )}
-
-            {descriptionPreview && descriptionPreview.proposals.length > 0 && (
-              <div
-                className="ai-result-box"
-                role="region"
-                aria-label="Revisão das descrições propostas"
-              >
-                <strong>Revisar descrições antes de salvar</strong>
-                <p>
-                  {descriptionPreview.proposals.length} proposta(s) nesta rodada de até 10.
-                  {descriptionPreview.remainingAfterBatch > 0
-                    ? ' Outras ' + descriptionPreview.remainingAfterBatch + ' aguardam nova rodada.'
-                    : ''}
-                  Nenhuma alteração será feita até sua confirmação.
-                </p>
-                {descriptionPreview.proposals.map((proposal) => (
-                  <div
-                    key={proposal.vehicleId}
-                    style={{ padding: '12px 0', borderBottom: '1px solid var(--border, #ccc)' }}
-                  >
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <input
-                        type="checkbox"
-                        checked={approvedDescriptionIds.includes(proposal.vehicleId)}
-                        onChange={(event) =>
-                          setApprovedDescriptionIds((current) =>
-                            event.target.checked
-                              ? [...current, proposal.vehicleId]
-                              : current.filter((id) => id !== proposal.vehicleId),
-                          )
-                        }
-                      />
-                      <strong>{proposal.label}</strong>
-                      <small>
-                        Gerado por: {proposal.provider}
-                        {proposal.fallbackReason ? ' · Fallback: ' + proposal.fallbackReason : ''}
-                      </small>
-                    </label>
-                    <details>
-                      <summary>Comparar descrição atual e proposta</summary>
+                  )}
+                  <strong>Veículos analisados</strong>
+                  {pilotDiagnostic.vehicles.map((v) => (
+                    <div
+                      key={v.id}
+                      style={{ padding: '8px 0', borderBottom: '1px solid var(--af-border)' }}
+                    >
+                      <strong>
+                        {v.title} (#{v.id})
+                      </strong>
                       <p>
-                        <strong>Original:</strong>
+                        {v.status} · {v.photoCount} foto(s) ·{' '}
+                        {v.previewCandidate && !v.executionReasons.length
+                          ? 'Passou nas verificações iniciais'
+                          : 'Requer revisão'}
                       </p>
-                      <p style={{ whiteSpace: 'pre-wrap' }}>
-                        {proposal.original || '(sem descrição)'}
+                      {[...v.previewReasons, ...v.executionReasons].map((r) => (
+                        <p key={r.code}>{r.message}</p>
+                      ))}
+                      {v.blockingJobs.map((j) => (
+                        <div key={j.id}>
+                          <p>
+                            Trabalho #{j.id} ·{' '}
+                            {j.reviewKind ? reviewLabels[j.reviewKind] || j.status : j.status} ·{' '}
+                            {j.accountLabel}
+                            {!j.visible && ' · Oculto da extensão'}
+                            {Boolean(j.paused) && ' · Pausado'}
+                          </p>
+                          {j.status === 'awaiting_confirmation' && (
+                            <>
+                              <button
+                                className="secondary"
+                                disabled={runningAutopilot}
+                                onClick={() => void reconcilePilotJob(j.id, j.accountLabel, true)}
+                              >
+                                Confirmar publicado
+                              </button>
+                              <button
+                                className="secondary"
+                                disabled={runningAutopilot}
+                                onClick={() => void reconcilePilotJob(j.id, j.accountLabel, false)}
+                              >
+                                Encerrar: não publicado
+                              </button>
+                            </>
+                          )}
+                          <button className="small-action" onClick={() => navigate('Publicações')}>
+                            Abrir publicações
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                  <strong>Perfis</strong>
+                  {pilotDiagnostic.profiles.map((p) => (
+                    <div key={p.id}>
+                      <p>
+                        {p.label} · {p.queuedToday}/{p.dailyLimit} trabalhos hoje ·{' '}
+                        {p.canSchedule ? 'Disponível para agendamento' : 'Indisponível'}
                       </p>
                       <p>
-                        <strong>Proposta:</strong>
+                        Consumo na extensão:{' '}
+                        {p.consumer?.state === 'enabled'
+                          ? 'Ativado (último sinal)'
+                          : p.consumer?.state === 'paused'
+                            ? 'Pausado (último sinal)'
+                            : 'Não informado ou sinal expirado'}
                       </p>
-                      <p style={{ whiteSpace: 'pre-wrap' }}>{proposal.proposed}</p>
-                    </details>
+                      {p.reasons.map((r) => (
+                        <p key={r.code}>{r.message}</p>
+                      ))}
+                    </div>
+                  ))}
+                  <p>Diagnóstico informativo; a execução revalida todos os requisitos.</p>
+                </section>
+              )}
+
+              {autopilotResult && (
+                <div className="ai-result-box">
+                  <div className="ai-result-head">
+                    <CheckCircle2 size={16} style={{ color: '#10b981' }} />
+                    <strong>Resultado da Execução:</strong>
                   </div>
-                ))}
-                <div className="ai-actions-bar">
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={optimizingBatch || approvedDescriptionIds.length === 0}
-                    onClick={() => void handleApplyDescriptions()}
-                  >
-                    Aplicar {approvedDescriptionIds.length} descrição(ões) aprovada(s)
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary"
-                    disabled={optimizingBatch}
-                    onClick={() => {
-                      setDescriptionPreview(null)
-                      setApprovedDescriptionIds([])
-                    }}
-                  >
-                    Descartar propostas
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {autopilotResult && (
-              <div className="ai-result-box">
-                <div className="ai-result-head">
-                  <CheckCircle2 size={16} style={{ color: '#10b981' }} />
-                  <strong>Resultado da Execução:</strong>
-                </div>
-                <p>{autopilotResult.message}</p>
-                {autopilotResult.assignments.length > 0 && (
-                  <ul className="ai-assignment-list">
-                    {autopilotResult.assignments.map((item) => (
-                      <li key={item.vehicleId}>
-                        <span>{item.title}</span>
-                        <small>
-                          {item.accountLabel} ·{' '}
-                          {new Date(item.scheduledAt).toLocaleTimeString('pt-BR', {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}{' '}
-                          ({item.window})
-                        </small>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-          </article>
-
-          {/* AI Recommendations */}
-          <article className="module-card ai-card">
-            <div className="module-head">
-              <div>
-                <h2>Diagnósticos e oportunidades</h2>
-                <span>Pontos de atenção identificados na auditoria</span>
-              </div>
-            </div>
-
-            <div className="ai-rec-list">
-              {audit?.recommendations.map((rec, i) => (
-                <div key={i} className={`ai-rec-item ${rec.severity}`}>
-                  <CircleAlert size={18} />
-                  <div className="ai-rec-content">
-                    <strong>{rec.title}</strong>
-                    <p>{rec.description}</p>
-                  </div>
-                  {rec.actionIntent === 'run_autopilot' && (
-                    <button className="small-action" onClick={handleRunAutopilot}>
-                      Publicar
-                    </button>
+                  <p>{autopilotResult.message}</p>
+                  {autopilotResult.assignments.length > 0 && (
+                    <ul className="ai-assignment-list">
+                      {autopilotResult.assignments.map((item) => (
+                        <li key={item.vehicleId}>
+                          <span>{item.title}</span>
+                          <small>
+                            {item.accountLabel} ·{' '}
+                            {new Date(item.scheduledAt).toLocaleTimeString('pt-BR', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}{' '}
+                            ({item.window})
+                          </small>
+                        </li>
+                      ))}
+                    </ul>
                   )}
-                  {rec.actionIntent === 'optimize_descriptions' && (
-                    <button className="small-action" onClick={handleBatchOptimize}>
-                      Otimizar
-                    </button>
-                  )}
-                  {rec.actionIntent === 'navigate_vehicles' && (
-                    <button className="small-action" onClick={() => navigate('Veículos')}>
-                      Ver carros
-                    </button>
-                  )}
-                  {rec.actionIntent === 'navigate_team' && (
-                    <button className="small-action" onClick={() => navigate('Equipe e contas')}>
-                      Configurar
-                    </button>
-                  )}
-                </div>
-              ))}
-              {(!audit?.recommendations || audit.recommendations.length === 0) && (
-                <div className="ai-empty-rec">
-                  <CheckCircle2 size={24} />
-                  <p>
-                    {loadingAudit
-                      ? 'Consultando os diagnósticos...'
-                      : audit
-                        ? 'Nenhuma recomendação pendente nesta auditoria.'
-                        : 'Auditoria indisponível. Use Atualizar diagnóstico para tentar novamente.'}
-                  </p>
                 </div>
               )}
-            </div>
-          </article>
-        </div>
+            </article>
 
-        {/* Right Column: Natural Language Agent Console */}
-        <div className="ai-column">
+            <article className="module-card ai-card">
+              <div className="module-head">
+                <div>
+                  <h2>Oportunidades e pendências do estoque</h2>
+                  <span>Resumo objetivo da auditoria atual</span>
+                </div>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setActiveTab('diagnostics')}
+                >
+                  Ver completo
+                </button>
+              </div>
+              <div className="ai-rec-list">
+                {audit?.recommendations.map((rec, i) => (
+                  <div key={i} className={`ai-rec-item ${rec.severity}`}>
+                    <CircleAlert size={17} />
+                    <div className="ai-rec-content">
+                      <strong>{rec.title}</strong>
+                      <p>{rec.description}</p>
+                    </div>
+                    {rec.actionIntent === 'run_autopilot' && (
+                      <button className="small-action" onClick={handleRunAutopilot}>
+                        Publicar
+                      </button>
+                    )}
+                    {rec.actionIntent === 'optimize_descriptions' && (
+                      <button
+                        className="small-action"
+                        onClick={() => {
+                          setActiveTab('descriptions')
+                          void handleBatchOptimize()
+                        }}
+                      >
+                        Otimizar
+                      </button>
+                    )}
+                    {rec.actionIntent === 'navigate_vehicles' && (
+                      <button className="small-action" onClick={() => navigate('Veículos')}>
+                        Ver carros
+                      </button>
+                    )}
+                    {rec.actionIntent === 'navigate_team' && (
+                      <button className="small-action" onClick={() => navigate('Equipe e contas')}>
+                        Configurar
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {(!audit?.recommendations || audit.recommendations.length === 0) && (
+                  <div className="ai-empty-rec">
+                    <CheckCircle2 size={22} />
+                    <p>
+                      {loadingAudit
+                        ? 'Consultando os diagnósticos...'
+                        : audit
+                          ? 'Nenhuma recomendação pendente nesta auditoria.'
+                          : 'Auditoria indisponível. Use Atualizar diagnóstico para tentar novamente.'}
+                    </p>
+                  </div>
+                )}
+              </div>
+            </article>
+          </div>
+        )}
+
+        {activeTab === 'assistant' && (
           <article className="module-card ai-card ai-agent-console">
             <div className="module-head">
               <div>
                 <h2>
-                  <Bot size={18} style={{ color: '#3b82f6', display: 'inline', marginRight: 6 }} />
-                  Assistente de operações
+                  <Bot size={17} style={{ color: '#3b82f6', display: 'inline', marginRight: 6 }} />
+                  Assistente de comandos
                 </h2>
-                <span>Comandos e respostas da operação em um só lugar</span>
+                <span>Execute comandos operacionais e acompanhe o histórico cronológico</span>
               </div>
             </div>
 
-            {/* Prompt suggestions */}
-            <div className="ai-prompt-chips">
-              <button
-                onClick={() =>
-                  void handleSendCommand('Executar piloto automático no estoque pronto')
-                }
-              >
-                ⚡ Piloto Automático
-              </button>
-              <button
-                onClick={() => void handleSendCommand('Otimizar descrições de todos os veículos')}
-              >
-                📝 Otimizar Textos
-              </button>
-              <button onClick={() => void handleSendCommand('Auditar saúde do estoque e gargalos')}>
-                🔍 Auditar Estoque
-              </button>
-              <button onClick={() => void handleSendCommand('Revisar a organização dos grupos')}>
-                🎯 Curar Grupos
-              </button>
-            </div>
+            <details className="ai-examples-collapse">
+              <summary>Exemplos rápidos de comandos</summary>
+              <div className="ai-prompt-chips">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleSendCommand('Executar piloto automático no estoque pronto')
+                  }
+                >
+                  Piloto Automático
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSendCommand('Otimizar descrições de todos os veículos')}
+                >
+                  Otimizar Textos
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSendCommand('Auditar saúde do estoque e gargalos')}
+                >
+                  Auditar Estoque
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSendCommand('Revisar a organização dos grupos')}
+                >
+                  Curar Grupos
+                </button>
+              </div>
+            </details>
 
-            {/* Chat History */}
             <div className="ai-chat-history">
               {commandLogs.map((log) => (
                 <div key={log.id} className="ai-chat-item">
@@ -1120,7 +1065,6 @@ export function AiCenterView({
               ))}
             </div>
 
-            {/* Input Bar */}
             <form
               className="ai-chat-input-form"
               onSubmit={(e) => {
@@ -1141,259 +1085,520 @@ export function AiCenterView({
                 className="primary"
                 disabled={commandLoading || !commandText.trim()}
               >
-                <Send size={16} />
-                {commandLoading ? 'Executando...' : 'Enviar'}
+                <Send size={15} />
+                {commandLoading ? 'Processando...' : 'Enviar'}
               </button>
             </form>
           </article>
-        </div>
-      </div>
+        )}
 
-      {/* Smart Vehicle Text Parser (WhatsApp / Ads -> Stock) */}
-      <article className="module-card ai-card ai-reader-section">
-        <div className="module-head">
-          <div>
-            <h2>
-              <Copy size={18} style={{ color: '#f59e0b', display: 'inline', marginRight: 6 }} />
-              Importar veículo a partir de texto
-            </h2>
-            <span>
-              Cole textos de WhatsApp, notas de compra ou anúncios externos para cadastro automático
-            </span>
-          </div>
-        </div>
-
-        <form onSubmit={handleParseRawText} className="ai-reader-form">
-          <label>
-            <span>Texto do anúncio ou mensagem:</span>
-            <textarea
-              rows={3}
-              placeholder="Ex.: Corolla XEi 2022 prata 42mil km revisado em concessionária flex automático R$ 119.900 único dono SP"
-              value={rawText}
-              onChange={(e) => setRawText(e.target.value)}
-              disabled={parsing}
-              required
-            />
-          </label>
-
-          <div className="ai-reader-actions">
-            <button type="submit" className="primary" disabled={parsing || !rawText.trim()}>
-              <Sparkles size={16} />
-              {parsing ? 'Lendo e extraindo dados...' : 'Ler e Estruturar com IA'}
-            </button>
-            {parseMessage && <span className="ai-parse-status">{parseMessage}</span>}
-          </div>
-        </form>
-
-        {parsedVehicle && (
-          <div className="ai-parsed-card">
-            <div className="ai-parsed-header">
-              <Car size={20} />
+        {activeTab === 'parser' && (
+          <article className="module-card ai-card ai-reader-section">
+            <div className="module-head">
               <div>
-                <strong>
-                  {parsedVehicle.year} {parsedVehicle.make} {parsedVehicle.model}{' '}
-                  {parsedVehicle.trim}
-                </strong>
-                <small>
-                  {money.format(parsedVehicle.price)} · {parsedVehicle.km.toLocaleString('pt-BR')}{' '}
-                  km · {parsedVehicle.transmission}
-                </small>
+                <h2>
+                  <Copy size={17} style={{ color: '#f59e0b', display: 'inline', marginRight: 6 }} />
+                  Cadastro inteligente a partir de texto
+                </h2>
+                <span>Etapa 1: informe o texto · Etapa 2: revise a prévia estruturada</span>
+              </div>
+              <StatusBadge tone={parsedVehicle ? 'ok' : 'info'}>
+                {parsedVehicle ? 'Etapa 2: Prévia pronta' : 'Etapa 1: Entrada de texto'}
+              </StatusBadge>
+            </div>
+
+            <form onSubmit={handleParseRawText} className="ai-reader-form">
+              <label>
+                <span>Texto do anúncio ou mensagem (WhatsApp, ficha ou anúncio externo):</span>
+                <textarea
+                  rows={3}
+                  placeholder="Ex.: Corolla XEi 2022 prata 42mil km revisado em concessionária flex automático R$ 119.900 único dono SP"
+                  value={rawText}
+                  onChange={(e) => setRawText(e.target.value)}
+                  disabled={parsing}
+                  required
+                />
+              </label>
+
+              <div className="ai-reader-actions">
+                <button type="submit" className="primary" disabled={parsing || !rawText.trim()}>
+                  <Sparkles size={15} />
+                  {parsing ? 'Lendo e extraindo dados...' : 'Ler e Estruturar com IA'}
+                </button>
+                {parseMessage && <span className="ai-parse-status">{parseMessage}</span>}
+              </div>
+            </form>
+
+            {parsedVehicle && (
+              <div className="ai-parsed-card">
+                <div className="ai-parsed-header">
+                  <Car size={20} />
+                  <div>
+                    <strong>
+                      {parsedVehicle.year} {parsedVehicle.make} {parsedVehicle.model}{' '}
+                      {parsedVehicle.trim}
+                    </strong>
+                    <small>
+                      {money.format(parsedVehicle.price)} ·{' '}
+                      {parsedVehicle.km.toLocaleString('pt-BR')} km · {parsedVehicle.transmission}
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={handleSaveParsedToStock}
+                    disabled={savingParsed || !canSaveParsedVehicle}
+                  >
+                    <Plus size={15} />
+                    {savingParsed ? 'Cadastrando...' : 'Salvar no Estoque'}
+                  </button>
+                </div>
+
+                <div className="ai-parsed-details-grid">
+                  <label>
+                    <span>Ano</span>
+                    <input
+                      type="number"
+                      min="1900"
+                      max={new Date().getFullYear() + 1}
+                      value={parsedVehicle.year || ''}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, year: Number(e.target.value) })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>Marca</span>
+                    <select
+                      value={parsedVehicle.make}
+                      onChange={(e) => setParsedVehicle({ ...parsedVehicle, make: e.target.value })}
+                    >
+                      <option value="">Selecione...</option>
+                      {VEHICLE_MAKES.map((value) => (
+                        <option key={value}>{value}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>Modelo</span>
+                    <input
+                      value={parsedVehicle.model}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, model: e.target.value })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>Versão</span>
+                    <input
+                      value={parsedVehicle.trim}
+                      onChange={(e) => setParsedVehicle({ ...parsedVehicle, trim: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    <span>Quilometragem</span>
+                    <input
+                      type="number"
+                      min="0"
+                      value={parsedVehicle.km}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, km: Number(e.target.value) })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>Preço</span>
+                    <input
+                      type="number"
+                      min="1"
+                      value={parsedVehicle.price || ''}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, price: Number(e.target.value) })
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="ai-parsed-details-grid">
+                  <label>
+                    <span>Tipo de veículo</span>
+                    <select
+                      value={parsedVehicle.vehicleType}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, vehicleType: e.target.value })
+                      }
+                    >
+                      <option value="">Selecione...</option>
+                      {VEHICLE_TYPES.map((value) => (
+                        <option key={value}>{value}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>Carroceria</span>
+                    <select
+                      value={parsedVehicle.bodyType}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, bodyType: e.target.value })
+                      }
+                    >
+                      <option value="">Selecione...</option>
+                      {BODY_TYPES.map((value) => (
+                        <option key={value}>{value}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>Condição</span>
+                    <select
+                      value={parsedVehicle.condition}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, condition: e.target.value })
+                      }
+                    >
+                      <option value="">Selecione...</option>
+                      {VEHICLE_CONDITIONS.map((value) => (
+                        <option key={value}>{value}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>Câmbio</span>
+                    <select
+                      value={parsedVehicle.transmission}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, transmission: e.target.value })
+                      }
+                    >
+                      <option value="">Selecione...</option>
+                      {TRANSMISSIONS.map((value) => (
+                        <option key={value}>{value}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>Combustível</span>
+                    <select
+                      value={parsedVehicle.fuelType}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, fuelType: e.target.value })
+                      }
+                    >
+                      <option value="">Selecione...</option>
+                      {FUEL_TYPES.map((value) => (
+                        <option key={value}>{value}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>Cor externa</span>
+                    <select
+                      value={parsedVehicle.exteriorColor}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, exteriorColor: e.target.value })
+                      }
+                    >
+                      <option value="">Selecione...</option>
+                      {VEHICLE_COLORS.map((value) => (
+                        <option key={value}>{value}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>Cor interna</span>
+                    <select
+                      value={parsedVehicle.interiorColor}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, interiorColor: e.target.value })
+                      }
+                    >
+                      <option value="">Selecione...</option>
+                      {VEHICLE_COLORS.map((value) => (
+                        <option key={value}>{value}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>Localização</span>
+                    <input
+                      value={parsedVehicle.location}
+                      onChange={(e) =>
+                        setParsedVehicle({ ...parsedVehicle, location: e.target.value })
+                      }
+                    />
+                  </label>
+                </div>
+                <label className="ai-parsed-description">
+                  <span>Descrição para o cadastro</span>
+                  <textarea
+                    rows={3}
+                    value={parsedVehicle.description}
+                    onChange={(e) =>
+                      setParsedVehicle({ ...parsedVehicle, description: e.target.value })
+                    }
+                  />
+                </label>
+                {!canSaveParsedVehicle && (
+                  <small>
+                    Confira o texto extraído e preencha os campos obrigatórios antes de salvar. As
+                    informações não identificadas não são preenchidas automaticamente.
+                  </small>
+                )}
+              </div>
+            )}
+          </article>
+        )}
+
+        {activeTab === 'descriptions' && (
+          <article className="module-card ai-card">
+            <div className="module-head">
+              <div>
+                <h2>Otimização de descrições</h2>
+                <span>Compare texto atual e proposta antes de confirmar alterações no estoque</span>
               </div>
               <button
                 type="button"
                 className="primary"
-                onClick={handleSaveParsedToStock}
-                disabled={savingParsed || !canSaveParsedVehicle}
+                onClick={() => void handleBatchOptimize()}
+                disabled={optimizingBatch}
               >
-                <Plus size={16} />
-                {savingParsed ? 'Cadastrando...' : 'Salvar no Estoque Agora'}
+                <FileText size={15} />
+                {optimizingBatch ? 'Gerando propostas...' : 'Gerar propostas em lote'}
               </button>
             </div>
-
-            <div className="ai-parsed-details-grid">
-              <label>
-                <span>Ano</span>
-                <input
-                  type="number"
-                  min="1900"
-                  max={new Date().getFullYear() + 1}
-                  value={parsedVehicle.year || ''}
-                  onChange={(e) =>
-                    setParsedVehicle({ ...parsedVehicle, year: Number(e.target.value) })
-                  }
-                />
-              </label>
-              <label>
-                <span>Marca</span>
-                <select
-                  value={parsedVehicle.make}
-                  onChange={(e) => setParsedVehicle({ ...parsedVehicle, make: e.target.value })}
-                >
-                  <option value="">Selecione...</option>
-                  {VEHICLE_MAKES.map((value) => (
-                    <option key={value}>{value}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>Modelo</span>
-                <input
-                  value={parsedVehicle.model}
-                  onChange={(e) => setParsedVehicle({ ...parsedVehicle, model: e.target.value })}
-                />
-              </label>
-              <label>
-                <span>Versão</span>
-                <input
-                  value={parsedVehicle.trim}
-                  onChange={(e) => setParsedVehicle({ ...parsedVehicle, trim: e.target.value })}
-                />
-              </label>
-              <label>
-                <span>Quilometragem</span>
-                <input
-                  type="number"
-                  min="0"
-                  value={parsedVehicle.km}
-                  onChange={(e) =>
-                    setParsedVehicle({ ...parsedVehicle, km: Number(e.target.value) })
-                  }
-                />
-              </label>
-              <label>
-                <span>Preço</span>
-                <input
-                  type="number"
-                  min="1"
-                  value={parsedVehicle.price || ''}
-                  onChange={(e) =>
-                    setParsedVehicle({ ...parsedVehicle, price: Number(e.target.value) })
-                  }
-                />
-              </label>
-            </div>
-            <div className="ai-parsed-details-grid">
-              <label>
-                <span>Tipo de veículo</span>
-                <select
-                  value={parsedVehicle.vehicleType}
-                  onChange={(e) =>
-                    setParsedVehicle({ ...parsedVehicle, vehicleType: e.target.value })
-                  }
-                >
-                  <option value="">Selecione...</option>
-                  {VEHICLE_TYPES.map((value) => (
-                    <option key={value}>{value}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>Carroceria</span>
-                <select
-                  value={parsedVehicle.bodyType}
-                  onChange={(e) => setParsedVehicle({ ...parsedVehicle, bodyType: e.target.value })}
-                >
-                  <option value="">Selecione...</option>
-                  {BODY_TYPES.map((value) => (
-                    <option key={value}>{value}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>Condição</span>
-                <select
-                  value={parsedVehicle.condition}
-                  onChange={(e) =>
-                    setParsedVehicle({ ...parsedVehicle, condition: e.target.value })
-                  }
-                >
-                  <option value="">Selecione...</option>
-                  {VEHICLE_CONDITIONS.map((value) => (
-                    <option key={value}>{value}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>Câmbio</span>
-                <select
-                  value={parsedVehicle.transmission}
-                  onChange={(e) =>
-                    setParsedVehicle({ ...parsedVehicle, transmission: e.target.value })
-                  }
-                >
-                  <option value="">Selecione...</option>
-                  {TRANSMISSIONS.map((value) => (
-                    <option key={value}>{value}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>Combustível</span>
-                <select
-                  value={parsedVehicle.fuelType}
-                  onChange={(e) => setParsedVehicle({ ...parsedVehicle, fuelType: e.target.value })}
-                >
-                  <option value="">Selecione...</option>
-                  {FUEL_TYPES.map((value) => (
-                    <option key={value}>{value}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>Cor externa</span>
-                <select
-                  value={parsedVehicle.exteriorColor}
-                  onChange={(e) =>
-                    setParsedVehicle({ ...parsedVehicle, exteriorColor: e.target.value })
-                  }
-                >
-                  <option value="">Selecione...</option>
-                  {VEHICLE_COLORS.map((value) => (
-                    <option key={value}>{value}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>Cor interna</span>
-                <select
-                  value={parsedVehicle.interiorColor}
-                  onChange={(e) =>
-                    setParsedVehicle({ ...parsedVehicle, interiorColor: e.target.value })
-                  }
-                >
-                  <option value="">Selecione...</option>
-                  {VEHICLE_COLORS.map((value) => (
-                    <option key={value}>{value}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>Localização</span>
-                <input
-                  value={parsedVehicle.location}
-                  onChange={(e) => setParsedVehicle({ ...parsedVehicle, location: e.target.value })}
-                />
-              </label>
-            </div>
-            <label className="ai-parsed-description">
-              <span>Descrição para o cadastro</span>
-              <textarea
-                rows={3}
-                value={parsedVehicle.description}
-                onChange={(e) =>
-                  setParsedVehicle({ ...parsedVehicle, description: e.target.value })
-                }
-              />
-            </label>
-            {!canSaveParsedVehicle && (
-              <small>
-                Confira o texto extraído e preencha os campos obrigatórios antes de salvar. As
-                informações não identificadas não são preenchidas automaticamente.
-              </small>
+            {descriptionPreview && descriptionPreview.proposals.length > 0 ? (
+              <div
+                className="ai-result-box"
+                role="region"
+                aria-label="Revisão das descrições propostas"
+              >
+                <strong>
+                  {descriptionPreview.proposals.length} proposta(s) gerada(s) — selecione para
+                  aplicar
+                </strong>
+                <p>
+                  {descriptionPreview.remainingAfterBatch > 0
+                    ? `Outras ${descriptionPreview.remainingAfterBatch} aguardam nova rodada. `
+                    : ''}
+                  Nenhuma alteração será feita até sua confirmação.
+                </p>
+                {descriptionPreview.proposals.map((proposal) => (
+                  <div
+                    key={proposal.vehicleId}
+                    style={{ padding: '10px 0', borderBottom: '1px solid var(--af-border)' }}
+                  >
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <input
+                        type="checkbox"
+                        checked={approvedDescriptionIds.includes(proposal.vehicleId)}
+                        onChange={(event) =>
+                          setApprovedDescriptionIds((current) =>
+                            event.target.checked
+                              ? [...current, proposal.vehicleId]
+                              : current.filter((id) => id !== proposal.vehicleId),
+                          )
+                        }
+                      />
+                      <strong>{proposal.label}</strong>
+                      <small>
+                        Provedor real: {proposal.provider}
+                        {proposal.fallbackReason ? ' · Fallback: ' + proposal.fallbackReason : ''}
+                      </small>
+                    </label>
+                    <div className="ai-compare-grid">
+                      <div className="ai-compare-box">
+                        <strong>Descrição atual</strong>
+                        {proposal.original || '(sem descrição)'}
+                      </div>
+                      <div className="ai-compare-box">
+                        <strong>Proposta sugerida</strong>
+                        {proposal.proposed}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+                <div className="ai-actions-bar" style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={optimizingBatch || approvedDescriptionIds.length === 0}
+                    onClick={() => void handleApplyDescriptions()}
+                  >
+                    Aplicar {approvedDescriptionIds.length} descrição(ões) aprovada(s)
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={optimizingBatch}
+                    onClick={() => {
+                      setDescriptionPreview(null)
+                      setApprovedDescriptionIds([])
+                    }}
+                  >
+                    Descartar propostas
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+                Clique em &ldquo;Gerar propostas em lote&rdquo; para comparar descrições atuais e
+                sugeridas com aprovação explícita por veículo.
+              </p>
             )}
-          </div>
+          </article>
         )}
-      </article>
+
+        {activeTab === 'diagnostics' && (
+          <article className="module-card ai-card">
+            <div className="module-head">
+              <div>
+                <h2>Diagnóstico do estoque</h2>
+                <span>
+                  {audit
+                    ? `Pontuação ${audit.healthScore}% · ${audit.missingPhotos} sem foto · ${audit.readyUnscheduled} pronto(s) fora da fila`
+                    : 'Consulte a auditoria para identificar pendências de publicação'}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => void loadAudit()}
+                disabled={loadingAudit}
+              >
+                <RotateCcw size={14} /> Reavaliar
+              </button>
+            </div>
+            <div className="ai-rec-list">
+              {audit?.recommendations.map((rec, i) => (
+                <div key={i} className={`ai-rec-item ${rec.severity}`}>
+                  <CircleAlert size={17} />
+                  <div className="ai-rec-content">
+                    <strong>{rec.title}</strong>
+                    <p>{rec.description}</p>
+                  </div>
+                  {rec.actionIntent === 'run_autopilot' && (
+                    <button className="small-action" onClick={() => setActiveTab('pilot')}>
+                      Ir ao piloto
+                    </button>
+                  )}
+                  {rec.actionIntent === 'optimize_descriptions' && (
+                    <button
+                      className="small-action"
+                      onClick={() => {
+                        setActiveTab('descriptions')
+                        void handleBatchOptimize()
+                      }}
+                    >
+                      Otimizar
+                    </button>
+                  )}
+                  {rec.actionIntent === 'navigate_vehicles' && (
+                    <button className="small-action" onClick={() => navigate('Veículos')}>
+                      Ver carros
+                    </button>
+                  )}
+                  {rec.actionIntent === 'navigate_team' && (
+                    <button className="small-action" onClick={() => navigate('Equipe e contas')}>
+                      Configurar
+                    </button>
+                  )}
+                </div>
+              ))}
+              {(!audit?.recommendations || audit.recommendations.length === 0) && (
+                <div className="ai-empty-rec">
+                  <CheckCircle2 size={22} />
+                  <p>Nenhuma recomendação pendente nesta auditoria.</p>
+                </div>
+              )}
+            </div>
+          </article>
+        )}
+
+        {activeTab === 'providers' && (
+          <>
+            <article className="module-card ai-card" aria-label="Provedores e histórico da IA">
+              <div className="module-head">
+                <div>
+                  <h2>Provedores e histórico da IA</h2>
+                  <span>
+                    Preferência: <strong>{providerStatus?.preference || 'carregando'}</strong> ·
+                    chaves nunca são exibidas e configuração não equivale a teste de disponibilidade
+                  </span>
+                </div>
+                <button className="secondary" type="button" onClick={() => void refreshAiHistory()}>
+                  <RotateCcw size={14} /> Atualizar histórico
+                </button>
+              </div>
+              <div className="ai-provider-grid">
+                <div className="ai-provider-tile">
+                  <div className="ai-provider-tile__head">
+                    <strong>Gemini</strong>
+                    <StatusBadge tone={providerStatus?.geminiConfigured ? 'ok' : 'neutral'}>
+                      {providerStatus?.geminiConfigured ? 'Chave salva' : 'Não configurado'}
+                    </StatusBadge>
+                  </div>
+                  <small>Provedor configurado em Configurações → IA</small>
+                </div>
+                <div className="ai-provider-tile">
+                  <div className="ai-provider-tile__head">
+                    <strong>OpenAI</strong>
+                    <StatusBadge tone={providerStatus?.openaiConfigured ? 'ok' : 'neutral'}>
+                      {providerStatus?.openaiConfigured ? 'Chave salva' : 'Não configurada'}
+                    </StatusBadge>
+                  </div>
+                  <small>Provedor alternativo opcional</small>
+                </div>
+                <div className="ai-provider-tile">
+                  <div className="ai-provider-tile__head">
+                    <strong>DeepSeek</strong>
+                    <StatusBadge tone={providerStatus?.deepseekConfigured ? 'ok' : 'neutral'}>
+                      {providerStatus?.deepseekConfigured ? 'Chave salva' : 'Não configurado'}
+                    </StatusBadge>
+                  </div>
+                  <small>Utilizado também pelo AI Commander</small>
+                </div>
+                <div className="ai-provider-tile">
+                  <div className="ai-provider-tile__head">
+                    <strong>Fallback offline</strong>
+                    <StatusBadge tone="info">Disponível</StatusBadge>
+                  </div>
+                  <small>Geração procedural local sem dependência externa</small>
+                </div>
+              </div>
+              <div className="ai-catalog-table-wrap" style={{ maxHeight: 220, overflowY: 'auto' }}>
+                {aiHistory.length ? (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Horário (UTC)</th>
+                        <th>Operação</th>
+                        <th>Resultado</th>
+                        <th>Provedor real</th>
+                        <th>Itens</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {aiHistory.slice(0, 20).map((event) => (
+                        <tr key={event.id}>
+                          <td>{event.createdAt}</td>
+                          <td>{event.action}</td>
+                          <td>{event.outcome}</td>
+                          <td>{event.provider || '—'}</td>
+                          <td>{event.items}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : (
+                  <p className="muted" style={{ margin: 10, fontSize: 12.5 }}>
+                    Nenhuma operação de IA registrada neste ambiente.
+                  </p>
+                )}
+              </div>
+            </article>
+            <CommanderQueryCatalog api={api} />
+          </>
+        )}
+      </div>
     </section>
   )
 }

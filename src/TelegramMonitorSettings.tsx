@@ -49,13 +49,12 @@ export function TelegramMonitorSettings({ api }: { api: Api }) {
     }
   }
   return (
-    <div style={{ marginTop: 20 }}>
-      <h3>Notificações operacionais no Telegram</h3>
-      <p>
-        Ative as categorias desejadas. Usa somente o bot e o grupo salvos no banco desta empresa.
-        Alertas críticos existentes continuam independentes.
+    <div className="telegram-monitor-block">
+      <p className="telegram-monitor-intro">
+        Ative as categorias desejadas ({selected.length}/{categories.length} ativas). Usa o bot e o
+        grupo salvos no banco desta empresa. Alertas críticos continuam independentes.
       </p>
-      <div className="settings-fields">
+      <div className="telegram-monitor-grid">
         {categories.map(([key, label]) => (
           <label className="toggle-label" key={key}>
             <span>{label}</span>
@@ -72,20 +71,21 @@ export function TelegramMonitorSettings({ api }: { api: Api }) {
           </label>
         ))}
       </div>
-      <small>
-        Verificação periódica; horários de Brasília. Resumo no primeiro ciclo após 21h30. Sem
-        reenvio automático de entregas incertas.
-      </small>
-      <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginTop: 12 }}>
-        <button
-          type="button"
-          className="secondary"
-          disabled={!ready || saving}
-          onClick={() => void save()}
-        >
-          Salvar notificações
-        </button>
-        <small role="status">{message}</small>
+      <div className="telegram-monitor-footer">
+        <small>
+          Horário de Brasília · resumo após 21h30 · sem reenvio automático de entregas incertas.
+        </small>
+        <div className="telegram-monitor-actions">
+          <button
+            type="button"
+            className="secondary"
+            disabled={!ready || saving}
+            onClick={() => void save()}
+          >
+            Salvar notificações
+          </button>
+          {message && <small role="status">{message}</small>}
+        </div>
       </div>
     </div>
   )

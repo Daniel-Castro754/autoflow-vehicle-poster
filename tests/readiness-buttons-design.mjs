@@ -562,17 +562,35 @@ function makeReport(overrides = {}) {
     ],
   }
   const pendings = buildPriorityPendings(report, readiness, '', '')
-  assert(pendings.some((p) => p.id === 'global:review_jobs'))
+  const reviewItem = pendings.find((p) => p.id === 'global:review_jobs')
+  const conflictItem = pendings.find((p) => p.id === 'global:open_conflicts')
+  assert(
+    reviewItem && reviewItem.scope !== 'global',
+    'review_jobs must not be classified as global scope',
+  )
+  assert(
+    conflictItem && conflictItem.scope !== 'global',
+    'open_conflicts must not be classified as global scope',
+  )
   assert(
     !pendings.some((p) => p.id === 'readiness:jobs'),
     'Must deduplicate jobs check against global review_jobs',
   )
   assert(pendings.some((p) => p.id === 'readiness:vault' && p.severity === 'blocker'))
+  const kpis = computeOperationalKpis(report, readiness)
+  assert.equal(kpis.available, true)
+  assert.equal(
+    kpis.criticalCount,
+    kpis.openConflicts + kpis.openAlerts + kpis.criticalReadiness + kpis.commandUnavailable,
+    'KPI critical total must equal the sum of its breakdown parts',
+  )
 }
 
-// State 9: Falha de comunicação
+// State 9: Falha de comunicação (API indisponível nunca assume zero)
 {
   const errMsg = 'Não foi possível consultar a política central.'
+  const kpis = computeOperationalKpis(null, null)
+  assert.equal(kpis.available, false, 'Unavailable API must flag KPIs as unavailable')
   const ctrl = summarizeCentralControl(null, errMsg)
   assert.equal(ctrl.tone, 'danger')
   assert.equal(ctrl.primaryAction, 'none')
