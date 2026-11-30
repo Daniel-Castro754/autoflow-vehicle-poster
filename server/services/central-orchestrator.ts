@@ -13,6 +13,7 @@ import {
   recordApplication,
   recordPauseOffer,
   recordStagedObservation,
+  reportedApplication,
   takePauseRelease,
   updateExecutorFeedback,
   type PauseReason,
@@ -24,8 +25,9 @@ import {
   sanitizeConsumerDiagnostic,
 } from './execution-diagnostics.ts'
 import { openResultConflict } from './result-conflicts.ts'
-import { publicationMayExist } from './publication-evidence.ts'
+import { ambiguousPublicationReport, publicationMayExist } from './publication-evidence.ts'
 import { profileCapacity, parseSqliteTimestamp } from './profile-capacity.ts'
+import { calculateBackoff } from '../lib/retry.ts'
 import { PhotoCurationConflict, publicationPhotoPayload } from './photo-curation.ts'
 import { prepareListingForPublication } from './publication-service.ts'
 import {
@@ -172,14 +174,32 @@ const alwaysRecordDecisions = new Set([
   'command_acknowledged',
   'command_rejected',
   'execution_started',
+  'execution_start_recovered',
   'execution_completed',
   'recovered_expired_command',
+  'recovered_lost_start',
+  'recovered_orphan_command',
   'command_revoked',
   'recovered_transient',
   'fenced_uncertain',
   'fenced_conflict',
   'reconciled_confirmed',
 ])
+
+const centralCommandsTableCache = new WeakMap<DatabaseSync, boolean>()
+
+function hasCentralCommandsTable(db: DatabaseSync): boolean {
+  const cached = centralCommandsTableCache.get(db)
+  if (cached === true) return true
+  const row = db
+    .prepare(
+      "SELECT 1 ok FROM sqlite_master WHERE type='table' AND name='central_execution_commands'",
+    )
+    .get() as { ok?: number } | undefined
+  const exists = row?.ok === 1
+  if (exists) centralCommandsTableCache.set(db, true)
+  return exists
+}
 
 export function recordOrchestratorDecision(
   db: DatabaseSync,
@@ -279,14 +299,389 @@ function isSessionActive(db: DatabaseSync, org: number, userId: number, sessionI
   )
 }
 
-/** Expires or revokes stale unstarted commands inside an active write transaction.
- * Never alters started jobs or releases publication evidence.
+/** Reconciles orphaned or inconsistent `started` commands inside an active write
+ * transaction (e.g. after server/extension crash, manual transition, persistence
+ * error, lease divergence or lease expiry). NEVER releases a job with uncertain
+ * publication evidence or an open result conflict.
+ */
+export function reconcileOrphanExecutionCommandsInTx(
+  db: DatabaseSync,
+  organizationId?: number,
+  now = Date.now(),
+): { reconciledCount: number; fencedCount: number } {
+  const startedRows = (
+    organizationId !== undefined
+      ? db
+          .prepare(
+            `SELECT ${commandSelectColumns} FROM central_execution_commands
+             WHERE organization_id=? AND delivery_state='started'`,
+          )
+          .all(organizationId)
+      : db
+          .prepare(
+            `SELECT ${commandSelectColumns} FROM central_execution_commands
+             WHERE delivery_state='started'`,
+          )
+          .all()
+  ) as CommandRow[]
+
+  let reconciledCount = 0
+  let fencedCount = 0
+  for (const cmd of startedRows) {
+    const job = db
+      .prepare(
+        `SELECT j.id,j.status,j.started_at startedAt,j.lease_token leaseToken,
+         j.lease_expires_at leaseExpiresAt,j.publish_attempt_at publishAttemptAt,
+         j.fill_report fillReport,j.execution_document_id executionDocumentId,
+         j.retry_count retryCount,COALESCE(j.max_retries,s.max_retries,3) maxRetries,
+         COALESCE(s.stuck_timeout_minutes,15) timeoutMinutes,
+         v.status vehicleStatus,v.sold_at soldAt
+         FROM publication_jobs j
+         LEFT JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
+         LEFT JOIN organization_settings s ON s.organization_id=j.organization_id
+         WHERE j.id=? AND j.organization_id=?`,
+      )
+      .get(cmd.jobId, cmd.organizationId) as
+      | {
+          id: number
+          status: string
+          startedAt: string | null
+          leaseToken: string | null
+          leaseExpiresAt: string | null
+          publishAttemptAt: string | null
+          fillReport: string | null
+          executionDocumentId: string | null
+          retryCount: number
+          maxRetries: number
+          timeoutMinutes: number
+          vehicleStatus: string | null
+          soldAt: string | null
+        }
+      | undefined
+
+    // Case 1: Job record removed or missing.
+    if (!job) {
+      const updated = db
+        .prepare(
+          `UPDATE central_execution_commands
+           SET delivery_state='revoked',completed_at=CURRENT_TIMESTAMP,
+               decision_reason='orphan_job_missing',updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND delivery_state='started'`,
+        )
+        .run(cmd.id)
+      if (updated.changes === 1) {
+        reconciledCount++
+        recordOrchestratorDecision(db, {
+          organizationId: cmd.organizationId,
+          accountId: cmd.accountId,
+          jobId: cmd.jobId,
+          commandUid: cmd.commandUid,
+          decision: 'recovered_orphan_command',
+          reason: `Comando órfão #${cmd.commandUid} encerrado (trabalho #${cmd.jobId} ausente).`,
+          policyRevision: cmd.policyRevision,
+          autonomyMode: cmd.autonomyMode,
+          details: { orphanReason: 'orphan_job_missing' },
+        })
+      }
+      continue
+    }
+
+    // Case 2: Job already transitioned out of 'filling' (completed/canceled/error/pending/awaiting_confirmation/removed).
+    if (job.status !== 'filling') {
+      const nextState = job.status === 'completed' ? 'completed' : 'revoked'
+      const reasonCode = `orphan_reconciled_${job.status}`
+      if (job.leaseToken === cmd.reservationToken && job.status !== 'awaiting_confirmation') {
+        db.prepare(
+          `UPDATE publication_jobs
+           SET last_lease_token=COALESCE(last_lease_token,lease_token),
+               lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND organization_id=? AND status=? AND lease_token=?`,
+        ).run(cmd.jobId, cmd.organizationId, job.status, cmd.reservationToken)
+      }
+      const updated = db
+        .prepare(
+          `UPDATE central_execution_commands
+           SET delivery_state=?,completed_at=CURRENT_TIMESTAMP,
+               decision_reason=?,updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND delivery_state='started'`,
+        )
+        .run(nextState, reasonCode, cmd.id)
+      if (updated.changes === 1) {
+        reconciledCount++
+        recordOrchestratorDecision(db, {
+          organizationId: cmd.organizationId,
+          accountId: cmd.accountId,
+          jobId: cmd.jobId,
+          commandUid: cmd.commandUid,
+          decision: 'recovered_orphan_command',
+          reason: `Comando órfão reconciliado com estado atual do trabalho #${cmd.jobId} (${job.status}).`,
+          policyRevision: cmd.policyRevision,
+          autonomyMode: cmd.autonomyMode,
+          details: { orphanReason: reasonCode, jobStatus: job.status },
+        })
+        recordJobEventInline(
+          db,
+          cmd.organizationId,
+          cmd.jobId,
+          'central_command_orphan_reconciled',
+          null,
+          { commandUid: cmd.commandUid, accountId: cmd.accountId, reason: reasonCode },
+        )
+      }
+      continue
+    }
+
+    // Case 3: Job is 'filling' but belongs to a different/cleared lease token.
+    if (job.leaseToken !== cmd.reservationToken) {
+      const updated = db
+        .prepare(
+          `UPDATE central_execution_commands
+           SET delivery_state='revoked',completed_at=CURRENT_TIMESTAMP,
+               decision_reason='orphan_lease_diverged',updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND delivery_state='started'`,
+        )
+        .run(cmd.id)
+      if (updated.changes === 1) {
+        reconciledCount++
+        recordOrchestratorDecision(db, {
+          organizationId: cmd.organizationId,
+          accountId: cmd.accountId,
+          jobId: cmd.jobId,
+          commandUid: cmd.commandUid,
+          decision: 'recovered_orphan_command',
+          reason: `Comando órfão revogado por divergência de token de reserva no trabalho #${cmd.jobId}.`,
+          policyRevision: cmd.policyRevision,
+          autonomyMode: cmd.autonomyMode,
+          details: { orphanReason: 'orphan_lease_diverged' },
+        })
+        recordJobEventInline(
+          db,
+          cmd.organizationId,
+          cmd.jobId,
+          'central_command_orphan_reconciled',
+          null,
+          { commandUid: cmd.commandUid, accountId: cmd.accountId, reason: 'orphan_lease_diverged' },
+        )
+      }
+      continue
+    }
+
+    // Case 4: Active 'filling' job matching this command's token whose lease expired.
+    const leaseExpiresMs = parseSqliteTimestamp(job.leaseExpiresAt)
+    if (leaseExpiresMs !== null && leaseExpiresMs > now) continue
+
+    const possiblePublication = publicationMayExist(job)
+    const conflictingResult = openResultConflict(db, cmd.organizationId, cmd.jobId)
+    if (possiblePublication || conflictingResult) {
+      const fenced = db
+        .prepare(
+          `UPDATE publication_jobs
+           SET status='awaiting_confirmation',paused=1,extension_visible=0,error_code=NULL,
+               fill_report=?,last_lease_token=COALESCE(lease_token,last_lease_token),
+               lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?`,
+        )
+        .run(
+          possiblePublication
+            ? JSON.stringify(ambiguousPublicationReport(job.fillReport))
+            : job.fillReport,
+          cmd.jobId,
+          cmd.organizationId,
+          cmd.reservationToken,
+        )
+      if (fenced.changes === 1) {
+        const fenceReason = conflictingResult ? 'orphan_fenced_conflict' : 'orphan_fenced_uncertain'
+        db.prepare(
+          `UPDATE central_execution_commands
+           SET delivery_state='revoked',completed_at=CURRENT_TIMESTAMP,
+               decision_reason=?,updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND delivery_state='started'`,
+        ).run(fenceReason, cmd.id)
+        fencedCount++
+        reconciledCount++
+        recordJobEventInline(db, cmd.organizationId, cmd.jobId, 'stalled_publish_ambiguous', null, {
+          commandUid: cmd.commandUid,
+          recoveredBy: 'orphan_reconciler',
+          reason: fenceReason,
+        })
+        recordOrchestratorDecision(db, {
+          organizationId: cmd.organizationId,
+          accountId: cmd.accountId,
+          jobId: cmd.jobId,
+          commandUid: cmd.commandUid,
+          decision: conflictingResult ? 'fenced_conflict' : 'fenced_uncertain',
+          reason: conflictingResult
+            ? `Comando órfão #${cmd.jobId} com conflito aberto mantido bloqueado para revisão.`
+            : `Comando órfão #${cmd.jobId} com publicação incerta mantido bloqueado; nunca liberado por expiração.`,
+          policyRevision: cmd.policyRevision,
+          autonomyMode: cmd.autonomyMode,
+          details: { orphanReason: fenceReason },
+        })
+      }
+      continue
+    }
+
+    if (job.vehicleStatus === 'Vendido' || job.soldAt !== null) {
+      const fencedSold = db
+        .prepare(
+          `UPDATE publication_jobs
+           SET status='awaiting_confirmation',paused=1,extension_visible=0,
+               error_code='Veículo marcado como vendido durante a execução.',
+               last_lease_token=COALESCE(lease_token,last_lease_token),
+               lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?`,
+        )
+        .run(cmd.jobId, cmd.organizationId, cmd.reservationToken)
+      if (fencedSold.changes === 1) {
+        db.prepare(
+          `UPDATE central_execution_commands
+           SET delivery_state='revoked',completed_at=CURRENT_TIMESTAMP,
+               decision_reason='orphan_vehicle_sold',updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND delivery_state='started'`,
+        ).run(cmd.id)
+        fencedCount++
+        reconciledCount++
+        recordJobEventInline(db, cmd.organizationId, cmd.jobId, 'stalled_vehicle_sold', null, {
+          commandUid: cmd.commandUid,
+          recoveredBy: 'orphan_reconciler',
+        })
+        recordOrchestratorDecision(db, {
+          organizationId: cmd.organizationId,
+          accountId: cmd.accountId,
+          jobId: cmd.jobId,
+          commandUid: cmd.commandUid,
+          decision: 'fenced_uncertain',
+          reason: `Veículo vendido detectado ao reconciliar comando órfão do trabalho #${cmd.jobId}.`,
+          policyRevision: cmd.policyRevision,
+          autonomyMode: cmd.autonomyMode,
+          details: { orphanReason: 'orphan_vehicle_sold' },
+        })
+      }
+      continue
+    }
+
+    // No publish evidence and vehicle not sold. Recover immediately if document
+    // was never bound (e.g. lost /start response) or executor session died, or
+    // once stuck_timeout_minutes has elapsed.
+    const unboundDocument = !job.executionDocumentId && !cmd.documentId
+    const sessionDead = !isSessionActive(db, cmd.organizationId, cmd.userId, cmd.sessionId)
+    const startedMs = parseSqliteTimestamp(job.startedAt)
+    const elapsedMinutes =
+      startedMs !== null ? Math.max(0, Math.floor((now - startedMs) / 60000)) : job.timeoutMinutes
+    if (!unboundDocument && !sessionDead && elapsedMinutes < job.timeoutMinutes) continue
+
+    const exhausted = job.retryCount >= Math.max(1, job.maxRetries)
+    if (exhausted) {
+      const errored = db
+        .prepare(
+          `UPDATE publication_jobs
+           SET status='error',error_code='Execução órfã expirou sem confirmação da extensão.',
+               last_lease_token=NULL,publish_attempt_at=NULL,lease_token=NULL,
+               lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
+             AND publish_attempt_at IS NULL`,
+        )
+        .run(cmd.jobId, cmd.organizationId, cmd.reservationToken)
+      if (errored.changes === 1) {
+        db.prepare(
+          `UPDATE central_execution_commands
+           SET delivery_state='expired',completed_at=CURRENT_TIMESTAMP,
+               decision_reason='orphan_lease_expired_exhausted',updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND delivery_state='started'`,
+        ).run(cmd.id)
+        reconciledCount++
+        recordJobEventInline(db, cmd.organizationId, cmd.jobId, 'stalled_exhausted', null, {
+          commandUid: cmd.commandUid,
+          recoveredBy: 'orphan_reconciler',
+          retryCount: job.retryCount,
+          maxRetries: job.maxRetries,
+          unboundDocument,
+          sessionDead,
+        })
+        recordOrchestratorDecision(db, {
+          organizationId: cmd.organizationId,
+          accountId: cmd.accountId,
+          jobId: cmd.jobId,
+          commandUid: cmd.commandUid,
+          decision: 'recovered_orphan_command',
+          reason: `Comando órfão do trabalho #${cmd.jobId} expirou com orçamento de retry esgotado.`,
+          policyRevision: cmd.policyRevision,
+          autonomyMode: cmd.autonomyMode,
+          details: { orphanReason: 'orphan_lease_expired_exhausted', unboundDocument, sessionDead },
+        })
+      }
+      continue
+    }
+
+    const delayMs = calculateBackoff(job.retryCount + 1, 60000, 600000, true)
+    const nextScheduledAt = new Date(now + delayMs).toISOString()
+    const requeued = db
+      .prepare(
+        `UPDATE publication_jobs
+         SET status='pending',error_code=NULL,scheduled_at=?,fill_report='',
+             started_at=NULL,filled_at=NULL,last_lease_token=NULL,publish_attempt_at=NULL,
+             retry_count=retry_count+1,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+             updated_at=CURRENT_TIMESTAMP
+         WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
+           AND publish_attempt_at IS NULL`,
+      )
+      .run(nextScheduledAt, cmd.jobId, cmd.organizationId, cmd.reservationToken)
+    if (requeued.changes === 1) {
+      db.prepare(
+        `UPDATE central_execution_commands
+         SET delivery_state='expired',completed_at=CURRENT_TIMESTAMP,
+             decision_reason='orphan_lease_expired_recovered',updated_at=CURRENT_TIMESTAMP
+         WHERE id=? AND delivery_state='started'`,
+      ).run(cmd.id)
+      reconciledCount++
+      recordJobEventInline(
+        db,
+        cmd.organizationId,
+        cmd.jobId,
+        'central_command_orphan_reconciled',
+        null,
+        {
+          commandUid: cmd.commandUid,
+          accountId: cmd.accountId,
+          recoveredBy: 'orphan_reconciler',
+          unboundDocument,
+          sessionDead,
+          retryCount: job.retryCount + 1,
+          maxRetries: job.maxRetries,
+          delaySeconds: Math.round(delayMs / 1000),
+          scheduledAt: nextScheduledAt,
+        },
+      )
+      recordOrchestratorDecision(db, {
+        organizationId: cmd.organizationId,
+        accountId: cmd.accountId,
+        jobId: cmd.jobId,
+        commandUid: cmd.commandUid,
+        decision: 'recovered_orphan_command',
+        reason: `Comando órfão do trabalho #${cmd.jobId} sem evidência de publicação reconciliado com backoff (${Math.round(delayMs / 1000)}s).`,
+        policyRevision: cmd.policyRevision,
+        autonomyMode: cmd.autonomyMode,
+        details: {
+          orphanReason: 'orphan_lease_expired_recovered',
+          unboundDocument,
+          sessionDead,
+          nextScheduledAt,
+        },
+      })
+    }
+  }
+  return { reconciledCount, fencedCount }
+}
+
+/** Expires or revokes stale unstarted commands AND reconciles orphaned started
+ * commands inside an active write transaction. Never releases uncertain
+ * publication evidence.
  */
 export function expireStaleExecutionCommandsInTx(
   db: DatabaseSync,
   organizationId?: number,
   now = Date.now(),
-): { expiredCount: number; revokedCount: number } {
+): { expiredCount: number; revokedCount: number; reconciledOrphansCount: number } {
   const rows = (
     organizationId !== undefined
       ? db
@@ -430,22 +825,17 @@ export function expireStaleExecutionCommandsInTx(
       }
     }
   }
-  return { expiredCount, revokedCount }
+  const orphans = reconcileOrphanExecutionCommandsInTx(db, organizationId, now)
+  return { expiredCount, revokedCount, reconciledOrphansCount: orphans.reconciledCount }
 }
 
 export function expireStaleExecutionCommands(
   db: DatabaseSync,
   organizationId?: number,
   now = Date.now(),
-): { expiredCount: number; revokedCount: number } {
-  const hasTable = Boolean(
-    db
-      .prepare(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='central_execution_commands'",
-      )
-      .get(),
-  )
-  if (!hasTable) return { expiredCount: 0, revokedCount: 0 }
+): { expiredCount: number; revokedCount: number; reconciledOrphansCount: number } {
+  if (!hasCentralCommandsTable(db))
+    return { expiredCount: 0, revokedCount: 0, reconciledOrphansCount: 0 }
   db.exec('BEGIN IMMEDIATE')
   let inTx = true
   try {
@@ -503,14 +893,22 @@ export function pollExecutionCommand(
       'session_invalid',
     )
 
-  const receivedRevision =
-    body.receivedRevision === null || body.receivedRevision === undefined
-      ? null
-      : typeof body.receivedRevision === 'number' &&
-          Number.isSafeInteger(body.receivedRevision) &&
-          body.receivedRevision >= 0
-        ? body.receivedRevision
-        : null
+  let receivedRevision: number | null
+  if (body.receivedRevision === null || body.receivedRevision === undefined) {
+    receivedRevision = null
+  } else if (
+    typeof body.receivedRevision === 'number' &&
+    Number.isSafeInteger(body.receivedRevision) &&
+    body.receivedRevision >= 0
+  ) {
+    receivedRevision = body.receivedRevision
+  } else {
+    throw new CentralCommandError(
+      400,
+      'Revisão de política informada pelo executor é inválida.',
+      'invalid_revision',
+    )
+  }
   const localPause = (typeof body.localPause === 'string' ? body.localPause : 'none') as PauseReason
   const facebookSession =
     body.facebookSession &&
@@ -529,8 +927,25 @@ export function pollExecutionCommand(
           .slice(0, 100)
       : [],
   )
+  const openMarketplaceTabIds = Array.isArray(body.openMarketplaceTabIds)
+    ? new Set(
+        body.openMarketplaceTabIds
+          .map(Number)
+          .filter((id) => Number.isSafeInteger(id) && id > 0)
+          .slice(0, 50),
+      )
+    : null
   const hasPendingWork = body.hasPendingWork === true
   const hasUnresolvedResults = body.hasUnresolvedResults === true
+
+  const currentPolicy = autonomyProfilePolicy(db, auth.organizationId, accountId)
+  if (receivedRevision !== null && receivedRevision > currentPolicy.revision) {
+    throw new CentralCommandError(
+      400,
+      'Revisão de política informada pelo executor excede a revisão vigente.',
+      'invalid_revision',
+    )
+  }
 
   // Update liveness and advisory diagnostics (same guarantees as /presence).
   db.prepare(
@@ -568,14 +983,11 @@ export function pollExecutionCommand(
     })
   }
 
-  const currentPolicy = autonomyProfilePolicy(db, auth.organizationId, accountId)
+  // Never coerce an omitted or stale revision into the current server revision.
   const syncPayload = {
     protocol: CENTRAL_PROTOCOL_VERSION,
     instanceId,
-    receivedRevision:
-      receivedRevision !== null && receivedRevision <= currentPolicy.revision
-        ? receivedRevision
-        : currentPolicy.revision,
+    receivedRevision,
     localPause,
   }
   const recorded = recordStagedObservation(
@@ -623,12 +1035,26 @@ export function pollExecutionCommand(
     currentPolicy.revision,
     now,
   )
+  const buildPolicySync = (sentRevision: number) => {
+    const applied = reportedApplication(db, auth.organizationId, accountId, sentRevision, now)
+    const appliedRevision = applied?.revision ?? null
+    const state =
+      appliedRevision === sentRevision
+        ? ('applied' as const)
+        : receivedRevision === sentRevision
+          ? ('received_not_applied' as const)
+          : receivedRevision !== null
+            ? ('sent_awaiting_receipt' as const)
+            : ('not_reported' as const)
+    return { sentRevision, receivedRevision, appliedRevision, state }
+  }
 
   if (!centralManaged(db, auth.organizationId)) {
     return {
       managed: false,
       protocol: CENTRAL_PROTOCOL_VERSION,
       centralPolicy: currentPolicy,
+      policySync: buildPolicySync(currentPolicy.revision),
       decision: 'legacy_staged',
       reason: 'Organização operando em modo legado (staged_only).',
       command: null,
@@ -680,6 +1106,7 @@ export function pollExecutionCommand(
         managed: true,
         protocol: CENTRAL_PROTOCOL_VERSION,
         centralPolicy: refreshedPolicy,
+        policySync: buildPolicySync(refreshedPolicy.revision),
         capacity,
         nextAllowedAt: capacity.nextAllowedAt,
         nextScheduledAt,
@@ -688,6 +1115,7 @@ export function pollExecutionCommand(
         command: null,
         ...(autonomyRelease ? { autonomyRelease } : {}),
         ...(extra?.activeCommand ? { activeCommand: extra.activeCommand } : {}),
+        ...(extra?.recoveryCommand ? { recoveryCommand: extra.recoveryCommand } : {}),
       }
     }
 
@@ -776,11 +1204,172 @@ export function pollExecutionCommand(
 
     if (existingForAccount) {
       if (existingForAccount.deliveryState === 'started') {
+        if (
+          existingForAccount.instanceId === instanceId &&
+          existingForAccount.sessionId === auth.sessionId &&
+          !hasPendingWork &&
+          !hasUnresolvedResults &&
+          openMarketplaceTabIds !== null &&
+          existingForAccount.tabId !== null
+        ) {
+          const startedJob = db
+            .prepare(
+              `SELECT j.id,j.status,j.lease_token leaseToken,j.lease_expires_at leaseExpiresAt,
+               j.execution_document_id executionDocumentId,j.publish_attempt_at publishAttemptAt,
+               j.fill_report fillReport,j.retry_count retryCount,
+               COALESCE(j.max_retries,s.max_retries,3) maxRetries,
+               v.status vehicleStatus,v.sold_at soldAt
+               FROM publication_jobs j
+               JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
+               LEFT JOIN organization_settings s ON s.organization_id=j.organization_id
+               WHERE j.id=? AND j.organization_id=? AND j.social_account_id=?`,
+            )
+            .get(existingForAccount.jobId, auth.organizationId, accountId) as
+            | {
+                id: number
+                status: string
+                leaseToken: string | null
+                leaseExpiresAt: string | null
+                executionDocumentId: string | null
+                publishAttemptAt: string | null
+                fillReport: string | null
+                retryCount: number
+                maxRetries: number
+                vehicleStatus: string
+                soldAt: string | null
+              }
+            | undefined
+          const leaseValid =
+            startedJob?.leaseExpiresAt != null &&
+            (parseSqliteTimestamp(startedJob.leaseExpiresAt) ?? 0) > now
+          const unboundAndSafe =
+            startedJob &&
+            startedJob.status === 'filling' &&
+            startedJob.leaseToken === existingForAccount.reservationToken &&
+            leaseValid &&
+            !startedJob.executionDocumentId &&
+            !existingForAccount.documentId &&
+            !publicationMayExist(startedJob) &&
+            !openResultConflict(db, auth.organizationId, startedJob.id)
+
+          if (unboundAndSafe) {
+            if (
+              openMarketplaceTabIds.has(existingForAccount.tabId) &&
+              existingForAccount.policyRevision === policy.revision &&
+              account.mode === existingForAccount.autonomyMode &&
+              startedJob.vehicleStatus !== 'Vendido' &&
+              startedJob.soldAt === null
+            ) {
+              return finishNoCommand(
+                'execution_recovery_required',
+                `Execução do trabalho #${existingForAccount.jobId} já iniciada na aba ${existingForAccount.tabId}; recupere a identidade local via /start.`,
+                account.mode,
+                {
+                  activeCommand: serializeCommand(existingForAccount),
+                  recoveryCommand: serializeCommand(existingForAccount, true),
+                },
+              )
+            }
+            if (!openMarketplaceTabIds.has(existingForAccount.tabId)) {
+              // Tab is confirmed gone before any content script bound a document and with zero publish evidence.
+              if (startedJob.vehicleStatus === 'Vendido' || startedJob.soldAt !== null) {
+                db.prepare(
+                  `UPDATE publication_jobs
+                   SET status='awaiting_confirmation',paused=1,extension_visible=0,
+                       error_code='Veículo marcado como vendido durante a execução.',
+                       last_lease_token=COALESCE(lease_token,last_lease_token),
+                       lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?`,
+                ).run(startedJob.id, auth.organizationId, existingForAccount.reservationToken)
+                db.prepare(
+                  `UPDATE central_execution_commands
+                   SET delivery_state='revoked',completed_at=CURRENT_TIMESTAMP,
+                       decision_reason='start_response_lost_vehicle_sold',updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND delivery_state='started'`,
+                ).run(existingForAccount.id)
+                recordJobEventInline(
+                  db,
+                  auth.organizationId,
+                  startedJob.id,
+                  'stalled_vehicle_sold',
+                  null,
+                  { commandUid: existingForAccount.commandUid, recoveredBy: 'lost_start_poll' },
+                )
+                return finishNoCommand(
+                  'fenced_uncertain',
+                  `Veículo vendido durante perda de resposta de /start do trabalho #${startedJob.id}; trabalho bloqueado.`,
+                  account.mode,
+                )
+              }
+              const exhausted = startedJob.retryCount >= Math.max(1, startedJob.maxRetries)
+              if (exhausted) {
+                db.prepare(
+                  `UPDATE publication_jobs
+                   SET status='error',error_code='Aba de execução fechou após perda de resposta de /start sem tentativas restantes.',
+                       last_lease_token=NULL,publish_attempt_at=NULL,lease_token=NULL,
+                       lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
+                     AND publish_attempt_at IS NULL`,
+                ).run(startedJob.id, auth.organizationId, existingForAccount.reservationToken)
+              } else {
+                const delayMs = calculateBackoff(startedJob.retryCount + 1, 60000, 600000, true)
+                const nextAt = new Date(now + delayMs).toISOString()
+                db.prepare(
+                  `UPDATE publication_jobs
+                   SET status='pending',error_code=NULL,scheduled_at=?,fill_report='',
+                       started_at=NULL,filled_at=NULL,last_lease_token=NULL,publish_attempt_at=NULL,
+                       retry_count=retry_count+1,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
+                     AND publish_attempt_at IS NULL`,
+                ).run(
+                  nextAt,
+                  startedJob.id,
+                  auth.organizationId,
+                  existingForAccount.reservationToken,
+                )
+              }
+              db.prepare(
+                `UPDATE central_execution_commands
+                 SET delivery_state='revoked',completed_at=CURRENT_TIMESTAMP,
+                     decision_reason='start_response_lost_tab_closed',updated_at=CURRENT_TIMESTAMP
+                 WHERE id=? AND delivery_state='started'`,
+              ).run(existingForAccount.id)
+              recordJobEventInline(
+                db,
+                auth.organizationId,
+                startedJob.id,
+                'start_response_lost_recovered',
+                null,
+                {
+                  commandUid: existingForAccount.commandUid,
+                  accountId,
+                  tabId: existingForAccount.tabId,
+                  exhausted,
+                },
+              )
+              return finishNoCommand(
+                'recovered_lost_start',
+                `Aba ${existingForAccount.tabId} encerrada após perda de resposta de /start sem vínculo de documento; trabalho #${startedJob.id} reconciliado.`,
+                account.mode,
+                { jobId: startedJob.id, exhausted },
+              )
+            }
+          }
+        }
         return finishNoCommand(
           'execution_in_progress',
           `Execução do trabalho #${existingForAccount.jobId} já está em andamento.`,
           account.mode,
           { activeCommand: serializeCommand(existingForAccount) },
+        )
+      }
+      if (receivedRevision !== policy.revision) {
+        return finishNoCommand(
+          'awaiting_policy_confirmation',
+          'Aguardando confirmação pelo executor da revisão vigente da política central.',
+          account.mode,
+          { sentRevision: policy.revision, receivedRevision },
         )
       }
       if (
@@ -811,6 +1400,7 @@ export function pollExecutionCommand(
         managed: true,
         protocol: CENTRAL_PROTOCOL_VERSION,
         centralPolicy: refreshedPolicy,
+        policySync: buildPolicySync(refreshedPolicy.revision),
         capacity,
         nextAllowedAt: capacity.nextAllowedAt,
         nextScheduledAt,
@@ -819,6 +1409,15 @@ export function pollExecutionCommand(
         command: serializeCommand(redeliveredRow, true),
         ...(autonomyRelease ? { autonomyRelease } : {}),
       }
+    }
+
+    if (receivedRevision !== policy.revision) {
+      return finishNoCommand(
+        'awaiting_policy_confirmation',
+        'Aguardando confirmação pelo executor da revisão vigente da política central.',
+        account.mode,
+        { sentRevision: policy.revision, receivedRevision },
+      )
     }
 
     const existingForInstance = db
@@ -1036,6 +1635,7 @@ export function pollExecutionCommand(
       managed: true,
       protocol: CENTRAL_PROTOCOL_VERSION,
       centralPolicy: refreshedPolicy,
+      policySync: buildPolicySync(refreshedPolicy.revision),
       capacity,
       nextAllowedAt: capacity.nextAllowedAt,
       nextScheduledAt,
@@ -1154,6 +1754,21 @@ export function acknowledgeExecutionCommand(
           'command_not_active',
         )
       }
+      if (
+        body.policyRevision !== undefined &&
+        (typeof body.policyRevision !== 'number' ||
+          !Number.isSafeInteger(body.policyRevision) ||
+          body.policyRevision !== cmd.policyRevision)
+      ) {
+        db.exec('COMMIT')
+        inTx = false
+        throw new CentralCommandError(
+          409,
+          'Revisão de política divergente na confirmação do comando.',
+          'revision_required',
+          { centralBlock: 'revision_required' },
+        )
+      }
       const policy = db
         .prepare(
           'SELECT central_managed managed,enabled,revision FROM autonomy_policies WHERE organization_id=?',
@@ -1176,6 +1791,86 @@ export function acknowledgeExecutionCommand(
           'Política central alterada antes da confirmação do comando.',
           'revision_required',
           { centralBlock: 'revision_required' },
+        )
+      }
+      const account = db
+        .prepare(
+          `SELECT a.automation_paused paused,a.status,a.platform,a.browser_profile profile,
+           COALESCE(ap.mode,'disabled') mode,u.active ownerActive
+           FROM social_accounts a JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
+           LEFT JOIN autonomy_profile_policies ap ON ap.account_id=a.id AND ap.organization_id=a.organization_id
+             AND ap.owner_user_id=a.user_id AND ap.browser_profile=a.browser_profile
+           WHERE a.id=? AND a.organization_id=?`,
+        )
+        .get(accountId, auth.organizationId) as
+        | {
+            paused: number
+            status: string
+            platform: string
+            profile: string | null
+            mode: AutonomyMode
+            ownerActive: number
+          }
+        | undefined
+      if (
+        !account ||
+        account.platform !== 'facebook' ||
+        account.ownerActive !== 1 ||
+        !account.profile?.trim() ||
+        account.paused !== 0 ||
+        account.status !== 'connected' ||
+        account.mode !== cmd.autonomyMode
+      ) {
+        db.prepare(
+          `UPDATE central_execution_commands SET delivery_state='revoked',decision_reason='profile_changed_before_ack',updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+        ).run(cmd.id)
+        db.exec('COMMIT')
+        inTx = false
+        throw new CentralCommandError(
+          409,
+          'Perfil indisponível ou modo alterado antes da confirmação do comando.',
+          'profile_unavailable',
+          { centralBlock: 'profile_unavailable' },
+        )
+      }
+      const pendingJob = db
+        .prepare(
+          `SELECT j.status,j.paused,j.extension_visible visible,j.publish_attempt_at publishAttemptAt,
+           j.fill_report fillReport,v.status vehicleStatus,v.sold_at soldAt
+           FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
+           WHERE j.id=? AND j.organization_id=? AND j.social_account_id=?`,
+        )
+        .get(cmd.jobId, auth.organizationId, accountId) as
+        | {
+            status: string
+            paused: number
+            visible: number
+            publishAttemptAt: string | null
+            fillReport: string | null
+            vehicleStatus: string
+            soldAt: string | null
+          }
+        | undefined
+      if (
+        !pendingJob ||
+        pendingJob.status !== 'pending' ||
+        pendingJob.paused !== 0 ||
+        pendingJob.visible !== 1 ||
+        pendingJob.vehicleStatus === 'Vendido' ||
+        pendingJob.soldAt !== null ||
+        publicationMayExist(pendingJob) ||
+        openResultConflict(db, auth.organizationId, cmd.jobId)
+      ) {
+        db.prepare(
+          `UPDATE central_execution_commands SET delivery_state='revoked',decision_reason='job_changed_before_ack',updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+        ).run(cmd.id)
+        db.exec('COMMIT')
+        inTx = false
+        throw new CentralCommandError(
+          409,
+          'Trabalho não está mais elegível antes da confirmação do comando.',
+          'job_unavailable',
+          { centralBlock: 'job_unavailable' },
         )
       }
       db.prepare(
@@ -1365,39 +2060,99 @@ export function startExecutionCommand(
   if (!cmd)
     throw new CentralCommandError(404, 'Comando de execução não encontrado.', 'command_not_found')
 
-  const preflight = centralReservationGuard(
-    db,
-    auth.organizationId,
-    accountId,
-    cmd.jobId,
-    {
-      protocol: CENTRAL_PROTOCOL_VERSION,
-      revision: policyRevision,
-      commandUid,
-      reservationToken,
-    },
-    { instanceId, sessionId: auth.sessionId, now },
-  )
-  if (!preflight.allowed) {
-    if (preflight.reason === 'command_expired') {
-      db.prepare(
-        `UPDATE central_execution_commands SET delivery_state='expired',updated_at=CURRENT_TIMESTAMP
-         WHERE id=? AND delivery_state IN ('issued','delivered','acknowledged')`,
-      ).run(cmd.id)
-    }
-    throw new CentralCommandError(
-      409,
-      'Reserva bloqueada pela política central de autonomia.',
-      preflight.reason,
-      { centralBlock: preflight.reason },
+  const isStartRecovery = cmd.deliveryState === 'started'
+  if (isStartRecovery) {
+    // Idempotent recovery when the server committed /start but the response was lost on the wire
+    // before the extension could persist pendingJob. Strict identity & safety validation applies.
+    if (cmd.reservationToken !== reservationToken)
+      throw new CentralCommandError(409, 'Token de reserva divergente.', 'command_invalid', {
+        centralBlock: 'command_invalid',
+      })
+    if (cmd.instanceId !== instanceId)
+      throw new CentralCommandError(
+        409,
+        'Comando pertence a outra instância da extensão.',
+        'instance_mismatch',
+        { centralBlock: 'instance_mismatch' },
+      )
+    if (cmd.sessionId !== auth.sessionId)
+      throw new CentralCommandError(
+        409,
+        'Comando pertence a outra sessão autenticada.',
+        'session_mismatch',
+        { centralBlock: 'session_mismatch' },
+      )
+    if (cmd.tabId !== tabId || cmd.document !== document)
+      throw new CentralCommandError(
+        409,
+        'A aba ou documento não corresponde à execução já iniciada.',
+        'tab_mismatch',
+        { centralBlock: 'tab_mismatch' },
+      )
+    if (cmd.documentId)
+      throw new CentralCommandError(
+        409,
+        'A execução já foi vinculada a um documento ativo no Marketplace.',
+        'command_not_active',
+        { centralBlock: 'command_not_active' },
+      )
+    const livePolicy = db
+      .prepare(
+        'SELECT central_managed managed,enabled,revision FROM autonomy_policies WHERE organization_id=?',
+      )
+      .get(auth.organizationId) as
+      { managed: number; enabled: number; revision: number } | undefined
+    if (!livePolicy || livePolicy.managed !== 1 || livePolicy.enabled !== 1)
+      throw new CentralCommandError(
+        409,
+        'Autorização global da Central de Autonomia desligada.',
+        'central_disabled',
+        { centralBlock: 'central_disabled' },
+      )
+    if (livePolicy.revision !== policyRevision || cmd.policyRevision !== policyRevision)
+      throw new CentralCommandError(
+        409,
+        'Política central alterada; recupere o estado antes de continuar.',
+        'policy_changed',
+        { centralBlock: 'policy_changed' },
+      )
+  } else {
+    const preflight = centralReservationGuard(
+      db,
+      auth.organizationId,
+      accountId,
+      cmd.jobId,
+      {
+        protocol: CENTRAL_PROTOCOL_VERSION,
+        revision: policyRevision,
+        commandUid,
+        reservationToken,
+      },
+      { instanceId, sessionId: auth.sessionId, now },
     )
+    if (!preflight.allowed) {
+      if (preflight.reason === 'command_expired') {
+        db.prepare(
+          `UPDATE central_execution_commands SET delivery_state='expired',updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND delivery_state IN ('issued','delivered','acknowledged')`,
+        ).run(cmd.id)
+      }
+      throw new CentralCommandError(
+        409,
+        'Reserva bloqueada pela política central de autonomia.',
+        preflight.reason,
+        { centralBlock: preflight.reason },
+      )
+    }
   }
 
   const job = db
     .prepare(
       `SELECT j.id,j.vehicle_id vehicleId,j.status,j.paused,j.extension_visible extensionVisible,
-       j.scheduled_at scheduledAt,j.lease_expires_at leaseExpiresAt,j.fill_report fillReport,
-       j.publish_attempt_at publishAttemptAt,j.variant_seed variantSeed
+       j.scheduled_at scheduledAt,j.lease_token leaseToken,j.lease_owner leaseOwner,
+       j.lease_expires_at leaseExpiresAt,j.execution_tab_id executionTabId,
+       j.execution_document executionDocument,j.execution_document_id executionDocumentId,
+       j.fill_report fillReport,j.publish_attempt_at publishAttemptAt,j.variant_seed variantSeed
        FROM publication_jobs j WHERE j.id=? AND j.organization_id=? AND j.social_account_id=?`,
     )
     .get(cmd.jobId, auth.organizationId, accountId) as
@@ -1408,7 +2163,12 @@ export function startExecutionCommand(
         paused: number
         extensionVisible: number
         scheduledAt?: string
+        leaseToken?: string | null
+        leaseOwner?: string | null
         leaseExpiresAt?: string
+        executionTabId?: number | null
+        executionDocument?: string | null
+        executionDocumentId?: string | null
         fillReport?: string
         publishAttemptAt?: string
         variantSeed?: number | null
@@ -1416,6 +2176,28 @@ export function startExecutionCommand(
     | undefined
   if (!job)
     throw new CentralCommandError(404, 'Trabalho não encontrado para este perfil.', 'job_not_found')
+  if (isStartRecovery) {
+    const leaseExpiresMs = parseSqliteTimestamp(job.leaseExpiresAt)
+    if (
+      job.status !== 'filling' ||
+      job.paused !== 0 ||
+      job.extensionVisible !== 1 ||
+      job.leaseToken !== reservationToken ||
+      job.leaseOwner !== instanceId ||
+      job.executionTabId !== tabId ||
+      job.executionDocument !== document ||
+      Boolean(job.executionDocumentId) ||
+      leaseExpiresMs === null ||
+      leaseExpiresMs <= now
+    ) {
+      throw new CentralCommandError(
+        409,
+        'A reserva original não está mais elegível para recuperação idempotente.',
+        leaseExpiresMs !== null && leaseExpiresMs <= now ? 'lease_expired' : 'command_not_active',
+        { centralBlock: 'command_not_active' },
+      )
+    }
+  }
   if (deps.jobsIncludeSoldVehicle([job.id], auth.organizationId))
     throw new CentralCommandError(
       409,
@@ -1514,6 +2296,178 @@ export function startExecutionCommand(
     { managed: true; allowed: true }
   >
   try {
+    if (isStartRecovery) {
+      const livePolicy = db
+        .prepare(
+          'SELECT central_managed managed,enabled,revision FROM autonomy_policies WHERE organization_id=?',
+        )
+        .get(auth.organizationId) as
+        { managed: number; enabled: number; revision: number } | undefined
+      if (!livePolicy || livePolicy.managed !== 1 || livePolicy.enabled !== 1)
+        throw new CentralCommandError(
+          409,
+          'Autorização global da Central de Autonomia desligada.',
+          'central_disabled',
+          { centralBlock: 'central_disabled' },
+        )
+      if (livePolicy.revision !== policyRevision || cmd.policyRevision !== policyRevision)
+        throw new CentralCommandError(
+          409,
+          'Política central alterada durante a recuperação.',
+          'policy_changed',
+          { centralBlock: 'policy_changed' },
+        )
+      const liveCmd = db
+        .prepare(
+          `SELECT ${commandSelectColumns} FROM central_execution_commands
+           WHERE id=? AND organization_id=? AND social_account_id=? AND reservation_token=?
+             AND delivery_state='started'`,
+        )
+        .get(cmd.id, auth.organizationId, accountId, reservationToken) as CommandRow | undefined
+      if (
+        !liveCmd ||
+        liveCmd.instanceId !== instanceId ||
+        liveCmd.sessionId !== auth.sessionId ||
+        liveCmd.tabId !== tabId ||
+        liveCmd.document !== document ||
+        Boolean(liveCmd.documentId)
+      )
+        throw new CentralCommandError(
+          409,
+          'Execução já alterada ou encerrada; não é possível recuperar /start.',
+          'command_not_active',
+          { centralBlock: 'command_not_active' },
+        )
+      if (!isSessionActive(db, auth.organizationId, liveCmd.userId, liveCmd.sessionId))
+        throw new CentralCommandError(401, 'Sessão da extensão revogada.', 'session_invalid')
+      const liveAcc = db
+        .prepare(
+          `SELECT a.automation_paused paused,a.status,a.platform,a.browser_profile profile,
+           COALESCE(ap.mode,'disabled') mode,u.active ownerActive
+           FROM social_accounts a JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
+           LEFT JOIN autonomy_profile_policies ap ON ap.account_id=a.id AND ap.organization_id=a.organization_id
+             AND ap.owner_user_id=a.user_id AND ap.browser_profile=a.browser_profile
+           WHERE a.id=? AND a.organization_id=?`,
+        )
+        .get(accountId, auth.organizationId) as
+        | {
+            paused: number
+            status: string
+            platform: string
+            profile: string | null
+            mode: AutonomyMode
+            ownerActive: number
+          }
+        | undefined
+      if (
+        !liveAcc ||
+        liveAcc.platform !== 'facebook' ||
+        liveAcc.ownerActive !== 1 ||
+        !liveAcc.profile?.trim() ||
+        liveAcc.paused !== 0 ||
+        liveAcc.status !== 'connected' ||
+        liveAcc.mode !== liveCmd.autonomyMode
+      )
+        throw new CentralCommandError(
+          409,
+          'Perfil indisponível ou modo alterado durante a recuperação.',
+          'profile_unavailable',
+          { centralBlock: 'profile_unavailable' },
+        )
+      if (!deps.allowedExtensionAccount(accountId, auth))
+        throw new CentralCommandError(403, 'Perfil não autorizado.', 'account_forbidden')
+      if (deps.jobsIncludeSoldVehicle([job.id], auth.organizationId))
+        throw new CentralCommandError(
+          409,
+          'Veículos vendidos não podem ser publicados.',
+          'vehicle_sold',
+        )
+      if (openResultConflict(db, auth.organizationId, job.id))
+        throw new CentralCommandError(
+          409,
+          'Resultado em conflito. Resolva a ocorrência antes de continuar.',
+          'result_conflict',
+        )
+
+      const refreshed = db
+        .prepare(
+          `UPDATE publication_jobs
+           SET lease_expires_at=datetime('now',?),updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND organization_id=? AND social_account_id=? AND status='filling'
+             AND paused=0 AND extension_visible=1 AND publish_attempt_at IS NULL
+             AND lease_token=? AND lease_owner=? AND execution_tab_id=? AND execution_document=?
+             AND execution_document_id IS NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP`,
+        )
+        .run(
+          `+${leaseSeconds} seconds`,
+          job.id,
+          auth.organizationId,
+          accountId,
+          reservationToken,
+          instanceId,
+          tabId,
+          document,
+        )
+      if (refreshed.changes !== 1)
+        throw new CentralCommandError(
+          409,
+          'A reserva original expirou ou foi alterada durante a recuperação.',
+          'lease_conflict',
+        )
+
+      const autoPublish = liveCmd.autonomyMode === 'full' && liveCmd.autoPublish === 1
+      const autoAdvance = Boolean(settings?.autoAdvance) || autoPublish
+      const fillGroups = Boolean(settings?.fillGroups)
+      deps.recordJobEvent(auth.organizationId, job.id, 'execution_start_recovered', null, {
+        accountId,
+        instanceId,
+        commandUid,
+        tabId,
+        centralProtocol: CENTRAL_PROTOCOL_VERSION,
+        centralRevision: livePolicy.revision,
+        centralMode: liveCmd.autonomyMode,
+      })
+      recordOrchestratorDecision(db, {
+        organizationId: auth.organizationId,
+        accountId,
+        jobId: job.id,
+        commandUid,
+        decision: 'execution_start_recovered',
+        reason: `Resposta perdida de /start recuperada de forma idempotente para o trabalho #${job.id} na aba ${tabId}.`,
+        policyRevision: livePolicy.revision,
+        autonomyMode: liveCmd.autonomyMode,
+        details: { tabId, autoPublish, recovered: true },
+      })
+      db.exec('COMMIT')
+      inTx = false
+
+      return {
+        jobId: job.id,
+        accountId,
+        commandUid,
+        leaseToken: reservationToken,
+        leaseSeconds,
+        tabId,
+        document,
+        recovered: true,
+        centralReservation: {
+          protocol: CENTRAL_PROTOCOL_VERSION,
+          commandUid,
+          revision: livePolicy.revision,
+          mode: liveCmd.autonomyMode,
+          autoPublish,
+          triggerSource: liveCmd.triggerSource,
+        },
+        vehicle: { ...vehicle, title: preparedTitle, description: preparedDescription, images },
+        automation: {
+          autoAdvance,
+          fillGroups,
+          targetGroups,
+          autoPublish,
+        },
+      }
+    }
+
     const guard = centralReservationGuard(
       db,
       auth.organizationId,
@@ -1974,17 +2928,25 @@ export function bindCommandDocument(
   tabId: number,
   document: string,
   documentId: string,
-) {
-  try {
-    db.prepare(
+  options?: { requireMatch?: boolean },
+): boolean {
+  if (!hasCentralCommandsTable(db)) return false
+  const updated = db
+    .prepare(
       `UPDATE central_execution_commands
        SET execution_document_id=?,updated_at=CURRENT_TIMESTAMP
        WHERE organization_id=? AND publication_job_id=? AND reservation_token=?
          AND execution_tab_id=? AND execution_document=? AND delivery_state='started'`,
-    ).run(documentId, org, jobId, leaseToken, tabId, document)
-  } catch {
-    // Table may not exist in older fixtures.
+    )
+    .run(documentId, org, jobId, leaseToken, tabId, document)
+  if (options?.requireMatch && updated.changes !== 1) {
+    throw new CentralCommandError(
+      409,
+      'Não foi possível vincular o documento ao comando central ativo.',
+      'command_bind_failed',
+    )
   }
+  return updated.changes === 1
 }
 
 export function completeExecutionCommand(
@@ -1994,48 +2956,53 @@ export function completeExecutionCommand(
   leaseToken: string,
   outcome: 'completed' | 'awaiting_confirmation' | 'retry_scheduled' | 'error' | 'fenced',
   reason = '',
-) {
-  if (!leaseToken) return
-  try {
-    const row = db
-      .prepare(
-        `SELECT id,command_uid commandUid,social_account_id accountId,policy_revision policyRevision,autonomy_mode autonomyMode
-         FROM central_execution_commands
-         WHERE organization_id=? AND publication_job_id=? AND reservation_token=?
-           AND delivery_state IN ('issued','delivered','acknowledged','started')`,
-      )
-      .get(org, jobId, leaseToken) as
-      | {
-          id: number
-          commandUid: string
-          accountId: number
-          policyRevision: number
-          autonomyMode: string
-        }
-      | undefined
-    if (!row) return
-    const nextState = outcome === 'fenced' ? 'revoked' : 'completed'
-    db.prepare(
+): { updated: boolean; commandUid: string | null } {
+  if (!leaseToken || !hasCentralCommandsTable(db)) return { updated: false, commandUid: null }
+  const row = db
+    .prepare(
+      `SELECT id,command_uid commandUid,social_account_id accountId,policy_revision policyRevision,autonomy_mode autonomyMode
+       FROM central_execution_commands
+       WHERE organization_id=? AND publication_job_id=? AND reservation_token=?
+         AND delivery_state IN ('issued','delivered','acknowledged','started')`,
+    )
+    .get(org, jobId, leaseToken) as
+    | {
+        id: number
+        commandUid: string
+        accountId: number
+        policyRevision: number
+        autonomyMode: string
+      }
+    | undefined
+  if (!row) return { updated: false, commandUid: null }
+  const nextState = outcome === 'fenced' ? 'revoked' : 'completed'
+  const cleanReason = reason.slice(0, 200)
+  const result = db
+    .prepare(
       `UPDATE central_execution_commands
        SET delivery_state=?,completed_at=CURRENT_TIMESTAMP,
            decision_reason=CASE WHEN ?!='' THEN ? ELSE decision_reason END,
            updated_at=CURRENT_TIMESTAMP
-       WHERE id=?`,
-    ).run(nextState, reason.slice(0, 200), reason.slice(0, 200), row.id)
-    recordOrchestratorDecision(db, {
-      organizationId: org,
-      accountId: row.accountId,
-      jobId,
-      commandUid: row.commandUid,
-      decision: outcome === 'fenced' ? 'fenced_uncertain' : 'execution_completed',
-      reason: reason || `Execução do trabalho #${jobId} finalizada (${outcome}).`,
-      policyRevision: row.policyRevision,
-      autonomyMode: row.autonomyMode,
-      details: { outcome },
-    })
-  } catch {
-    // Ignore in bare fixtures without migration 41.
+       WHERE id=? AND delivery_state IN ('issued','delivered','acknowledged','started')`,
+    )
+    .run(nextState, cleanReason, cleanReason, row.id)
+  if (result.changes !== 1) {
+    throw new Error(
+      `Falha ao finalizar comando central ${row.commandUid} do trabalho #${jobId} (changes=${result.changes}).`,
+    )
   }
+  recordOrchestratorDecision(db, {
+    organizationId: org,
+    accountId: row.accountId,
+    jobId,
+    commandUid: row.commandUid,
+    decision: outcome === 'fenced' ? 'fenced_uncertain' : 'execution_completed',
+    reason: reason || `Execução do trabalho #${jobId} finalizada (${outcome}).`,
+    policyRevision: row.policyRevision,
+    autonomyMode: row.autonomyMode,
+    details: { outcome },
+  })
+  return { updated: true, commandUid: row.commandUid }
 }
 
 export function activeCommandForAccount(db: DatabaseSync, org: number, accountId: number) {
@@ -2128,7 +3095,8 @@ export function listCentralOrchestratorHistory(db: DatabaseSync, org: number, li
          LEFT JOIN social_accounts a ON a.id=j.social_account_id AND a.organization_id=e.organization_id
          WHERE e.organization_id=?
            AND e.event_type IN ('stalled_recovered','stalled_exhausted','stalled_publish_ambiguous',
-             'auto_retry_scheduled','late_publish_confirmed','central_command_expired','central_command_revoked','reassigned')
+             'auto_retry_scheduled','late_publish_confirmed','central_command_expired','central_command_revoked',
+             'start_response_lost_recovered','central_command_orphan_reconciled','reassigned')
          ORDER BY e.id DESC LIMIT ?`,
       )
       .all(org, safeLimit)

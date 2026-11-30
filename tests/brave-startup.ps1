@@ -121,4 +121,39 @@ if ($indivOffline -cne 'eligible,not_targeted,not_targeted') { throw ('Perfil of
 $unknownRejected=$false
 try { Get-AutoFlowBravePlan $config $local $snapshot -Recovery -TargetProfileId 99 -IndividualProfileRecovery -Now $now | Out-Null } catch {$unknownRejected=$true}
 if (-not $unknownRejected) { throw 'TargetProfileId desconhecido aceito.' }
-Write-Host 'OK: Brave plan, explicit opt-in, active command fencing, safe individual recovery, mappings, tenant boundary, pause and unresolved work; no browser launched.'
+
+# Periodic individual profile recovery opt-in, active window guard, auth/security and local pause fencing
+$config | Add-Member -NotePropertyName individualProfileRecovery -NotePropertyValue 'true' -Force
+$badIndivOptIn=$false
+try { Get-AutoFlowBravePlan $config $local $snapshot -Recovery -BraveRunning -Now $now | Out-Null } catch {$badIndivOptIn=$true}
+if (-not $badIndivOptIn) { throw 'individualProfileRecovery textual aceito.' }
+$config.individualProfileRecovery=$true
+
+# Heartbeat stale (> 5 min), BUT profile directory is still listed in Local State last_active_profiles -> MUST NOT assume window closed!
+$local.profile | Add-Member -NotePropertyName last_active_profiles -NotePropertyValue @('Default') -Force
+$snapshot.accounts[0].lastSeenAt=$now.AddMinutes(-30).ToString('o')
+$snapshot.accounts[1].review=0
+$snapshot.accounts[1] | Add-Member -NotePropertyName lastSeenAt -NotePropertyValue $now.AddMinutes(-30).ToString('o') -Force
+$periodicWhileRunning=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery -BraveRunning -Now $now | ForEach-Object {$_.state}) -join ','
+if ($periodicWhileRunning -cne 'profile_window_possibly_open,eligible,disabled') { throw ('Ausencia de heartbeat nao deveria presumir janela fechada: '+$periodicWhileRunning) }
+
+# Explicit RunningProfileDirectories also prevents duplicate launch
+$local.profile.last_active_profiles=@()
+$runningDirsCheck=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery -BraveRunning -RunningProfileDirectories @('Profile 1') -Now $now | ForEach-Object {$_.state}) -join ','
+if ($runningDirsCheck -cne 'eligible,profile_window_possibly_open,disabled') { throw ('RunningProfileDirectories deveria bloquear perfil ativo: '+$runningDirsCheck) }
+
+# Local pause and Facebook auth/security checkpoint from central_executor_presence block recovery
+$snapshot.accounts[0] | Add-Member -NotePropertyName localPause -NotePropertyValue 'operator_pause' -Force
+$localPausedPlan=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery -BraveRunning -Now $now | ForEach-Object {$_.state}) -join ','
+if ($localPausedPlan -cne 'local_paused,eligible,disabled') { throw ('Pausa local deveria bloquear recuperacao Brave: '+$localPausedPlan) }
+$snapshot.accounts[0].localPause='authentication_required'
+$authBlockedPlan=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery -BraveRunning -Now $now | ForEach-Object {$_.state}) -join ','
+if ($authBlockedPlan -cne 'auth_or_security_required,eligible,disabled') { throw ('Autenticacao pendente deveria bloquear recuperacao Brave: '+$authBlockedPlan) }
+$snapshot.accounts[0].localPause='none'
+$snapshot.accounts[0] | Add-Member -NotePropertyName facebookReady -NotePropertyValue 0 -Force
+$snapshot.accounts[0] | Add-Member -NotePropertyName facebookReason -NotePropertyValue 'facebook_checkpoint_required' -Force
+$checkpointPlan=@(Get-AutoFlowBravePlan $config $local $snapshot -Recovery -BraveRunning -Now $now | ForEach-Object {$_.state}) -join ','
+if ($checkpointPlan -cne 'auth_or_security_required,eligible,disabled') { throw ('Verificacao de seguranca Facebook deveria bloquear recuperacao Brave: '+$checkpointPlan) }
+$snapshot.accounts[0].facebookReady=1; $snapshot.accounts[0].facebookReason=''
+
+Write-Host 'OK: Brave plan, explicit opt-in, active command fencing, safe periodic individual recovery, active window guard, auth/security & local pause fencing, mappings, tenant boundary, pause and unresolved work; no browser launched.'

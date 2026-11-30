@@ -3,6 +3,7 @@ import {
   ambiguousPublicationReport,
 } from '../services/publication-evidence.ts'
 import { openResultConflict } from '../services/result-conflicts.ts'
+import { completeExecutionCommand } from '../services/central-orchestrator.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
 
@@ -470,13 +471,14 @@ export async function handlePublicationReadRoute(
       })
     const job = db
       .prepare(
-        `SELECT id,status,started_at startedAt,lease_expires_at leaseExpiresAt,publish_attempt_at publishAttemptAt,fill_report fillReport,retry_count retryCount,COALESCE(max_retries,(SELECT max_retries FROM organization_settings WHERE organization_id=?),3) maxRetries FROM publication_jobs WHERE id=? AND organization_id=?`,
+        `SELECT id,status,started_at startedAt,lease_token leaseToken,lease_expires_at leaseExpiresAt,publish_attempt_at publishAttemptAt,fill_report fillReport,retry_count retryCount,COALESCE(max_retries,(SELECT max_retries FROM organization_settings WHERE organization_id=?),3) maxRetries FROM publication_jobs WHERE id=? AND organization_id=?`,
       )
       .get(auth.organizationId, Number(recoverPublication[1]), auth.organizationId) as
       | {
           id: number
           status: string
           startedAt?: string
+          leaseToken?: string | null
           leaseExpiresAt?: string
           publishAttemptAt?: string
           fillReport?: string
@@ -534,6 +536,15 @@ export async function handlePublicationReadRoute(
           maxRetries: job.maxRetries,
           recoveredBy: 'manual',
         })
+        if (job.leaseToken)
+          completeExecutionCommand(
+            db,
+            auth.organizationId,
+            job.id,
+            job.leaseToken,
+            'fenced',
+            'manual_recover_ambiguous',
+          )
         db.exec('COMMIT')
       } catch (error) {
         db.exec('ROLLBACK')
@@ -558,6 +569,15 @@ export async function handlePublicationReadRoute(
           maxRetries: job.maxRetries,
           recoveredBy: 'manual',
         })
+        if (job.leaseToken)
+          completeExecutionCommand(
+            db,
+            auth.organizationId,
+            job.id,
+            job.leaseToken,
+            'error',
+            'manual_recover_exhausted',
+          )
       } else {
         db.prepare(
           "UPDATE publication_jobs SET status='pending',paused=0,extension_visible=1,error_code=NULL,fill_report='',last_lease_token=NULL,publish_attempt_at=NULL,started_at=NULL,filled_at=NULL,retry_count=retry_count+1,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?",
@@ -571,6 +591,15 @@ export async function handlePublicationReadRoute(
           maxRetries: job.maxRetries,
           recoveredBy: 'manual',
         })
+        if (job.leaseToken)
+          completeExecutionCommand(
+            db,
+            auth.organizationId,
+            job.id,
+            job.leaseToken,
+            'retry_scheduled',
+            'manual_recover_requeued',
+          )
       }
       db.exec('COMMIT')
     } catch (error) {

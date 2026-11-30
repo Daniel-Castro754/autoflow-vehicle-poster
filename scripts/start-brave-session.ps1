@@ -35,6 +35,32 @@ function Write-BraveResult($state,$profiles=@()) {
 }
 function Test-Maintenance { return ((Test-Path -LiteralPath $maintenance) -or (Test-Path -LiteralPath $pause)) }
 function Test-BraveRunning { return ($null -ne (Get-Process -Name 'brave' -ErrorAction SilentlyContinue)) }
+function Get-BraveRunningProfileDirectories($localState) {
+    # Pure read-only inspection of Local State active profile markers and Brave
+    # process command lines. Never modifies or terminates any Brave process.
+    $dirs=New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    if ($null -ne $localState -and $null -ne $localState.PSObject.Properties['profile'] -and $null -ne $localState.profile) {
+        $lastActive=$localState.profile.PSObject.Properties['last_active_profiles']
+        if ($null -ne $lastActive -and $lastActive.Value -is [array]) {
+            foreach ($entry in $lastActive.Value) {
+                if ($entry -is [string] -and $entry.Trim().Length -gt 0) { [void]$dirs.Add($entry.Trim()) }
+            }
+        }
+    }
+    try {
+        $procs=Get-CimInstance -ClassName Win32_Process -Filter "Name='brave.exe'" -ErrorAction SilentlyContinue
+        foreach ($proc in @($procs)) {
+            $cmd=[string]$proc.CommandLine
+            if ($cmd -match '--profile-directory=(?:"([^"]+)"|([^\s]+))') {
+                $matched=if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+                if ($matched -and $matched.Trim().Length -gt 0) { [void]$dirs.Add($matched.Trim()) }
+            }
+        }
+    } catch {
+        # Best-effort advisory evidence only.
+    }
+    return @($dirs)
+}
 function Test-BraveApi {
     $probe=Invoke-LocalDocker 'inspect --format "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{index .Config.Labels \"com.docker.compose.project\"}}|{{index .Config.Labels \"com.docker.compose.service\"}}|{{.HostConfig.RestartPolicy.Name}}" autoflow-vehicle-poster'
     if (-not $probe.Ok -or (Get-AutoFlowStartupState $probe.Output) -ne 'ready') { return $false }
@@ -68,8 +94,11 @@ try {
  const policy=o.length===1?d.prepare('SELECT central_managed managed,enabled,revision FROM autonomy_policies WHERE organization_id=?').get(o[0].id):null;
  const settings=o.length===1?d.prepare('SELECT autopilot_enabled legacyAutopilot FROM organization_settings WHERE organization_id=?').get(o[0].id):null;
  const hasCommands=Boolean(d.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='central_execution_commands'").get());
+ const hasPresence=Boolean(d.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='central_executor_presence'").get());
  const cmdSubquery=hasCommands?"(SELECT COUNT(*) FROM central_execution_commands c WHERE c.organization_id=a.organization_id AND c.social_account_id=a.id AND c.delivery_state IN ('issued','delivered','acknowledged','started'))":"0";
- const accounts=o.length===1?d.prepare(`SELECT a.id,a.browser_profile browserProfile,a.platform,a.status,a.last_seen_at lastSeenAt,COALESCE(a.automation_paused,0) paused,a.last_consumer_auto_run lastConsumerAutoRun,COALESCE(u.active,0) ownerActive,COALESCE(p.mode,'disabled') mode,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND (j.status='filling' OR (j.lease_expires_at IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP))) active,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND j.status='awaiting_confirmation') review,${cmdSubquery} activeCommands FROM social_accounts a LEFT JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id LEFT JOIN autonomy_profile_policies p ON p.account_id=a.id AND p.organization_id=a.organization_id AND p.owner_user_id=a.user_id AND p.browser_profile=a.browser_profile WHERE a.organization_id=? ORDER BY a.id LIMIT 251`).all(o[0].id):[];
+ const presenceCols=hasPresence?",ep.local_pause localPause,ep.facebook_ready facebookReady,ep.facebook_reason facebookReason":",'' localPause,NULL facebookReady,'' facebookReason";
+ const presenceJoin=hasPresence?"LEFT JOIN central_executor_presence ep ON ep.organization_id=a.organization_id AND ep.account_id=a.id":"";
+ const accounts=o.length===1?d.prepare(`SELECT a.id,a.browser_profile browserProfile,a.platform,a.status,a.last_seen_at lastSeenAt,COALESCE(a.automation_paused,0) paused,a.last_consumer_auto_run lastConsumerAutoRun,COALESCE(u.active,0) ownerActive,COALESCE(p.mode,'disabled') mode,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND (j.status='filling' OR (j.lease_expires_at IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP))) active,(SELECT COUNT(*) FROM publication_jobs j WHERE j.organization_id=a.organization_id AND j.social_account_id=a.id AND j.status='awaiting_confirmation') review,${cmdSubquery} activeCommands${presenceCols} FROM social_accounts a LEFT JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id LEFT JOIN autonomy_profile_policies p ON p.account_id=a.id AND p.organization_id=a.organization_id AND p.owner_user_id=a.user_id AND p.browser_profile=a.browser_profile ${presenceJoin} WHERE a.organization_id=? ORDER BY a.id LIMIT 251`).all(o[0].id):[];
  d.exec('COMMIT');
  console.log(JSON.stringify({organizationCount:o.length,organizationId:o.length===1?o[0].id:null,policy,legacyAutopilot:settings?.legacyAutopilot??null,accounts}));
 } finally {d.close()}
@@ -90,14 +119,17 @@ try {
     if (-not $locked) { Write-Output '{"state":"busy"}'; return }
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw 'Configuracao local ausente.' }
     if (Test-Maintenance) { Write-BraveResult 'maintenance'; return }
-    if (-not $PlanOnly -and -not $AllowIndividualProfileLaunch -and (Test-BraveRunning)) { Write-BraveResult 'browser_already_running'; return }
+    $config=Read-BraveJson $configPath 8192
+    $individualOptIn=($null -ne $config.PSObject.Properties['individualProfileRecovery'] -and $config.individualProfileRecovery -eq $true)
+    $allowIndividual=($AllowIndividualProfileLaunch.IsPresent -or ($Recovery.IsPresent -and $individualOptIn))
+    $braveRunningNow=(Test-BraveRunning)
+    if (-not $PlanOnly -and -not $allowIndividual -and $braveRunningNow) { Write-BraveResult 'browser_already_running'; return }
     if ($Recovery -and -not $PlanOnly -and (Test-Path -LiteralPath $attemptPath)) {
         $previous=Read-BraveJson $attemptPath 4096
         if ($null -eq $previous) { Write-BraveResult 'recovery_state_invalid'; return }
         $recoveryState=Get-AutoFlowBraveRecoveryState $previous ([DateTime]::UtcNow)
         if ($recoveryState -cne 'eligible') { Write-BraveResult $recoveryState; return }
     }
-    $config=Read-BraveJson $configPath 8192
     $data=Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data'
     $local=Read-BraveJson (Join-Path $data 'Local State') 16777216
     $deadline=[DateTime]::UtcNow.AddSeconds($WaitSeconds)
@@ -107,7 +139,10 @@ try {
         if ($PlanOnly -or $Recovery -or [DateTime]::UtcNow -ge $deadline) { Write-BraveResult 'api_unavailable'; exit 1 }
         Start-Sleep -Seconds 5
     } while ($true)
-    $plan=@(Get-AutoFlowBravePlan $config $local (Get-BraveSnapshot) -Recovery:$Recovery -TargetProfileId $TargetProfileId -IndividualProfileRecovery:$AllowIndividualProfileLaunch)
+    $braveRunningNow=(Test-BraveRunning)
+    $runningDirs=if ($braveRunningNow) { @(Get-BraveRunningProfileDirectories $local) } else { @() }
+    $useIndividualPlan=($AllowIndividualProfileLaunch.IsPresent -or ($Recovery.IsPresent -and $individualOptIn -and $braveRunningNow))
+    $plan=@(Get-AutoFlowBravePlan $config $local (Get-BraveSnapshot) -Recovery:$Recovery -TargetProfileId $TargetProfileId -IndividualProfileRecovery:$useIndividualPlan -BraveRunning:$braveRunningNow -RunningProfileDirectories $runningDirs)
     if ($PlanOnly) { Write-BraveResult 'plan_only' $plan; return }
     $candidates=@(
         (Join-Path $env:ProgramFiles 'BraveSoftware\Brave-Browser\Application\brave.exe')
@@ -118,7 +153,7 @@ try {
     }
     $exe=$candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
     if (-not $exe) { Write-BraveResult 'browser_missing'; exit 1 }
-    if (-not $AllowIndividualProfileLaunch -and (Test-BraveRunning)) { Write-BraveResult 'browser_already_running'; return }
+    if (-not $allowIndividual -and (Test-BraveRunning)) { Write-BraveResult 'browser_already_running'; return }
     $results=@()
     $recoveryCharged=$false
     foreach ($p in $plan) {
@@ -128,7 +163,11 @@ try {
             # Opening a window is not permission to unpause or publish.
             if ((Test-Maintenance) -or -not (Test-BraveApi)) { $decision='launch_deferred' }
             else {
-                $fresh=@(Get-AutoFlowBravePlan $config (Read-BraveJson (Join-Path $data 'Local State') 16777216) (Get-BraveSnapshot) -Recovery:$Recovery -TargetProfileId $TargetProfileId -IndividualProfileRecovery:$AllowIndividualProfileLaunch | Where-Object {$_.id -eq $p.id})
+                $freshLocal=Read-BraveJson (Join-Path $data 'Local State') 16777216
+                $freshBraveRunning=(Test-BraveRunning)
+                $freshRunningDirs=if ($freshBraveRunning) { @(Get-BraveRunningProfileDirectories $freshLocal) } else { @() }
+                $freshUseIndividual=($AllowIndividualProfileLaunch.IsPresent -or ($Recovery.IsPresent -and $individualOptIn -and $freshBraveRunning))
+                $fresh=@(Get-AutoFlowBravePlan $config $freshLocal (Get-BraveSnapshot) -Recovery:$Recovery -TargetProfileId $TargetProfileId -IndividualProfileRecovery:$freshUseIndividual -BraveRunning:$freshBraveRunning -RunningProfileDirectories $freshRunningDirs | Where-Object {$_.id -eq $p.id})
                 $decision=$fresh[0].state
                 if ($decision -eq 'eligible') {
                     if (-not (Test-Path -LiteralPath (Join-Path $data $p.directory) -PathType Container)) { $decision='mapping_unconfirmed' }
@@ -136,7 +175,7 @@ try {
                     else {
                         if ($Recovery -and -not $recoveryCharged) {
                             # Durable cooldown before requesting the first window.
-                            if (-not $AllowIndividualProfileLaunch -and (Test-BraveRunning)) { Write-BraveResult 'browser_already_running'; return }
+                            if (-not $allowIndividual -and (Test-BraveRunning)) { Write-BraveResult 'browser_already_running'; return }
                             Save-AutoFlowJsonAtomic $attemptPath (([pscustomobject]@{version=1;attemptAt=[DateTime]::UtcNow.ToString('o')}) | ConvertTo-Json -Compress)
                             $recoveryCharged=$true
                         }

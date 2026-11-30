@@ -23,6 +23,7 @@ Antes de alterar a instalação principal:
      3. Extensão subordinada (Protocolo 3) e recuperação centralizada (`feat/central-autonomy-modes-and-executor`).
      4. Diagnóstico de perfis, recuperação individual Brave, painel `CentralAutonomyPanel` e Telegram `/fila` (`feat/central-panel-brave-telegram`).
      5. Regressão completa e documentação (`docs/central-autonomy-migration-rollout`).
+     6. Consolidação final de confiabilidade e endurecimento (`fix/central-autonomy-final-hardening`): readiness fail-closed, revisão estrita, transações atômicas, recuperação idempotente de `/start`, reconciliação de comandos órfãos, evidências tardias/conflitantes, Protocolo 3 rigoroso, recuperação periódica segura do Brave e diagnóstico em 8 dimensões.
 2. **Registrar a versão instalada atualmente** (commit atual em produção, ex.: `git rev-parse HEAD`, e versão do schema SQLite).
 3. **Executar backup online verificável** pelo painel (`Saúde e prontidão` → `Criar backup` e `Verificar backup`) ou via script `scripts/backup.mjs`, confirmando a preservação de:
    - `data/autoflow.db` (SQLite)
@@ -88,7 +89,8 @@ Na auditoria somente leitura realizada antes da implantação, os trabalhos hist
    - Desativar `Piloto automático recorrente` (`autopilot_enabled = 0`) e `Publicação automática` (`auto_publish = 0`) pelo painel de Configurações.
    - Confirmar zero trabalhos em `filling` e zero leases ativos.
 2. **Executar o cutover parado pela Central de Autonomia:**
-   - Conferir que `activationReadiness.ready === true` (zero bloqueadores).
+   - Conferir que `activationReadiness.ready === true` (zero bloqueadores, incluindo ausência de `command_state_unavailable`, `active_work` e `compatible_extension_required`).
+   - Confirmar no painel a linha `Política: enviada rev. X · recebida rev. X` para ao menos um perfil Protocolo 3 conectado.
    - Clicar em **Preparar controle central (inicialmente parado)** e confirmar (`confirm: "activate_managed_stopped"`).
    - Confirmar que a revisão avançou, `enforcement = managed_guard`, `enabled = false` e nenhuma execução foi disparada.
 3. **Homologar modo `manual` (1 perfil saudável):**
@@ -127,10 +129,15 @@ Em caso de comportamento inesperado durante ou após o cutover:
    - Consultar `GET /api/operations/autonomy/history` e o painel de **Decisões recentes / Recuperações**.
    - Exportar o diagnóstico local da extensão (`Exportar diagnóstico` no popup) se necessário.
    - Preservar logs do container (`docker logs autoflow-vehicle-poster`), banco SQLite, uploads e backup pré-migração.
-3. **O que NÃO fazer:**
-   - Não executar `DELETE`/`UPDATE` manual em `publication_jobs`, `autonomy_policies` ou `publication_listing_ledger`.
-   - Não voltar o código para versão anterior ao schema 41 apontando para o mesmo banco migrado.
-   - Somente restaurar backup completo em janela planejada se houver corrupção comprovada — sempre validando antes com o procedimento isolado (`docs/ISOLATED_BACKUP_RESTORE_DRILL.md`).
+
+- **Validação de integridade após incidentes / recuperação:**
+  - Comandos `started` órfãos (após reinicialização abrupta, queda de comunicação ou expiração de reserva) são reconciliados automaticamente na inicialização do servidor, no health monitor e no scheduler — **nunca** liberando trabalhos com `publish_attempt_at`, conflito aberto ou veículo vendido.
+  - Em falhas transitórias de persistência durante `/fill-result`, a transação SQLite realiza rollback completo; a fila durável `pendingResults` na extensão retém o resultado para reenvio automático assim que o banco voltar a responder.
+  - Evidências tardias ou contraditórias de execuções anteriores não sobrescrevem conflitos abertos nem o ledger; resultados conflitantes entram em quarentena (`409`) até revisão humana em **Publicações**.
+- **O que NÃO fazer:**
+  - Não executar `DELETE`/`UPDATE` manual em `publication_jobs`, `autonomy_policies` ou `publication_listing_ledger`.
+  - Não voltar o código para versão anterior ao schema 41 apontando para o mesmo banco migrado.
+  - Somente restaurar backup completo em janela planejada se houver corrupção comprovada — sempre validando antes com o procedimento isolado (`docs/ISOLATED_BACKUP_RESTORE_DRILL.md`).
 
 ---
 
@@ -146,5 +153,7 @@ Em caso de comportamento inesperado durante ou após o cutover:
 - [ ] Fila continua operando após indisponibilidades temporárias recuperáveis.
 - [ ] Telegram Commander responde `/autonomia`, `/status`, `/fila`, `/supervisao` e `/pausar_autonomia` com escopo e auditoria.
 - [ ] Todos os checks do GitHub Actions CI verdes.
+- [ ] `managementReadiness` fail-closed (`command_state_unavailable`), confirmação estrita de revisão (`sent`/`received`/`applied`), transações atômicas, recuperação idempotente de `/start` e reconciliação de comandos órfãos verificados nos testes automatizados.
+- [ ] Painel diferencia os 8 estados operacionais reais por perfil (conectada, autenticação confirmada, disponível, autorizado, elegível, em execução, bloqueado, em recuperação).
 - [ ] Backup verificado e documentação de migração atualizada.
 - [ ] Homologação em navegador real concluída pelo operador.

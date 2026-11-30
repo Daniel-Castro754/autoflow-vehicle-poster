@@ -23,6 +23,7 @@ type Profile = {
   label: string
   browserProfile: string | null
   ownerId: number
+  ownerActive: number
   platform: string
   accountStatus: string
   lastSeenAt: string | null
@@ -96,11 +97,14 @@ function policy(db: DatabaseSync, org: number) {
   if (!row) throw new AutonomyPolicyError(404, 'Organização sem política de autonomia.')
   return row
 }
-const profileSelect = `SELECT a.id,substr(a.label,1,120) label,a.browser_profile browserProfile,a.user_id ownerId,a.platform,
+const profileSelect = `SELECT a.id,substr(a.label,1,120) label,a.browser_profile browserProfile,a.user_id ownerId,
+  COALESCE(u.active,0) ownerActive,a.platform,
   a.status accountStatus,a.last_seen_at lastSeenAt,COALESCE(a.automation_paused,0) automationPaused,
   a.automation_pause_reason automationPauseReason,
   COALESCE(p.mode,'disabled') mode,p.updated_at updatedAt
-  FROM social_accounts a LEFT JOIN autonomy_profile_policies p
+  FROM social_accounts a
+  LEFT JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
+  LEFT JOIN autonomy_profile_policies p
     ON p.account_id=a.id AND p.organization_id=a.organization_id AND p.owner_user_id=a.user_id
       AND p.browser_profile=a.browser_profile
   WHERE a.organization_id=?`
@@ -132,7 +136,7 @@ function common(p: Policy) {
       : 'Política em preparação; não altera consumo, pausas ou publicação existentes. Nenhuma autorização operacional emitida.',
   }
 }
-function managementReadiness(db: DatabaseSync, org: number, p: Policy, rows: Profile[]) {
+export function managementReadiness(db: DatabaseSync, org: number, p: Policy, rows: Profile[]) {
   const settings = db
     .prepare(
       'SELECT autopilot_enabled autopilot,auto_publish autoPublish FROM organization_settings WHERE organization_id=?',
@@ -143,16 +147,29 @@ function managementReadiness(db: DatabaseSync, org: number, p: Policy, rows: Pro
       "SELECT COUNT(*) count FROM publication_jobs WHERE organization_id=? AND (status='filling' OR (lease_expires_at IS NOT NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP))",
     )
     .get(org) as { count: number }
-  let activeCommands: number
+  let activeCommands: number | null
+  let commandStateUnavailable = false
   try {
     const row = db
       .prepare(
         "SELECT COUNT(*) count FROM central_execution_commands WHERE organization_id=? AND delivery_state IN ('issued','delivered','acknowledged','started')",
       )
-      .get(org) as { count: number }
-    activeCommands = row.count
+      .get(org) as { count?: number } | undefined
+    if (
+      !row ||
+      typeof row.count !== 'number' ||
+      !Number.isSafeInteger(row.count) ||
+      row.count < 0
+    ) {
+      activeCommands = null
+      commandStateUnavailable = true
+    } else {
+      activeCommands = row.count
+    }
   } catch {
-    activeCommands = 0
+    // Fail closed: never treat a failed query on active commands as zero active work.
+    activeCommands = null
+    commandStateUnavailable = true
   }
   const compatible = rows
     .slice(0, 250)
@@ -164,15 +181,19 @@ function managementReadiness(db: DatabaseSync, org: number, p: Policy, rows: Pro
     .map((row) => row.id)
   const blockers: string[] = []
   if (p.centralManaged) blockers.push('already_managed')
+  if (commandStateUnavailable) blockers.push('command_state_unavailable')
   if (!settings || settings.autopilot !== 0 || settings.autoPublish !== 0)
     blockers.push('legacy_automation_enabled')
-  if (activeWork.count > 0 || activeCommands > 0) blockers.push('active_work')
+  if (activeWork.count > 0 || (activeCommands !== null && activeCommands > 0))
+    blockers.push('active_work')
   if (rows.length > 250) blockers.push('inventory_limit')
   if (!compatible.length) blockers.push('compatible_extension_required')
   return {
     ready: blockers.length === 0,
     blockers,
-    activeWork: activeWork.count + activeCommands,
+    activeWork: commandStateUnavailable ? null : activeWork.count + (activeCommands ?? 0),
+    activeCommands,
+    commandStateUnavailable,
     compatibleAccountIds: compatible,
   }
 }
@@ -246,6 +267,34 @@ function profileExecutorDiagnostics(
     )
     .get(org, row.id) as { jobId: number; errorCode: string; at: string } | undefined
 
+  const recoveringRetryRow = db
+    .prepare(
+      `SELECT id jobId,scheduled_at scheduledAt
+       FROM publication_jobs
+       WHERE organization_id=? AND social_account_id=? AND status='pending'
+         AND paused=0 AND extension_visible=1 AND retry_count>0
+         AND scheduled_at IS NOT NULL AND datetime(scheduled_at)>CURRENT_TIMESTAMP
+       ORDER BY datetime(scheduled_at) ASC, id ASC LIMIT 1`,
+    )
+    .get(org, row.id) as { jobId: number; scheduledAt: string } | undefined
+
+  const recentRecoveryEvent = !recoveringRetryRow
+    ? (db
+        .prepare(
+          `SELECT e.publication_job_id jobId,e.created_at createdAt
+           FROM publication_job_events e
+           JOIN publication_jobs j ON j.id=e.publication_job_id AND j.organization_id=e.organization_id
+           WHERE e.organization_id=? AND j.social_account_id=?
+             AND datetime(e.created_at)>=datetime('now','-15 minutes')
+             AND e.event_type IN (
+               'stalled_recovered','auto_retry_scheduled','central_command_expired',
+               'start_response_lost_recovered','central_command_orphan_reconciled'
+             )
+           ORDER BY e.id DESC LIMIT 1`,
+        )
+        .get(org, row.id) as { jobId: number; createdAt: string } | undefined)
+    : undefined
+
   const fbReason = livePresence?.facebookReason || ''
   let authState:
     | 'ok'
@@ -295,6 +344,10 @@ function profileExecutorDiagnostics(
     availability = 'offline'
     blockReason = 'Perfil sem associação com diretório Brave.'
     nextPlannedAction = 'Associar perfil do Brave em Equipe e contas'
+  } else if (row.ownerActive !== 1) {
+    availability = 'offline'
+    blockReason = 'Usuário responsável por este perfil está inativo.'
+    nextPlannedAction = 'Reativar ou reatribuir responsável do perfil'
   } else if (row.automationPaused) {
     availability = 'server_paused'
     blockReason = row.automationPauseReason || 'Automação pausada no servidor.'
@@ -350,6 +403,8 @@ function profileExecutorDiagnostics(
     nextPlannedAction = capacity.nextAllowedAt
       ? `Próxima liberação em ${capacity.nextAllowedAt}`
       : 'Aguardar intervalo operacional'
+  } else if (recoveringRetryRow) {
+    nextPlannedAction = `Em recuperação (backoff até ${recoveringRetryRow.scheduledAt} para trabalho #${recoveringRetryRow.jobId})`
   } else if (pendingCountRow.count > 0) {
     nextPlannedAction = pendingCountRow.nextScheduledAt
       ? `Próximo agendamento em ${pendingCountRow.nextScheduledAt}`
@@ -361,10 +416,75 @@ function profileExecutorDiagnostics(
     blockReason = lastDecision.reason
   }
 
+  // Distinct evidence-backed operational diagnostics (never inferred solely from desired config).
+  const authConfirmed = extensionConnected && authState === 'ok'
+  const profileExecuting =
+    executionState === 'filling' ||
+    executionState === 'command_issued' ||
+    executionState === 'command_acknowledged'
+  const profileAvailable =
+    Boolean(row.browserProfile?.trim()) &&
+    row.platform === 'facebook' &&
+    row.ownerActive === 1 &&
+    extensionConnected &&
+    !row.automationPaused &&
+    (!sync.localPause || sync.localPause === 'none') &&
+    authState !== 'extension_auth_required' &&
+    authState !== 'facebook_auth_required' &&
+    authState !== 'security_checkpoint' &&
+    currentJobRow?.status !== 'awaiting_confirmation' &&
+    (observed?.reviewJobs ?? 0) === 0
+  const profileAuthorized =
+    p.centralManaged === 1 && p.enabled === 1 && ['manual', 'supervised', 'full'].includes(row.mode)
+  const profileBlocked =
+    !profileExecuting &&
+    (blockReason !== null ||
+      availability === 'server_paused' ||
+      availability === 'local_paused' ||
+      availability === 'review_blocked' ||
+      availability === 'auth_required' ||
+      availability === 'security_check')
+  const profileRecovering =
+    !profileExecuting &&
+    !profileBlocked &&
+    Boolean(recoveringRetryRow || (recentRecoveryEvent && extensionConnected))
+  const profileEligibleForExecution =
+    profileAvailable &&
+    profileAuthorized &&
+    sync.protocol === 3 &&
+    sync.state === 'received' &&
+    !profileExecuting &&
+    !profileBlocked &&
+    !capacity.blockedByDailyLimit &&
+    capacity.retryAfterSeconds === 0
+  const operationalState:
+    'executing' | 'blocked' | 'recovering' | 'eligible' | 'available_standby' | 'offline' =
+    profileExecuting
+      ? 'executing'
+      : profileBlocked
+        ? 'blocked'
+        : profileRecovering
+          ? 'recovering'
+          : profileEligibleForExecution
+            ? 'eligible'
+            : profileAvailable
+              ? 'available_standby'
+              : 'offline'
+
   return {
     executor: {
       availability,
+      operationalState,
       extensionConnected,
+      authConfirmed,
+      profileAvailable,
+      profileAuthorized,
+      profileEligibleForExecution,
+      profileExecuting,
+      profileBlocked,
+      profileRecovering,
+      recoveringJobId: recoveringRetryRow?.jobId ?? recentRecoveryEvent?.jobId ?? null,
+      recoveryUntil: recoveringRetryRow?.scheduledAt ?? null,
       lastSeenAt: row.lastSeenAt,
       protocolVersion: sync.protocol,
       protocolCompatible: sync.protocol === 3,
@@ -427,6 +547,19 @@ export function autonomyPolicyReport(db: DatabaseSync, org: number) {
       lastDecision,
       now,
     )
+    const policySync = {
+      sentRevision: p.revision,
+      receivedRevision: sync.receivedRevision,
+      appliedRevision: application?.revision ?? null,
+      state:
+        application?.revision === p.revision
+          ? ('applied' as const)
+          : sync.state === 'received'
+            ? ('received_not_applied' as const)
+            : sync.state === 'awaiting_revision'
+              ? ('sent_awaiting_receipt' as const)
+              : ('not_reported' as const),
+    }
     return {
       ...viewProfile(row, Boolean(p.enabled)),
       observed: obs,
@@ -434,6 +567,7 @@ export function autonomyPolicyReport(db: DatabaseSync, org: number) {
         ...sync,
         applied: application !== null,
       },
+      policySync,
       application,
       acknowledgedRevision: application?.revision ?? null,
       pauseRelease: pauseReleaseStatus(db, org, row.id, p.revision, now),
@@ -455,7 +589,7 @@ export function autonomyPolicyReport(db: DatabaseSync, org: number) {
       .prepare(
         `SELECT COUNT(*) count FROM publication_job_events
          WHERE organization_id=? AND datetime(created_at)>=datetime('now','-24 hours')
-           AND event_type IN ('stalled_recovered','auto_retry_scheduled','late_publish_confirmed','central_command_expired','reassigned')`,
+           AND event_type IN ('stalled_recovered','auto_retry_scheduled','late_publish_confirmed','central_command_expired','start_response_lost_recovered','central_command_orphan_reconciled','reassigned')`,
       )
       .get(org) as { count: number }
   ).count
@@ -562,6 +696,8 @@ export function activateCentralManagement(
     const inventory = db.prepare(profileSelect + ' ORDER BY a.id LIMIT 251').all(org) as Profile[]
     const readiness = managementReadiness(db, org, before, inventory)
     const messages: Record<string, string> = {
+      command_state_unavailable:
+        'Não foi possível verificar comandos ativos no orquestrador central. Corrija a integridade do banco antes de ativar.',
       legacy_automation_enabled:
         'Desative o piloto recorrente e a publicação automática legada antes da migração.',
       active_work: 'Há execução ou reserva ativa. Aguarde a conclusão e preserve as evidências.',

@@ -18,7 +18,18 @@ type ExecutorDiagnostics = {
     | 'review_blocked'
     | 'auth_required'
     | 'security_check'
+  operationalState?:
+    'executing' | 'blocked' | 'recovering' | 'eligible' | 'available_standby' | 'offline'
   extensionConnected: boolean
+  authConfirmed?: boolean
+  profileAvailable?: boolean
+  profileAuthorized?: boolean
+  profileEligibleForExecution?: boolean
+  profileExecuting?: boolean
+  profileBlocked?: boolean
+  profileRecovering?: boolean
+  recoveringJobId?: number | null
+  recoveryUntil?: string | null
   lastSeenAt: string | null
   protocolVersion: number | null
   protocolCompatible: boolean
@@ -69,6 +80,12 @@ type Profile = {
     protocol: number | null
     localPause: string | null
     observedAt: string | null
+  }
+  policySync?: {
+    sentRevision: number
+    receivedRevision: number | null
+    appliedRevision: number | null
+    state: 'applied' | 'received_not_applied' | 'sent_awaiting_receipt' | 'not_reported'
   }
   application: { revision: number; running: boolean; reportedAt: string } | null
   pauseRelease: { eligible: boolean; pauseId: string | null; pending: boolean }
@@ -135,12 +152,16 @@ type Report = {
   activationReadiness: {
     ready: boolean
     blockers: string[]
-    activeWork: number
+    activeWork: number | null
+    activeCommands?: number | null
+    commandStateUnavailable?: boolean
     compatibleAccountIds: number[]
   }
 }
 
 const blockers: Record<string, string> = {
+  command_state_unavailable:
+    'Não foi possível verificar comandos ativos no orquestrador central. Ativação bloqueada por segurança.',
   legacy_automation_enabled:
     'Desative piloto recorrente e publicação automática nas Configurações.',
   active_work: 'Há trabalhos ou reservas ativos. Aguarde a conclusão.',
@@ -189,6 +210,17 @@ const executionLabels: Record<ExecutorDiagnostics['executionState'], string> = {
   filling: 'Preenchendo',
   awaiting_confirmation: 'Aguardando confirmação',
   error: 'Com erro',
+}
+const operationalStateLabels: Record<
+  NonNullable<ExecutorDiagnostics['operationalState']>,
+  string
+> = {
+  executing: 'Em execução',
+  blocked: 'Bloqueado',
+  recovering: 'Em recuperação',
+  eligible: 'Elegível para execução',
+  available_standby: 'Disponível (sem autorização de despacho)',
+  offline: 'Offline / indisponível',
 }
 
 function formatDateTime(value: string | null | undefined) {
@@ -660,14 +692,43 @@ export function CentralAutonomyPanel({ api }: { api: Api }) {
                     <p className="health-note">
                       <strong>Estado desejado:</strong> {modeLabels[profile.desiredMode]} ·{' '}
                       <strong>Estado efetivo:</strong>{' '}
-                      {exec ? availabilityLabels[exec.availability] : '—'} ·{' '}
-                      {status(profile, report)}
+                      {exec ? availabilityLabels[exec.availability] : '—'}
+                      {exec?.operationalState
+                        ? ` (${operationalStateLabels[exec.operationalState]})`
+                        : ''}{' '}
+                      · {status(profile, report)}
                     </p>
+                    {profile.policySync && (
+                      <p className="health-note">
+                        Política: enviada rev. {profile.policySync.sentRevision} · recebida{' '}
+                        {profile.policySync.receivedRevision !== null
+                          ? `rev. ${profile.policySync.receivedRevision}`
+                          : 'não confirmada'}{' '}
+                        · aplicada{' '}
+                        {profile.policySync.appliedRevision !== null
+                          ? `rev. ${profile.policySync.appliedRevision}`
+                          : 'não confirmada'}
+                      </p>
+                    )}
                     {exec && (
                       <>
                         <p className="health-note">
-                          Autenticação: {authLabels[exec.authState]} · Execução:{' '}
-                          {executionLabels[exec.executionState]}
+                          Diagnóstico operacional: Extensão{' '}
+                          {exec.extensionConnected ? 'conectada' : 'desconectada'} · Autenticação{' '}
+                          {exec.authConfirmed ? 'confirmada' : authLabels[exec.authState]} ·
+                          Disponível: {exec.profileAvailable ? 'Sim' : 'Não'} · Autorizado:{' '}
+                          {exec.profileAuthorized ? 'Sim' : 'Não'} · Elegível:{' '}
+                          {exec.profileEligibleForExecution ? 'Sim' : 'Não'} · Em execução:{' '}
+                          {exec.profileExecuting ? 'Sim' : 'Não'} · Bloqueado:{' '}
+                          {exec.profileBlocked ? 'Sim' : 'Não'} · Em recuperação:{' '}
+                          {exec.profileRecovering
+                            ? exec.recoveryUntil
+                              ? `Sim (até ${formatDateTime(exec.recoveryUntil)})`
+                              : 'Sim'
+                            : 'Não'}
+                        </p>
+                        <p className="health-note">
+                          Execução: {executionLabels[exec.executionState]}
                           {exec.currentJob
                             ? ` (Trabalho #${exec.currentJob.id} — ${exec.currentJob.vehicleTitle})`
                             : ''}

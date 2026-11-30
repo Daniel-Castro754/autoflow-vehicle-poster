@@ -12,6 +12,7 @@ import { randomBytes, timingSafeEqual, createHmac, createHash } from 'node:crypt
 import { logger } from './lib/logger.ts'
 import { startGroupCurationWorker } from './services/group-curation-worker.ts'
 import { startHealthMonitor, stopHealthMonitor } from './services/health-monitor.ts'
+import { expireStaleExecutionCommands } from './services/central-orchestrator.ts'
 import { createPublicationQueueModule } from './modules/publication-queue.ts'
 import { handleOperationsRoute } from './routes/operations.ts'
 import { handleAutonomyPolicyRoute } from './routes/autonomy-policy.ts'
@@ -434,6 +435,11 @@ const autopilotScheduler = queueModule.scheduler
 const telegramCommanderWorker = createTelegramCommanderWorker(db)
 
 if (!restoreBootProbe) {
+  try {
+    expireStaleExecutionCommands(db)
+  } catch (error) {
+    logger.warn('Server', 'Falha ao reconciliar comandos centrais na inicialização', { error })
+  }
   startHealthMonitor(db, 60000)
   startGroupCurationWorker(db)
   telegramCommanderWorker.start()

@@ -55,9 +55,11 @@ export async function runHealthCheck(
   if (options.autoRecover) {
     try {
       const expired = expireStaleExecutionCommands(db)
-      recoveredCount += expired.expiredCount
-    } catch {
-      // Table may not exist in older upgrade fixtures.
+      recoveredCount += expired.expiredCount + expired.reconciledOrphansCount
+    } catch (error) {
+      logger.warn('HealthMonitor', 'Falha ao reconciliar comandos centrais vencidos ou órfãos', {
+        error,
+      })
     }
   }
 

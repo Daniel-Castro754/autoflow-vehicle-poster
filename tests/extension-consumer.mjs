@@ -14,6 +14,7 @@ async function runConsumer(queue, network = {}, settings = {}) {
     token: 'extension-token',
     instanceId: settings.instanceId ?? 'worker-1',
     ...(settings.centralManagedSeen ? { centralManagedSeen: true } : {}),
+    ...(settings.pendingCommandStart ? { pendingCommandStart: settings.pendingCommandStart } : {}),
     ...(settings.pendingResults ? { pendingResults: settings.pendingResults } : {}),
     ...(settings.localPauseReason ? { localPauseReason: settings.localPauseReason } : {}),
     ...(settings.releasedVoluntaryPause
@@ -67,13 +68,26 @@ async function runConsumer(queue, network = {}, settings = {}) {
         return tab
       },
       get: (id, callback) => {
-        const tab = {
-          id,
-          status: 'complete',
-          url: `https://www.facebook.com${stored.pendingJob?.document || ''}`,
-        }
-        callback?.(tab)
-        return Promise.resolve(tab)
+        const listed = Array.isArray(network.openTabs)
+          ? network.openTabs.find((t) => t.id === id) || null
+          : {
+              id,
+              status: 'complete',
+              url: `https://www.facebook.com${stored.pendingJob?.document || stored.pendingCommandStart?.document || '/marketplace/create/vehicle'}`,
+            }
+        callback?.(listed)
+        return Promise.resolve(listed)
+      },
+      query: (_queryInfo, callback) => {
+        const list = Array.isArray(network.openTabs)
+          ? network.openTabs
+          : createdTabs.map((t) => ({
+              id: t.id,
+              status: 'complete',
+              url: t.url || 'https://www.facebook.com/marketplace/create/vehicle',
+            }))
+        callback?.(list)
+        return Promise.resolve(list)
       },
       sendMessage: (_id, message, options, callback) => {
         const reply = typeof options === 'function' ? options : callback
@@ -184,6 +198,16 @@ async function runConsumer(queue, network = {}, settings = {}) {
         }),
       }
     }
+    if (String(url).includes('/bind-document')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, documentId: JSON.parse(options.body).documentId }),
+      }
+    }
+    if (String(url).includes('/publish-not-clicked')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    }
     if (String(url).includes('/heartbeat')) {
       return { ok: true, status: 200, json: async () => ({ ok: true }) }
     }
@@ -250,6 +274,8 @@ async function runConsumer(queue, network = {}, settings = {}) {
     if (String(url).match(/\/extension\/commands\/[^/]+\/start$/)) {
       const body = JSON.parse(options.body)
       network.onStart?.(stored, body)
+      const outcome = network.startOutcomes?.shift()
+      if (outcome instanceof Error) throw outcome
       if (network.startStatus === 409) {
         return {
           ok: false,
@@ -1472,6 +1498,210 @@ for (const code of [
   assert.equal(Object.keys(restarted.stored.pendingResults).length, 0)
   console.log(
     '✓ Extension restart: preserves active execution without duplicate dispatch and delivers durable outbox.',
+  )
+}
+// 15. Item 2.4 — Lost /start response AFTER server commits reservation + MV3 worker restart WITHOUT pendingJob!
+{
+  const lostCmd = managedCommand({
+    commandUid: 'cmd_lost_start_001',
+    jobId: 42,
+    mode: 'full',
+    autoPublish: true,
+    reservationToken: 'b'.repeat(48),
+  })
+  // Attempt 1: server receives /start (commits reservation), wire drops before extension receives HTTP 200!
+  let serverCommittedCount = 0
+  const firstRun = await runConsumer(
+    {},
+    {
+      pollResponse: managedPoll(true, 'full', lostCmd),
+      startMode: 'full',
+      startJobId: 42,
+      startOutcomes: [new Error('ECONNRESET'), null],
+      onStart: () => {
+        serverCommittedCount++
+      },
+    },
+    managedSettings,
+  )
+  assert.equal(serverCommittedCount, 1, 'Server received and committed /start before drop')
+  assert.equal(
+    firstRun.stored.pendingJob,
+    undefined,
+    'Extension could not store pendingJob after /start wire drop',
+  )
+  assert.equal(
+    firstRun.stored.pendingCommandStart?.commandUid,
+    'cmd_lost_start_001',
+    'Extension persisted lightweight pendingCommandStart checkpoint before /start',
+  )
+
+  // Tier A restart: fresh MV3 worker with ONLY pendingCommandStart (NO pendingJob!), tab 1 still open!
+  const recoveredTierA = await runConsumer(
+    {},
+    {
+      pollResponse: managedPoll(true, 'full', null),
+      startMode: 'full',
+      startJobId: 42,
+      openTabs: [
+        { id: 1, status: 'complete', url: 'https://www.facebook.com/marketplace/create/vehicle' },
+      ],
+    },
+    {
+      ...managedSettings,
+      pendingCommandStart: { ...firstRun.stored.pendingCommandStart },
+    },
+  )
+  assert.equal(
+    recoveredTierA.stored.pendingJob?.commandUid,
+    'cmd_lost_start_001',
+    'Restarted worker must recover pendingJob idempotently via /start',
+  )
+  assert.equal(recoveredTierA.stored.pendingJob?.leaseToken, 'b'.repeat(48))
+  assert.equal(recoveredTierA.stored.pendingCommandStart, undefined)
+  assert.equal(
+    recoveredTierA.createdTabs.length,
+    0,
+    'Recovery must reuse the existing open tab, never open a duplicate tab',
+  )
+  assert.equal(
+    pollRequests(recoveredTierA).length,
+    0,
+    'Pending start recovery must complete before polling for any new job',
+  )
+
+  // Tier B cold restart: EVEN pendingCommandStart was lost (ZERO local execution state!), tab 9 still open!
+  const coldRecoveryCmd = {
+    ...lostCmd,
+    commandUid: 'cmd_lost_cold_002',
+    tabId: 9,
+    document: '/marketplace/create/vehicle',
+  }
+  const coldPollResponse = (body) => {
+    assert(
+      Array.isArray(body.openMarketplaceTabIds) && body.openMarketplaceTabIds.includes(9),
+      'Cold restart poll must report openMarketplaceTabIds so server can detect lost /start',
+    )
+    return {
+      managed: true,
+      protocol: 3,
+      centralPolicy: managedPolicy(true, 'full', 12),
+      decision: 'execution_recovery_required',
+      command: null,
+      activeCommand: coldRecoveryCmd,
+      recoveryCommand: coldRecoveryCmd,
+    }
+  }
+  const recoveredTierB = await runConsumer(
+    {},
+    {
+      pollResponse: coldPollResponse,
+      startMode: 'full',
+      startJobId: 42,
+      openTabs: [
+        { id: 9, status: 'complete', url: 'https://www.facebook.com/marketplace/create/vehicle' },
+      ],
+    },
+    managedSettings,
+  )
+  assert.equal(recoveredTierB.stored.pendingJob?.commandUid, 'cmd_lost_cold_002')
+  assert.equal(recoveredTierB.stored.pendingJob?.tabId, 9)
+  assert.equal(recoveredTierB.createdTabs.length, 0)
+  assert.equal(startRequests(recoveredTierB).length, 1)
+  console.log(
+    '✓ Lost /start response recovery (with pendingCommandStart AND cold restart without local state) verified.',
+  )
+}
+// 16. Item 2.2 — Two-step policy revision confirmation when server responds awaiting_policy_confirmation.
+{
+  const confirmCmd = managedCommand({
+    commandUid: 'cmd_policy_confirm_01',
+    jobId: 55,
+    mode: 'supervised',
+    autoPublish: false,
+  })
+  const seenRevisions = []
+  const result = await runConsumer(
+    {},
+    {
+      pollResponse: (body) => {
+        seenRevisions.push(body.receivedRevision)
+        if (body.receivedRevision !== 12) {
+          return {
+            managed: true,
+            protocol: 3,
+            centralPolicy: managedPolicy(true, 'supervised', 12),
+            decision: 'awaiting_policy_confirmation',
+            command: null,
+          }
+        }
+        return managedPoll(true, 'supervised', confirmCmd)
+      },
+      startMode: 'supervised',
+      startJobId: 55,
+    },
+    managedSettings,
+  )
+  assert.equal(seenRevisions[0], null)
+  assert.equal(seenRevisions[1], 12)
+  assert.equal(result.stored.pendingJob?.jobId, 55)
+  console.log(
+    '✓ Two-step policy confirmation: extension confirms received revision before dispatch.',
+  )
+}
+// 17. Item 2.7 — Extension forwards commandUid, instanceId and policyRevision on bind-document, heartbeat and publish-not-clicked.
+{
+  const result = await runConsumer(
+    {},
+    { pollResponse: managedPoll(true, 'full', null) },
+    managedSettings,
+  )
+  result.stored.pendingJob = {
+    jobId: 77,
+    leaseToken: 'c'.repeat(48),
+    tabId: 12,
+    document: '/marketplace/create/vehicle',
+    commandUid: 'cmd_forward_0001',
+    instanceId: managedSettings.instanceId,
+    policyRevision: 12,
+  }
+  const sender = {
+    tab: { id: 12 },
+    frameId: 0,
+    url: 'https://www.facebook.com/marketplace/create/vehicle',
+    documentId: 'doc_forward_0001',
+  }
+  const sendMsg = (msg) => new Promise((resolve) => result.listeners.message(msg, sender, resolve))
+  const bindRes = await sendMsg({
+    type: 'AUTOFLOW_EXECUTION_STARTED',
+    jobId: 77,
+    document: '/marketplace/create/vehicle',
+  })
+  assert.equal(bindRes.ok, true)
+  const hbRes = await sendMsg({
+    type: 'AUTOFLOW_EXECUTION_ACTIVITY',
+    jobId: 77,
+    document: '/marketplace/create/vehicle',
+    documentId: 'doc_forward_0001',
+  })
+  assert.equal(hbRes.ok, true)
+  const pncRes = await sendMsg({
+    type: 'AUTOFLOW_PUBLISH_ABORTED',
+    jobId: 77,
+    document: '/marketplace/create/vehicle',
+    documentId: 'doc_forward_0001',
+  })
+  assert.equal(pncRes.ok, true)
+  for (const path of ['/bind-document', '/heartbeat', '/publish-not-clicked']) {
+    const req = result.requests.find((r) => r.url.includes(path))
+    assert(req, `Missing request for ${path}`)
+    const body = JSON.parse(req.options.body)
+    assert.equal(body.commandUid, 'cmd_forward_0001')
+    assert.equal(body.instanceId, managedSettings.instanceId)
+    assert.equal(body.policyRevision, 12)
+  }
+  console.log(
+    '✓ Protocol 3 context forwarding verified on bind-document, heartbeat and publish-not-clicked.',
   )
 }
 console.log(
