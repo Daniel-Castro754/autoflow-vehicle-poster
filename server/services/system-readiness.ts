@@ -17,6 +17,7 @@ type Check = {
 type SettingRow = {
   gemini: string
   openai: string
+  deepseek: string
   preference: string
   telegram: string
   chat: string
@@ -40,7 +41,7 @@ function number(value: unknown): number {
 export function systemReadiness(db: DatabaseSync, org: number) {
   const row = db
     .prepare(
-      `SELECT gemini_api_key gemini,openai_api_key openai,ai_provider preference,
+      `SELECT gemini_api_key gemini,openai_api_key openai,deepseek_api_key deepseek,ai_provider preference,
       alert_telegram_token telegram,alert_telegram_chat_id chat,alert_webhook_url webhook,
       autopilot_enabled pilot,fill_groups fillGroups,auto_publish autoPublish,
       auto_advance autoAdvance,daily_limit dailyLimit
@@ -95,16 +96,24 @@ export function systemReadiness(db: DatabaseSync, org: number) {
       }
     | undefined
 
-  const credentials = [row.gemini, row.openai, row.telegram, row.chat, row.webhook].filter(
-    (value) => Boolean(value),
-  )
+  const credentials = [
+    row.gemini,
+    row.openai,
+    row.deepseek,
+    row.telegram,
+    row.chat,
+    row.webhook,
+  ].filter((value) => Boolean(value))
   const legacyCredentials = credentials.filter((value) => !value.startsWith('enc:v1:')).length
   const configuredGemini = Boolean(row.gemini || process.env.GEMINI_API_KEY)
   const configuredOpenai = Boolean(row.openai || process.env.OPENAI_API_KEY)
+  const configuredDeepseek = Boolean(row.deepseek || process.env.DEEPSEEK_API_KEY)
   const configuredTelegram = Boolean(row.telegram || process.env.TELEGRAM_BOT_TOKEN)
   const configuredChat = Boolean(row.chat || process.env.TELEGRAM_CHAT_ID)
   const configuredWebhook = Boolean(row.webhook || process.env.ALERT_WEBHOOK_URL)
-  const aiPreference = ['auto', 'gemini', 'openai', 'procedural'].includes(row.preference)
+  const aiPreference = ['auto', 'gemini', 'openai', 'deepseek', 'procedural'].includes(
+    row.preference,
+  )
     ? row.preference
     : 'auto'
 
@@ -141,17 +150,23 @@ export function systemReadiness(db: DatabaseSync, org: number) {
       ? configuredGemini
       : aiPreference === 'openai'
         ? configuredOpenai
-        : configuredGemini || configuredOpenai
+        : aiPreference === 'deepseek'
+          ? configuredDeepseek
+          : configuredGemini || configuredOpenai
+  const aiDetail =
+    aiPreference === 'procedural'
+      ? 'Modo offline selecionado. Nenhuma chamada a modelos externos.'
+      : paidReady
+        ? 'Provedor configurado; conectividade, créditos e qualidade do resultado não foram testados.'
+        : aiPreference === 'auto' && configuredDeepseek
+          ? 'Provedor definido como Automático (Gemini/OpenAI), mas apenas a chave DeepSeek está configurada. Selecione DeepSeek como provedor preferencial em Configurações ou cadastre Gemini/OpenAI.'
+          : 'Sem chave para o provedor escolhido. Descrições poderão usar o fallback offline.'
   add(
     'ai',
     'integrations',
     'Geração por IA',
     aiPreference === 'procedural' ? 'inactive' : paidReady ? 'ok' : 'attention',
-    aiPreference === 'procedural'
-      ? 'Modo offline selecionado. Nenhuma chamada a modelos externos.'
-      : paidReady
-        ? 'Provedor configurado; conectividade, créditos e qualidade do resultado não foram testados.'
-        : 'Sem chave para o provedor escolhido. Descrições poderão usar o fallback offline.',
+    aiDetail,
     'Central de IA',
   )
   add(

@@ -7,6 +7,7 @@ import {
   ClipboardList,
   Send,
 } from 'lucide-react'
+import { isAbortError } from './api-client'
 import { overviewActionCounts } from './overview-priorities'
 
 type VehicleSummary = { id: number; status: string; imageCount?: number }
@@ -30,15 +31,18 @@ export function OverviewPriorities({
   useEffect(() => {
     let alive = true
     let timer: ReturnType<typeof setTimeout> | undefined
+    const controller = new AbortController()
     async function refresh() {
       try {
-        const result = await api<Insight>('/operations/incidents?status=active&limit=1')
+        const result = await api<Insight>('/operations/incidents?status=active&limit=1', {
+          signal: controller.signal,
+        })
         if (alive) {
           setIncidents(result.totals)
           setFailed(false)
         }
-      } catch {
-        if (alive) setFailed(true)
+      } catch (cause) {
+        if (alive && !isAbortError(cause)) setFailed(true)
       } finally {
         if (alive) timer = setTimeout(() => void refresh(), 30_000)
       }
@@ -46,6 +50,7 @@ export function OverviewPriorities({
     void refresh()
     return () => {
       alive = false
+      controller.abort()
       clearTimeout(timer)
     }
   }, [api])

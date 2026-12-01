@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import GoogleSignIn from './GoogleSignIn'
 import { authFetch } from './auth-api'
 import {
+  AlertTriangle,
   BarChart3,
   Bell,
   Bot,
@@ -10,6 +11,7 @@ import {
   CheckCheck,
   ChevronDown,
   CircleAlert,
+  Info,
   LayoutDashboard,
   Laptop,
   LogOut,
@@ -29,6 +31,16 @@ import {
   Users,
   X,
 } from 'lucide-react'
+import {
+  ApiError,
+  classifyApiFailure,
+  createResilientRequestClient,
+  inferToastTone,
+  isAbortError,
+  shouldUpdateSyncTimestamp,
+  type ApiHealthStatus,
+  type ToastTone,
+} from './api-client'
 import { formatSyncClock } from './ui/format'
 import { OverviewView, PublicationsView, ReportsView, SettingsView } from './Views'
 import { calculateTeamSummary } from './management-metrics'
@@ -143,47 +155,14 @@ const seed: Vehicle[] = [
 ]
 
 const API = import.meta.env.VITE_API_URL || '/api'
-class ApiError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly missing?: unknown,
-  ) {
-    super(message)
-  }
-}
-async function request<T>(token: string, path: string, options: RequestInit = {}) {
-  let response: Response
-  try {
-    response = await fetch(`${API}${path}`, {
-      ...options,
-      signal: options.signal
-        ? AbortSignal.any([options.signal, AbortSignal.timeout(20_000)])
-        : AbortSignal.timeout(20_000),
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-        ...options.headers,
-      },
-    })
-  } catch (error) {
-    const timedOut = error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name)
-    throw new ApiError(
-      timedOut
-        ? 'A API demorou para responder. Verifique se o AutoFlow está em execução e tente novamente.'
-        : 'Não foi possível conectar à API. Confira os serviços 3333/5173 e a conexão do painel.',
-      0,
-    )
-  }
-  const data = (await response.json().catch(() => ({}))) as { error?: string; missing?: unknown }
-  if (!response.ok)
-    throw new ApiError(
-      data.error || 'Não foi possível concluir a operação.',
-      response.status,
-      data.missing,
-    )
-  return data as T
-}
+const apiClient = createResilientRequestClient({
+  baseUrl: API,
+  timeoutMs: 20_000,
+  maxReadRetries: 2,
+  baseBackoffMs: 250,
+  maxBackoffMs: 1500,
+})
+const request = apiClient.request
 const navGroups = [
   {
     id: 'operation',
@@ -237,7 +216,8 @@ export default function App() {
   const [inventoryVersion, setInventoryVersion] = useState(0)
   const [vehicles, setVehicles] = useState<Vehicle[]>(token ? [] : seed)
   const [operationalStats, setOperationalStats] = useState<OperationalStats | null>(null)
-  const [toast, setToast] = useState('')
+  const [toast, setToast] = useState<{ message: string; tone: ToastTone } | null>(null)
+  const toastTimerRef = useRef<number | null>(null)
   const [organizationName, setOrganizationName] = useState('AutoPrime Veículos')
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     localStorage.getItem('autoflow_theme') === 'dark' ? 'dark' : 'light',
@@ -247,11 +227,61 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem('autoflow_sidebar_collapsed') === '1',
   )
-  const [apiStatus, setApiStatus] = useState<'online' | 'degraded' | 'offline'>('online')
+  const [apiStatus, setApiStatus] = useState<ApiHealthStatus>('online')
+  const apiStatusRef = useRef<ApiHealthStatus>('online')
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null)
+  const lastSyncedAtRef = useRef<number | null>(null)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const mobileMenuButtonRef = useRef<HTMLButtonElement>(null)
   const mobileSidebarRef = useRef<HTMLElement>(null)
+
+  const notify = useCallback((message: string, tone?: ToastTone, durationMs?: number) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current)
+      toastTimerRef.current = null
+    }
+    const text = message.trim()
+    if (!text) {
+      setToast(null)
+      return
+    }
+    const resolvedTone = tone ?? inferToastTone(text)
+    setToast({ message: text, tone: resolvedTone })
+    const ttl =
+      durationMs ?? (resolvedTone === 'error' ? 5000 : resolvedTone === 'warning' ? 4000 : 3000)
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null
+      setToast(null)
+    }, ttl)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current)
+        toastTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const markApiHealth = useCallback((next: ApiHealthStatus) => {
+    if (apiStatusRef.current !== next) {
+      apiStatusRef.current = next
+      setApiStatus(next)
+    }
+  }, [])
+
+  const markApiHealthy = useCallback((now = Date.now()) => {
+    const prevStatus = apiStatusRef.current
+    if (prevStatus !== 'online') {
+      apiStatusRef.current = 'online'
+      setApiStatus('online')
+    }
+    if (shouldUpdateSyncTimestamp(lastSyncedAtRef.current, now, prevStatus)) {
+      lastSyncedAtRef.current = now
+      setLastSyncedAt(now)
+    }
+  }, [])
   useEffect(() => {
     if (!mobileMenuOpen) return
     const wide = window.matchMedia('(min-width: 901px)')
@@ -324,22 +354,22 @@ export default function App() {
     async <T = Record<string, unknown>,>(path: string, options: RequestInit = {}): Promise<T> => {
       try {
         const result = await request<T>(token, path, options)
-        setApiStatus('online')
-        setLastSyncedAt(Date.now())
+        markApiHealthy()
         return result
       } catch (error) {
+        if (isAbortError(error)) {
+          throw error
+        }
         if (error instanceof ApiError && error.status === 401) {
           const message = 'Sua sessão expirou. Entre novamente.'
           clearSession(message)
           throw new Error(message, { cause: error })
         }
-        if (error instanceof ApiError && error.status === 0) {
-          setApiStatus('offline')
-        } else if (error instanceof ApiError && error.status >= 500) {
-          setApiStatus('degraded')
+        const nextHealth = classifyApiFailure(error, options)
+        if (nextHealth !== null) {
+          markApiHealth(nextHealth)
         }
         if (error instanceof ApiError) throw Object.assign(error, { missing: error.missing })
-        setApiStatus('offline')
         console.error('AutoFlow: falha inesperada na API', {
           path: path.split('?')[0],
           type: error instanceof Error ? error.name : 'UnknownError',
@@ -347,8 +377,47 @@ export default function App() {
         throw error
       }
     },
-    [token, clearSession],
+    [token, clearSession, markApiHealth, markApiHealthy],
   )
+
+  // Bounded automatic recovery probe ONLY when API is marked offline or degraded.
+  useEffect(() => {
+    if (!token || apiStatus === 'online') return
+    let active = true
+    let attempt = 0
+    let timer: number | null = null
+    let controller: AbortController | null = null
+
+    const schedule = () => {
+      const delayMs = Math.min(30_000, 5_000 * 2 ** attempt)
+      timer = window.setTimeout(async () => {
+        if (!active) return
+        controller = new AbortController()
+        try {
+          const res = await fetch(`${API}/health`, {
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
+          })
+          if (active && res.ok) {
+            markApiHealthy()
+            return
+          }
+        } catch {
+          // Still unavailable; schedule next bounded probe.
+        }
+        if (active) {
+          attempt = Math.min(attempt + 1, 4)
+          schedule()
+        }
+      }, delayMs)
+    }
+    schedule()
+
+    return () => {
+      active = false
+      if (timer !== null) window.clearTimeout(timer)
+      controller?.abort()
+    }
+  }, [token, apiStatus, markApiHealthy])
 
   const loadVehicles = useCallback(async () => {
     try {
@@ -360,12 +429,15 @@ export default function App() {
       setInventoryVersion((value) => value + 1)
       setOperationalStats(stats)
     } catch (error) {
-      if (token)
-        setToast(error instanceof Error ? error.message : 'Não foi possível atualizar o estoque.')
+      if (token && !isAbortError(error))
+        notify(
+          error instanceof Error ? error.message : 'Não foi possível atualizar o estoque.',
+          'error',
+        )
     } finally {
       setLoading(false)
     }
-  }, [api, token])
+  }, [api, token, notify])
 
   const loadTeam = useCallback(async () => {
     try {
@@ -373,9 +445,10 @@ export default function App() {
       setTeam(data.users)
       setAccounts(data.accounts)
     } catch (error) {
-      setToast(error instanceof Error ? error.message : 'Erro ao carregar equipe')
+      if (!isAbortError(error))
+        notify(error instanceof Error ? error.message : 'Erro ao carregar equipe', 'error')
     }
-  }, [api])
+  }, [api, notify])
 
   const loadOrganizationName = useCallback(async () => {
     try {
@@ -389,14 +462,16 @@ export default function App() {
   useEffect(() => {
     if (!token) return
     let active = true
+    const controller = new AbortController()
+    const opts = { signal: controller.signal }
     // Independent resources must not hide a successfully loaded account when
     // inventory, reports or team endpoints fail. Always leave loading state.
     void Promise.allSettled([
-      request<{ vehicles: Vehicle[] }>(token, '/vehicles/paged?page=1&limit=25'),
-      request<OperationalStats>(token, '/stats/global'),
-      request<{ organization: { name: string } }>(token, '/settings'),
-      request<{ users: TeamUser[]; accounts: SocialAccount[] }>(token, '/team'),
-      request<{ user: CurrentUser }>(token, '/me'),
+      request<{ vehicles: Vehicle[] }>(token, '/vehicles/paged?page=1&limit=25', opts),
+      request<OperationalStats>(token, '/stats/global', opts),
+      request<{ organization: { name: string } }>(token, '/settings', opts),
+      request<{ users: TeamUser[]; accounts: SocialAccount[] }>(token, '/team', opts),
+      request<{ user: CurrentUser }>(token, '/me', opts),
     ])
       .then(([stock, stats, settings, teamData, me]) => {
         if (!active) return
@@ -409,11 +484,10 @@ export default function App() {
         }
         if (me.status === 'fulfilled') setCurrentUser(me.value.user)
         const failures = [stock, stats, settings, teamData, me].filter(
-          (result) => result.status === 'rejected',
+          (result) => result.status === 'rejected' && !isAbortError(result.reason),
         ) as PromiseRejectedResult[]
         if (failures.length === 0) {
-          setApiStatus('online')
-          setLastSyncedAt(Date.now())
+          markApiHealthy()
         } else if (
           failures.some(
             (result) => result.reason instanceof ApiError && result.reason.status === 401,
@@ -421,11 +495,21 @@ export default function App() {
         ) {
           clearSession('Sua sessão expirou. Entre novamente.')
         } else if (failures.length) {
-          setApiStatus(failures.length >= 5 ? 'offline' : 'degraded')
-          if (failures.length < 5) setLastSyncedAt(Date.now())
+          if (failures.length >= 5) {
+            markApiHealth('offline')
+          } else {
+            markApiHealth('degraded')
+            const now = Date.now()
+            lastSyncedAtRef.current = now
+            setLastSyncedAt(now)
+          }
           const reason: unknown = failures[0]?.reason
           const detail = reason instanceof Error ? reason.message : 'Verifique a conexão da API.'
-          setToast(`Alguns dados não foram carregados (${failures.length}/5). ${detail}`)
+          notify(
+            `Alguns dados não foram carregados (${failures.length}/5). ${detail}`,
+            failures.length >= 5 ? 'error' : 'warning',
+            5000,
+          )
         }
       })
       .finally(() => {
@@ -433,8 +517,9 @@ export default function App() {
       })
     return () => {
       active = false
+      controller.abort()
     }
-  }, [token, clearSession])
+  }, [token, clearSession, markApiHealth, markApiHealthy, notify])
 
   function changeTheme(next: 'light' | 'dark') {
     setTheme(next)
@@ -538,12 +623,10 @@ export default function App() {
     try {
       await api('/team/users', { method: 'POST', body: JSON.stringify(Object.fromEntries(form)) })
       await loadTeam()
-      setToast('Vendedor adicionado')
-      setTimeout(() => setToast(''), 2500)
+      notify('Vendedor adicionado', 'success', 2500)
       return true
     } catch (error) {
-      setToast(error instanceof Error ? error.message : 'Erro ao adicionar usuário')
-      setTimeout(() => setToast(''), 3000)
+      notify(error instanceof Error ? error.message : 'Erro ao adicionar usuário', 'error')
       return false
     }
   }
@@ -561,12 +644,10 @@ export default function App() {
         }),
       })
       await loadTeam()
-      setToast('Perfil local associado')
-      setTimeout(() => setToast(''), 2500)
+      notify('Perfil local associado', 'success', 2500)
       return true
     } catch (error) {
-      setToast(error instanceof Error ? error.message : 'Erro ao associar perfil')
-      setTimeout(() => setToast(''), 3000)
+      notify(error instanceof Error ? error.message : 'Erro ao associar perfil', 'error')
       return false
     }
   }
@@ -584,12 +665,14 @@ export default function App() {
         }),
       })
       await loadTeam()
-      setToast('Perfil Brave atualizado.')
-      setTimeout(() => setToast(''), 3000)
+      notify('Perfil Brave atualizado.', 'success')
       return true
     } catch (error) {
-      setToast(error instanceof Error ? error.message : 'Não foi possível atualizar o perfil.')
-      setTimeout(() => setToast(''), 4000)
+      notify(
+        error instanceof Error ? error.message : 'Não foi possível atualizar o perfil.',
+        'error',
+        4000,
+      )
       return false
     }
   }
@@ -607,11 +690,13 @@ export default function App() {
         body: JSON.stringify({ confirmLabel: account.label }),
       })
       await loadTeam()
-      setToast('Associação do perfil excluída.')
-      setTimeout(() => setToast(''), 3000)
+      notify('Associação do perfil excluída.', 'success')
     } catch (error) {
-      setToast(error instanceof Error ? error.message : 'Não foi possível excluir o perfil.')
-      setTimeout(() => setToast(''), 5000)
+      notify(
+        error instanceof Error ? error.message : 'Não foi possível excluir o perfil.',
+        'error',
+        5000,
+      )
     }
   }
 
@@ -630,15 +715,17 @@ export default function App() {
         body: JSON.stringify({ paused }),
       })
       await loadTeam()
-      setToast(
+      notify(
         paused
           ? 'Automação do perfil pausada.'
           : 'Automação retomada. Trabalhos pausados manualmente permanecem pausados.',
+        paused ? 'warning' : 'success',
       )
-      setTimeout(() => setToast(''), 3000)
     } catch (error) {
-      setToast(error instanceof Error ? error.message : 'Erro ao alterar a automação do perfil')
-      setTimeout(() => setToast(''), 3000)
+      notify(
+        error instanceof Error ? error.message : 'Erro ao alterar a automação do perfil',
+        'error',
+      )
     }
   }
 
@@ -653,11 +740,13 @@ export default function App() {
     try {
       await api(`/team/users/${user.id}`, { method: 'PATCH', body: JSON.stringify({ active }) })
       await loadTeam()
-      setToast(active ? 'Acesso reativado' : 'Acesso desativado')
-      setTimeout(() => setToast(''), 2500)
+      notify(
+        active ? 'Acesso reativado' : 'Acesso desativado',
+        active ? 'success' : 'warning',
+        2500,
+      )
     } catch (error) {
-      setToast(error instanceof Error ? error.message : 'Não foi possível alterar o acesso.')
-      setTimeout(() => setToast(''), 3000)
+      notify(error instanceof Error ? error.message : 'Não foi possível alterar o acesso.', 'error')
     }
   }
 
@@ -1055,17 +1144,24 @@ export default function App() {
             vehicles={vehicles}
             accounts={accounts}
             reload={loadVehicles}
-            notify={(message) => {
-              setToast(message)
-              setTimeout(() => setToast(''), 3000)
-            }}
+            notify={notify}
           />
         )}
       </main>
       {toast && (
-        <div className="toast" role="status" aria-live="polite">
-          <Check size={17} />
-          {toast}
+        <div className={`toast toast--${toast.tone}`} data-tone={toast.tone}>
+          {toast.tone === 'error' ? (
+            <CircleAlert size={17} aria-hidden="true" />
+          ) : toast.tone === 'warning' ? (
+            <AlertTriangle size={17} aria-hidden="true" />
+          ) : toast.tone === 'info' ? (
+            <Info size={17} aria-hidden="true" />
+          ) : (
+            <Check size={17} aria-hidden="true" />
+          )}
+          <span role="status" aria-live="polite">
+            {toast.message}
+          </span>
         </div>
       )}
     </div>

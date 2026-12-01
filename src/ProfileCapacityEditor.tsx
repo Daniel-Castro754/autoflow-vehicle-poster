@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { isAbortError } from './api-client'
 import './profile-capacity.css'
 
 type Api = <T = Record<string, unknown>>(path: string, options?: RequestInit) => Promise<T>
@@ -33,7 +34,10 @@ export function ProfileCapacityEditor({ api, accountId }: { api: Api; accountId:
 
   useEffect(() => {
     let active = true
-    void api<Capacity>('/social-accounts/' + accountId + '/capacity')
+    const controller = new AbortController()
+    void api<Capacity>('/social-accounts/' + accountId + '/capacity', {
+      signal: controller.signal,
+    })
       .then((result) => {
         if (active) {
           setCapacity(result)
@@ -44,11 +48,12 @@ export function ProfileCapacityEditor({ api, accountId }: { api: Api; accountId:
         }
       })
       .catch((cause) => {
-        if (active)
+        if (active && !isAbortError(cause))
           setError(cause instanceof Error ? cause.message : 'Falha ao consultar capacidade.')
       })
     return () => {
       active = false
+      controller.abort()
     }
   }, [api, accountId])
 

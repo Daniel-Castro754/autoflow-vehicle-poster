@@ -96,8 +96,48 @@ try {
   assert(!JSON.stringify(otherReport).includes(passwordLikeWebhook))
   const source = systemReadiness(db, org)
   assert.equal(source.automation.basicCandidates, report.automation.basicCandidates)
+
+  // DeepSeek readiness parity:
+  // 1) Configured encrypted DeepSeek key with ai_provider='deepseek' must report 'ok' (and never leak key).
+  const fakeDeepseekKey = 'enc:v1:deepseek-encrypted-readiness-test-secret'
+  db.prepare(
+    'UPDATE organization_settings SET gemini_api_key=?, openai_api_key=?, deepseek_api_key=?, ai_provider=? WHERE organization_id=?',
+  ).run('', '', fakeDeepseekKey, 'deepseek', foreign)
+  const deepseekReady = systemReadiness(db, foreign)
+  assert(
+    deepseekReady.checks.some((item) => item.id === 'ai' && item.status === 'ok'),
+    'DeepSeek key with ai_provider=deepseek must report ok in Saúde e autonomia',
+  )
+  assert(
+    deepseekReady.checks.some((item) => item.id === 'vault' && item.status === 'ok'),
+    'Encrypted DeepSeek key must keep vault check ok',
+  )
+  assert(!JSON.stringify(deepseekReady).includes(fakeDeepseekKey))
+
+  // 2) Only DeepSeek configured while ai_provider='auto' must explain the mismatch clearly.
+  db.prepare('UPDATE organization_settings SET ai_provider=? WHERE organization_id=?').run(
+    'auto',
+    foreign,
+  )
+  const deepseekAutoMismatch = systemReadiness(db, foreign)
+  const aiMismatchCheck = deepseekAutoMismatch.checks.find((item) => item.id === 'ai')
+  assert.equal(aiMismatchCheck?.status, 'attention')
+  assert(
+    /DeepSeek/.test(aiMismatchCheck?.detail || ''),
+    'When only DeepSeek is configured under auto mode, detail must explicitly explain DeepSeek selection',
+  )
+
+  // 3) Plaintext DeepSeek key must trigger legacy vault attention warning.
+  db.prepare('UPDATE organization_settings SET deepseek_api_key=? WHERE organization_id=?').run(
+    'plain-deepseek-key-legacy',
+    foreign,
+  )
+  const deepseekLegacy = systemReadiness(db, foreign)
+  assert(deepseekLegacy.checks.some((item) => item.id === 'vault' && item.status === 'attention'))
+  assert(!JSON.stringify(deepseekLegacy).includes('plain-deepseek-key-legacy'))
+
   console.log(
-    '✓ Read-only diagnostics: authorization, tenant isolation, no secret leakage and no mutations',
+    '✓ Read-only diagnostics: authorization, tenant isolation, DeepSeek parity, no secret leakage and no mutations',
   )
 } finally {
   db.close()

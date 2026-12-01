@@ -1,5 +1,6 @@
 import { CentralAutonomyPanel } from './CentralAutonomyPanel'
 import { useCallback, useEffect, useState } from 'react'
+import { isAbortError } from './api-client'
 import {
   ArrowRight,
   ChevronDown,
@@ -236,18 +237,20 @@ export function ReadinessDashboard({
 
   useEffect(() => {
     let active = true
-    let timer: ReturnType<typeof setTimeout>
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const controller = new AbortController()
     // Passive snapshots only; never trigger credential tests or publication actions.
     async function poll() {
       if (!active) return
       try {
-        const result = await api<Report>('/health/readiness')
+        const result = await api<Report>('/health/readiness', { signal: controller.signal })
         if (active) {
           setReport(result)
           setError('')
         }
-      } catch {
-        if (active) setError('Não foi possível consultar o diagnóstico. Últimos dados exibidos.')
+      } catch (cause) {
+        if (active && !isAbortError(cause))
+          setError('Não foi possível consultar o diagnóstico. Últimos dados exibidos.')
       } finally {
         if (active) timer = setTimeout(() => void poll(), 60_000)
       }
@@ -255,6 +258,7 @@ export function ReadinessDashboard({
     void poll()
     return () => {
       active = false
+      controller.abort()
       clearTimeout(timer)
     }
   }, [api])

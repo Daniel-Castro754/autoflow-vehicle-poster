@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Activity } from 'lucide-react'
+import { isAbortError } from './api-client'
 
 type Report = {
   timestamp: string
@@ -53,21 +54,27 @@ function displayTime(value: string): string {
   })
 }
 
-export function OperationalHealth({ api }: { api: <T>(path: string) => Promise<T> }) {
+export function OperationalHealth({
+  api,
+}: {
+  api: <T>(path: string, options?: RequestInit) => Promise<T>
+}) {
   const [report, setReport] = useState<Report | null>(null)
   const [error, setError] = useState('')
   useEffect(() => {
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
+    const controller = new AbortController()
     async function refresh() {
       try {
-        const result = await api<Report>('/health/detailed')
+        const result = await api<Report>('/health/detailed', { signal: controller.signal })
         if (active) {
           setReport(result)
           setError('')
         }
-      } catch {
-        if (active) setError('Não foi possível atualizar a saúde da operação.')
+      } catch (cause) {
+        if (active && !isAbortError(cause))
+          setError('Não foi possível atualizar a saúde da operação.')
       } finally {
         // Schedule after completion: no overlapping polls or updates after unmount.
         if (active)
@@ -79,6 +86,7 @@ export function OperationalHealth({ api }: { api: <T>(path: string) => Promise<T
     void refresh()
     return () => {
       active = false
+      controller.abort()
       clearTimeout(timer)
     }
   }, [api])

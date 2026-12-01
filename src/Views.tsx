@@ -42,6 +42,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react'
+import { isAbortError } from './api-client'
 import { FieldLabel, HelpTip } from './HelpTip'
 import { OperationalHealth } from './OperationalHealth'
 import { OperationalMonitor } from './OperationalMonitor'
@@ -327,16 +328,18 @@ export function OverviewView({
   const [monitoringOpen, setMonitoringOpen] = useState(false)
   useEffect(() => {
     let mounted = true
+    const controller = new AbortController()
+    const opts = { signal: controller.signal }
     void Promise.allSettled([
-      api<OverviewData>('/overview'),
-      api<GlobalStats>('/stats/global'),
-      api<{ profiles: AutomationProfile[] }>('/automation/overview'),
+      api<OverviewData>('/overview', opts),
+      api<GlobalStats>('/stats/global', opts),
+      api<{ profiles: AutomationProfile[] }>('/automation/overview', opts),
     ]).then(([ov, st, au]) => {
       if (!mounted) return
       if (ov.status === 'fulfilled') {
         setData(ov.value)
         setOverviewError(false)
-      } else {
+      } else if (!isAbortError(ov.reason)) {
         setOverviewError(true)
       }
       if (st.status === 'fulfilled') setPubStats(st.value.publications)
@@ -344,6 +347,7 @@ export function OverviewView({
     })
     return () => {
       mounted = false
+      controller.abort()
     }
   }, [api])
   const stats = data?.vehicleStats || {}
@@ -735,27 +739,34 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
     }),
     [refreshVersion, setRefreshVersion] = useState(0)
   const load = useCallback(
-    (isActive: () => boolean = () => true) =>
-      Promise.all([
-        api<{ accounts: AccountOption[]; canManageQueue: boolean }>('/team'),
-        api<{ profiles: AutomationProfile[] }>('/automation/overview'),
-        api<GlobalStats>('/stats/global'),
+    (
+      isActive: () => boolean = () => true,
+      { bumpRefresh = true, signal }: { bumpRefresh?: boolean; signal?: AbortSignal } = {},
+    ) => {
+      const opts = signal ? { signal } : undefined
+      return Promise.all([
+        api<{ accounts: AccountOption[]; canManageQueue: boolean }>('/team', opts),
+        api<{ profiles: AutomationProfile[] }>('/automation/overview', opts),
+        api<GlobalStats>('/stats/global', opts),
       ]).then(([t, a, g]) => {
         if (!isActive()) return
         setAccounts(t.accounts)
         setCanManageQueue(Boolean(t.canManageQueue))
         setProfiles(a.profiles)
         setPublicationStats(g.publications)
-        setRefreshVersion((value) => value + 1)
+        if (bumpRefresh) setRefreshVersion((value) => value + 1)
         setSelected(new Set())
-      }),
+      })
+    },
     [api],
   )
   useEffect(() => {
     let active = true,
       busy = false
-    void load(() => active).catch((error) => {
-      if (active)
+    const controller = new AbortController()
+    // Initial mount does not bump refreshVersion so paged queue & expiry do not double-fetch.
+    void load(() => active, { bumpRefresh: false, signal: controller.signal }).catch((error) => {
+      if (active && !isAbortError(error))
         setMessage(
           error instanceof Error ? error.message : 'Não foi possível carregar as publicações.',
         )
@@ -763,7 +774,9 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
     const timer = window.setInterval(() => {
       if (!active || busy) return
       busy = true
-      void api<{ profiles: AutomationProfile[] }>('/automation/overview')
+      void api<{ profiles: AutomationProfile[] }>('/automation/overview', {
+        signal: controller.signal,
+      })
         .then((result) => {
           if (active) {
             setProfiles(result.profiles)
@@ -777,11 +790,13 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
     }, 15000)
     return () => {
       active = false
+      controller.abort()
       window.clearInterval(timer)
     }
   }, [api, load])
   useEffect(() => {
     let active = true
+    const controller = new AbortController()
     const params = new URLSearchParams({
       page: String(queuePage),
       limit: '25',
@@ -790,7 +805,7 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
       account: queueAccount,
       situation: queueSituation,
     })
-    void api<JobPage>(`/publications/paged?${params}`)
+    void api<JobPage>(`/publications/paged?${params}`, { signal: controller.signal })
       .then((result) => {
         if (!active) return
         setPageJobs(result.jobs)
@@ -798,7 +813,7 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
         if (result.pagination.currentPage !== queuePage) setQueuePage(result.pagination.currentPage)
       })
       .catch((error) => {
-        if (active)
+        if (active && !isAbortError(error))
           setMessage(
             error instanceof Error ? error.message : 'Não foi possível carregar a página da fila.',
           )
@@ -808,6 +823,7 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
       })
     return () => {
       active = false
+      controller.abort()
     }
   }, [
     api,
@@ -821,13 +837,14 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
   useEffect(() => {
     if (!open) return
     let active = true
+    const controller = new AbortController()
     const params = new URLSearchParams({
       page: '1',
       limit: '25',
       query: deferredVehicleSearch,
       status: 'Todos',
     })
-    void api<{ vehicles: Vehicle[] }>(`/vehicles/paged?${params}`)
+    void api<{ vehicles: Vehicle[] }>(`/vehicles/paged?${params}`, { signal: controller.signal })
       .then((result) => {
         if (active)
           setVehicleOptions(
@@ -837,11 +854,12 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
           )
       })
       .catch((error) => {
-        if (active)
+        if (active && !isAbortError(error))
           setMessage(error instanceof Error ? error.message : 'Não foi possível buscar veículos.')
       })
     return () => {
       active = false
+      controller.abort()
     }
   }, [api, open, deferredVehicleSearch])
   async function enqueue(e: React.FormEvent<HTMLFormElement>) {
@@ -2627,14 +2645,17 @@ export function ReportsView({ api, vehicles }: { api: ApiFn; vehicles: Vehicle[]
   const [reportError, setReportError] = useState('')
   const [reportNow] = useState(() => Date.now())
   const loadReports = useCallback(
-    () =>
-      Promise.allSettled([
-        api<IssuePage>('/reports/issues?limit=50'),
-        api<InventoryStats>('/vehicles/summary'),
+    (signal?: AbortSignal) => {
+      const opts = signal ? { signal } : undefined
+      return Promise.allSettled([
+        api<IssuePage>('/reports/issues?limit=50', opts),
+        api<InventoryStats>('/vehicles/summary', opts),
         api<ReportPerformance>(
           `/reports/performance?period=${period}&seller=${encodeURIComponent(seller)}`,
+          opts,
         ),
       ]).then(([issuesResult, inventoryResult, performanceResult]) => {
+        if (signal?.aborted) return
         if (issuesResult.status === 'fulfilled') {
           setIssues(issuesResult.value.issues)
           setIssueCursor(issuesResult.value.page.nextCursor)
@@ -2646,13 +2667,18 @@ export function ReportsView({ api, vehicles }: { api: ApiFn; vehicles: Vehicle[]
           ['ocorrências', issuesResult],
           ['estoque', inventoryResult],
           ['desempenho', performanceResult],
-        ].filter((entry) => (entry[1] as PromiseSettledResult<unknown>).status === 'rejected')
+        ].filter(
+          (entry) =>
+            (entry[1] as PromiseSettledResult<unknown>).status === 'rejected' &&
+            !isAbortError((entry[1] as PromiseRejectedResult).reason),
+        )
         setReportError(
           failed.length
             ? `Falha ao carregar ${failed.map((entry) => entry[0]).join(', ')}. Confira a conexão com a API e tente novamente.`
             : '',
         )
-      }),
+      })
+    },
     [api, period, seller],
   )
   async function loadMoreIssues() {
@@ -2672,7 +2698,15 @@ export function ReportsView({ api, vehicles }: { api: ApiFn; vehicles: Vehicle[]
     }
   }
   useEffect(() => {
-    loadReports().finally(() => setLoading(false))
+    let active = true
+    const controller = new AbortController()
+    void loadReports(controller.signal).finally(() => {
+      if (active) setLoading(false)
+    })
+    return () => {
+      active = false
+      controller.abort()
+    }
   }, [loadReports])
   const sellers = useMemo(
     () => [
@@ -3617,44 +3651,59 @@ export function SettingsView({
   }
 
   useEffect(() => {
-    api<SettingsData>('/settings').then((result) => {
-      setData(result)
-      setAutoAdvance(Boolean(result.settings.autoAdvance))
-      setFillGroups(Boolean(result.settings.fillGroups))
-      setAutoPublish(Boolean(result.settings.autoPublish))
-      setAutopilotEnabled(Boolean(result.settings.autopilotEnabled))
-      setAutopilotIntervalMinutes(result.settings.autopilotIntervalMinutes ?? 5)
-      setAutoRetry(Boolean(result.settings.autoRetry))
-      setMaxRetries(Number(result.settings.maxRetries) || 3)
-      setAutoCurateGroups(Boolean(result.settings.autoCurateGroups))
-      setAlertTelegramToken('')
-      setAlertTelegramChatId('')
-      setAlertWebhookUrl('')
-      setAlertTelegramConfigured(Boolean(result.settings.alertTelegramConfigured))
-      setAlertChatConfigured(Boolean(result.settings.alertChatConfigured))
-      setAlertWebhookConfigured(Boolean(result.settings.alertWebhookConfigured))
-      setAlertTelegramSource(result.settings.alertTelegramSource || 'none')
-      setAlertChatSource(result.settings.alertChatSource || 'none')
-      setAlertWebhookSource(result.settings.alertWebhookSource || 'none')
-      setGeminiApiKey('')
-      setOpenaiApiKey('')
-      setDeepseekApiKey('')
-      setClearDeepseekKey(false)
-      setDeepseekKeyConfigured(Boolean(result.settings.deepseekKeyConfigured))
-      setDeepseekKeySource(result.settings.deepseekKeySource || 'none')
-      setGeminiKeyConfigured(Boolean(result.settings.geminiKeyConfigured))
-      setOpenaiKeyConfigured(Boolean(result.settings.openaiKeyConfigured))
-      setGeminiKeySource(result.settings.geminiKeySource || 'none')
-      setOpenaiKeySource(result.settings.openaiKeySource || 'none')
-      setAiProvider(result.settings.aiProvider || 'auto')
-      setGroups(
-        (result.settings.groups || []).map((group: MarketplaceGroup, index: number) => ({
-          ...group,
-          active: Boolean(group.active),
-          priority: group.priority || index + 1,
-        })),
-      )
-    })
+    let active = true
+    const controller = new AbortController()
+    api<SettingsData>('/settings', { signal: controller.signal })
+      .then((result) => {
+        if (!active) return
+        setData(result)
+        setAutoAdvance(Boolean(result.settings.autoAdvance))
+        setFillGroups(Boolean(result.settings.fillGroups))
+        setAutoPublish(Boolean(result.settings.autoPublish))
+        setAutopilotEnabled(Boolean(result.settings.autopilotEnabled))
+        setAutopilotIntervalMinutes(result.settings.autopilotIntervalMinutes ?? 5)
+        setAutoRetry(Boolean(result.settings.autoRetry))
+        setMaxRetries(Number(result.settings.maxRetries) || 3)
+        setAutoCurateGroups(Boolean(result.settings.autoCurateGroups))
+        setAlertTelegramToken('')
+        setAlertTelegramChatId('')
+        setAlertWebhookUrl('')
+        setAlertTelegramConfigured(Boolean(result.settings.alertTelegramConfigured))
+        setAlertChatConfigured(Boolean(result.settings.alertChatConfigured))
+        setAlertWebhookConfigured(Boolean(result.settings.alertWebhookConfigured))
+        setAlertTelegramSource(result.settings.alertTelegramSource || 'none')
+        setAlertChatSource(result.settings.alertChatSource || 'none')
+        setAlertWebhookSource(result.settings.alertWebhookSource || 'none')
+        setGeminiApiKey('')
+        setOpenaiApiKey('')
+        setDeepseekApiKey('')
+        setClearDeepseekKey(false)
+        setDeepseekKeyConfigured(Boolean(result.settings.deepseekKeyConfigured))
+        setDeepseekKeySource(result.settings.deepseekKeySource || 'none')
+        setGeminiKeyConfigured(Boolean(result.settings.geminiKeyConfigured))
+        setOpenaiKeyConfigured(Boolean(result.settings.openaiKeyConfigured))
+        setGeminiKeySource(result.settings.geminiKeySource || 'none')
+        setOpenaiKeySource(result.settings.openaiKeySource || 'none')
+        setAiProvider(result.settings.aiProvider || 'auto')
+        setGroups(
+          (result.settings.groups || []).map((group: MarketplaceGroup, index: number) => ({
+            ...group,
+            active: Boolean(group.active),
+            priority: group.priority || index + 1,
+          })),
+        )
+      })
+      .catch((cause) => {
+        if (active && !isAbortError(cause)) {
+          setMessage(
+            cause instanceof Error ? cause.message : 'Não foi possível carregar as configurações.',
+          )
+        }
+      })
+    return () => {
+      active = false
+      controller.abort()
+    }
   }, [api])
 
   function updateGroup(index: number, patch: Partial<MarketplaceGroup>) {
