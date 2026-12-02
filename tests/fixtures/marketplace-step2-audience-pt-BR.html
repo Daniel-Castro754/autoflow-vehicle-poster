@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <title>Marketplace — Anunciar em mais locais | Facebook</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: system-ui, sans-serif;
+      }
+      [role='banner'] {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 52px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 16px;
+        background: #ffffff;
+        border-bottom: 1px solid #d0d7de;
+      }
+      .layout {
+        display: flex;
+        margin-top: 56px;
+        min-height: 760px;
+      }
+      main[role='main'] {
+        width: 380px;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        border-right: 1px solid #d0d7de;
+      }
+      .groups-scroll {
+        max-height: 360px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        border: 1px solid #e2e8f0;
+        padding: 8px;
+      }
+      .group-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px;
+        border-radius: 6px;
+        border: 1px solid #e2e8f0;
+      }
+      [role='checkbox'],
+      [role='switch'] {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        border: 1px solid #64748b;
+        cursor: pointer;
+      }
+      [role='checkbox'][aria-disabled='true'] {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+      .sticky-footer {
+        margin-top: auto;
+        padding-top: 16px;
+        display: flex;
+        gap: 8px;
+        justify-content: space-between;
+      }
+      [role='button'] {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 96px;
+        min-height: 36px;
+        padding: 8px 16px;
+        cursor: pointer;
+        border-radius: 6px;
+        border: 1px solid #cbd5e1;
+      }
+      [role='button'][aria-disabled='true'] {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+    </style>
+  </head>
+  <body>
+    <div role="banner" aria-label="Facebook">
+      <a href="/marketplace">Marketplace</a>
+      <div role="button" aria-label="Postar" tabindex="0"><span>Postar</span></div>
+    </div>
+
+    <div class="layout">
+      <main role="main" aria-label="Anunciar em mais locais">
+        <h1>Anunciar em mais locais</h1>
+        <p id="group-limit-hint">
+          Você pode anunciar em até 20 grupos. Selecionados:
+          <span id="selected-groups-count">0</span>/20
+        </p>
+
+        <!-- Controles não-grupo que nunca devem ser tratados como grupos -->
+        <div class="group-row" id="hide-from-friends-row">
+          <span>Ocultar dos amigos</span>
+          <div
+            role="switch"
+            aria-checked="false"
+            aria-label="Ocultar dos amigos"
+            tabindex="0"
+          ></div>
+        </div>
+        <div class="group-row" id="hide-from-friends-checkbox-decoy">
+          <span>Ocultar dos amigos</span>
+          <div
+            role="checkbox"
+            aria-checked="false"
+            aria-label="Ocultar dos amigos"
+            tabindex="0"
+          ></div>
+        </div>
+
+        <div class="groups-scroll" id="groups-container" aria-label="Seus grupos">
+          <div class="group-row" data-group-id="feirao-carros-sul">
+            <div>
+              <a href="https://www.facebook.com/groups/feirao-carros-sul">Feirão de Carros Sul</a>
+              <div>Grupo público · 42 mil membros</div>
+            </div>
+            <div
+              role="checkbox"
+              aria-checked="false"
+              aria-label="Feirão de Carros Sul"
+              tabindex="0"
+            ></div>
+          </div>
+
+          <div class="group-row" data-group-id="seminovos-sc-oficial">
+            <div>
+              <a href="https://www.facebook.com/groups/seminovos-sc-oficial"
+                >Seminovos SC Oficial</a
+              >
+              <div>Grupo público · 19 mil membros</div>
+            </div>
+            <div
+              role="checkbox"
+              aria-checked="false"
+              aria-label="Seminovos SC Oficial"
+              tabindex="0"
+            ></div>
+          </div>
+
+          <div class="group-row" data-group-id="grupo-nao-autorizado">
+            <div>
+              <a href="https://www.facebook.com/groups/grupo-nao-autorizado"
+                >Classificados Gerais Não Autorizado</a
+              >
+              <div>Grupo público · 8 mil membros</div>
+            </div>
+            <div
+              role="checkbox"
+              aria-checked="false"
+              aria-label="Classificados Gerais Não Autorizado"
+              tabindex="0"
+            ></div>
+          </div>
+        </div>
+
+        <div id="stage2-publish-alert" role="alert" hidden>
+          Não foi possível publicar seu anúncio agora. Tente novamente mais tarde.
+        </div>
+
+        <div class="sticky-footer" id="stage2-footer">
+          <div role="button" aria-label="Voltar" tabindex="0"><span>Voltar</span></div>
+          <div role="button" aria-label="Não postar agora" tabindex="0">
+            <span>Não postar agora</span>
+          </div>
+          <div
+            id="btn-publish"
+            role="button"
+            aria-label="Postar"
+            aria-disabled="false"
+            tabindex="0"
+          >
+            <span><span>Postar</span></span>
+          </div>
+        </div>
+      </main>
+    </div>
+  </body>
+</html>

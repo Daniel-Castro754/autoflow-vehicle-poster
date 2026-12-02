@@ -120,8 +120,67 @@
     },
   }
 
+  const stages = {
+    details: {
+      pathPattern: '/marketplace/create/vehicle',
+      excludedStepParams: ['audience'],
+      headings: {
+        'pt-BR': ['veiculo a venda', 'veículo à venda', 'criar classificado'],
+        'en-US': ['vehicle for sale', 'create new listing'],
+        'es-ES': ['vehiculo en venta', 'vehículo en venta', 'crear publicacion'],
+      },
+      advanceButton: {
+        'pt-BR': ['avançar', 'avancar', 'próximo', 'proximo'],
+        'en-US': ['next'],
+        'es-ES': ['siguiente'],
+      },
+    },
+    groups: {
+      stepParam: 'audience',
+      headings: {
+        'pt-BR': ['anunciar em mais locais', 'anunciar nos seus grupos', 'listar em mais locais'],
+        'en-US': ['list in more places', 'list in your groups'],
+        'es-ES': ['publicar en mas lugares', 'publicar en más lugares', 'publicar en tus grupos'],
+      },
+      publishButton: {
+        'pt-BR': ['postar', 'publicar'],
+        'en-US': ['publish', 'post'],
+        'es-ES': ['publicar'],
+      },
+      maxGroups: 20,
+      nonGroupToggleHints: [
+        'ocultar dos amigos',
+        'hide from friends',
+        'ocultar a amigos',
+        'ocultar de amigos',
+      ],
+    },
+    published: {
+      pathPatterns: [
+        '/marketplace/item/',
+        '/marketplace/you/selling',
+        '/marketplace/you/dashboard',
+      ],
+      confirmTexts: {
+        'pt-BR': [
+          'seu classificado foi publicado',
+          'classificado publicado',
+          'anuncio publicado',
+          'anúncio publicado',
+          'publicado no marketplace',
+        ],
+        'en-US': ['your listing is live', 'listing published', 'your listing has been published'],
+        'es-ES': [
+          'tu publicacion se publico',
+          'tu publicación se publicó',
+          'publicacion publicada',
+        ],
+      },
+    },
+  }
+
   globalThis.AUTOFLOW_SELECTOR_CONFIG = Object.freeze({
-    version: '2026.09.1',
+    version: '2026.12.1',
     fallbackLocale: 'pt-BR',
     supportedLocales: ['pt-BR', 'en-US', 'es-ES'],
     aliases: {
@@ -134,5 +193,6 @@
       prateado: ['Prateado', 'Prata'],
     },
     fields,
+    stages,
   })
 })()
