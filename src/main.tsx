@@ -13,6 +13,7 @@ import './ui/operations.css'
 import './ui/automation.css'
 import './ui/management.css'
 import './ui/complementary.css'
+import './ui/groups-intelligence.css'
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

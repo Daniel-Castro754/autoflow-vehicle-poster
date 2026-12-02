@@ -64,6 +64,10 @@ import {
   recordSelectorHealth,
   sanitizeSelectorHealth,
 } from '../services/selector-health.ts'
+import {
+  ingestGroupObservations,
+  recordGroupConfirmedPublications,
+} from '../services/group-intelligence.ts'
 
 type AuthContext = { userId: number; organizationId: number; sessionId?: string }
 type Group = { id: number; name: string; groupKey: string; url: string }
@@ -108,6 +112,7 @@ export function isExtensionRoute(req: IncomingMessage, url: URL) {
       '/api/extension/presence',
       '/api/extension/conflicts/status',
       '/api/extension/commands/poll',
+      '/api/extension/groups/telemetry',
     ].includes(url.pathname)
   )
     return true
@@ -251,6 +256,37 @@ export async function handleExtensionRoute(
       resolved,
       outcome: resolved ? conflict.outcome : null,
     })
+  }
+  if (req.method === 'POST' && url.pathname === '/api/extension/groups/telemetry') {
+    const raw = await jsonBody(req, 262144)
+    const body =
+      raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
+        : null
+    const accountId = Number(body?.accountId)
+    if (
+      !Number.isSafeInteger(accountId) ||
+      accountId <= 0 ||
+      !allowedExtensionAccount(accountId, auth)
+    ) {
+      return send(res, 403, { error: 'Perfil do Brave não autorizado.' })
+    }
+    if (!Array.isArray(body?.groups)) {
+      return send(res, 400, { error: 'Lista de grupos inválida.' })
+    }
+    try {
+      const summary = ingestGroupObservations(db, auth.organizationId, accountId, body.groups, {
+        defaultCollectedAt: typeof body.collectedAt === 'string' ? body.collectedAt : undefined,
+      })
+      return send(res, 200, { ok: true, ...summary })
+    } catch (error) {
+      logger.warn('GroupIntelligence', 'Falha complementar ao ingerir telemetria de grupos', {
+        organizationId: auth.organizationId,
+        accountId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return send(res, 500, { error: 'Não foi possível registrar os metadados dos grupos.' })
+    }
   }
   if (req.method === 'POST' && url.pathname === '/api/extension/presence') {
     // Presence is only a signal from the extension, never proof of a valid
@@ -1878,6 +1914,16 @@ export async function handleExtensionRoute(
           socialAccountId: job.accountId,
           resultUrl: b.resultUrl,
         })
+        if (report.selectedGroups.length) {
+          recordGroupConfirmedPublications(
+            db,
+            auth.organizationId,
+            job.id,
+            vehicleId,
+            job.accountId,
+            report.selectedGroups,
+          )
+        }
         recordJobEvent(
           auth.organizationId,
           job.id,

@@ -2317,6 +2317,47 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     )
     return true
   }
+  if (message.type === 'AUTOFLOW_GROUPS_METADATA') {
+    chrome.storage.local.get(
+      ['pendingJob', 'token', 'activeAccountId'],
+      ({ pendingJob, token, activeAccountId }) => {
+        const accountId = Number(pendingJob?.accountId || activeAccountId) || 0
+        if (
+          !token ||
+          !accountId ||
+          !pendingJob ||
+          pendingJob.jobId !== message.jobId ||
+          !senderMatchesExecution(_sender, pendingJob) ||
+          message.document !== pendingJob.document ||
+          !Array.isArray(message.groups) ||
+          !message.groups.length
+        ) {
+          sendResponse({ ok: true, forwarded: false })
+          return
+        }
+        authorizedFetch(
+          `${API}/extension/groups/telemetry`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body: JSON.stringify({
+              accountId,
+              jobId: pendingJob.jobId,
+              collectedAt:
+                typeof message.collectedAt === 'string'
+                  ? message.collectedAt
+                  : new Date().toISOString(),
+              groups: message.groups.slice(0, 250),
+            }),
+          },
+          { attempts: 1, timeoutMs: 6000 },
+        )
+          .then((response) => sendResponse({ ok: true, forwarded: response.ok }))
+          .catch(() => sendResponse({ ok: true, forwarded: false }))
+      },
+    )
+    return true
+  }
   if (message.type === 'AUTOFLOW_FETCH_IMAGE') {
     let imageUrl
     try {

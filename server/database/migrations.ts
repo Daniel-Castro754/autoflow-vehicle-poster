@@ -857,6 +857,70 @@ const migrations: Migration[] = [
     CREATE INDEX IF NOT EXISTS idx_central_presence_org_obs
       ON central_executor_presence(organization_id,observed_at DESC);`,
   },
+  {
+    version: 42,
+    columns: [
+      ['marketplace_groups', 'member_count_raw', "TEXT NOT NULL DEFAULT ''"],
+      [
+        'marketplace_groups',
+        'member_count_approximate',
+        'INTEGER NOT NULL DEFAULT 0 CHECK(member_count_approximate IN (0,1))',
+      ],
+      ['marketplace_groups', 'category', "TEXT NOT NULL DEFAULT ''"],
+      [
+        'marketplace_groups',
+        'availability_status',
+        "TEXT NOT NULL DEFAULT 'unknown' CHECK(availability_status IN ('available','unavailable','restricted','unknown'))",
+      ],
+      ['marketplace_groups', 'last_collected_at', 'TEXT'],
+      ['marketplace_groups', 'confirmed_publications_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ],
+    sql: `CREATE TABLE IF NOT EXISTS marketplace_group_member_history (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      group_id INTEGER NOT NULL REFERENCES marketplace_groups(id) ON DELETE CASCADE,
+      social_account_id INTEGER REFERENCES social_accounts(id) ON DELETE SET NULL,
+      member_count INTEGER NOT NULL CHECK(member_count >= 0),
+      member_count_raw TEXT NOT NULL DEFAULT '',
+      is_approximate INTEGER NOT NULL DEFAULT 0 CHECK(is_approximate IN (0,1)),
+      privacy TEXT NOT NULL DEFAULT '',
+      availability_status TEXT NOT NULL DEFAULT 'available' CHECK(availability_status IN ('available','unavailable','restricted','unknown')),
+      collected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_group_member_history_group_time
+      ON marketplace_group_member_history(organization_id,group_id,collected_at DESC,id DESC);
+    CREATE INDEX IF NOT EXISTS idx_group_member_history_org_time
+      ON marketplace_group_member_history(organization_id,collected_at DESC);
+    CREATE TABLE IF NOT EXISTS marketplace_group_profiles (
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      group_id INTEGER NOT NULL REFERENCES marketplace_groups(id) ON DELETE CASCADE,
+      social_account_id INTEGER NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+      availability_status TEXT NOT NULL DEFAULT 'available' CHECK(availability_status IN ('available','unavailable','restricted','unknown')),
+      last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_collected_at TEXT,
+      last_member_count INTEGER,
+      last_member_count_raw TEXT NOT NULL DEFAULT '',
+      last_is_approximate INTEGER NOT NULL DEFAULT 0 CHECK(last_is_approximate IN (0,1)),
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (organization_id,group_id,social_account_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_group_profiles_account
+      ON marketplace_group_profiles(organization_id,social_account_id,availability_status);
+    CREATE TABLE IF NOT EXISTS marketplace_group_publications (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      group_id INTEGER NOT NULL REFERENCES marketplace_groups(id) ON DELETE CASCADE,
+      publication_job_id INTEGER NOT NULL REFERENCES publication_jobs(id) ON DELETE CASCADE,
+      vehicle_id INTEGER NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
+      social_account_id INTEGER REFERENCES social_accounts(id) ON DELETE SET NULL,
+      confirmed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(organization_id,group_id,publication_job_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_group_publications_group
+      ON marketplace_group_publications(organization_id,group_id,confirmed_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_group_publications_org_time
+      ON marketplace_group_publications(organization_id,confirmed_at DESC);`,
+  },
 ]
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {
