@@ -15,6 +15,7 @@ import {
   validateVehicleBody,
 } from '../services/vehicle-input.ts'
 import { releaseUnpublishedHash } from '../services/duplicate-checker.ts'
+import { releaseCampaignReservationsForJobInTx } from '../services/campaign-distribution.ts'
 import {
   csvVehicles,
   findVehicleIdentifierConflict,
@@ -742,9 +743,16 @@ export async function handleVehicleMutationRoute(
           auth.userId,
           { reason: 'vehicle_sold', requiresReview: needsReview },
         )
-        if (needsReview) reviewJobs++
-        else {
+        if (needsReview) {
+          releaseCampaignReservationsForJobInTx(db, auth.organizationId, job.id, 'fenced', {
+            reason: 'vehicle_sold',
+          })
+          reviewJobs++
+        } else {
           releaseUnpublishedHash(db, auth.organizationId, job.id)
+          releaseCampaignReservationsForJobInTx(db, auth.organizationId, job.id, 'vehicle_sold', {
+            reason: 'vehicle_sold',
+          })
           canceledJobs++
         }
       }

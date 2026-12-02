@@ -13,6 +13,8 @@ import { logger } from './lib/logger.ts'
 import { startGroupCurationWorker } from './services/group-curation-worker.ts'
 import { startHealthMonitor, stopHealthMonitor } from './services/health-monitor.ts'
 import { expireStaleExecutionCommands } from './services/central-orchestrator.ts'
+import { reconcileCampaignReservations } from './services/campaign-distribution.ts'
+import { handleCampaignsRoute } from './routes/campaigns.ts'
 import { createPublicationQueueModule } from './modules/publication-queue.ts'
 import { handleOperationsRoute } from './routes/operations.ts'
 import { handleAutonomyPolicyRoute } from './routes/autonomy-policy.ts'
@@ -440,6 +442,11 @@ if (!restoreBootProbe) {
   } catch (error) {
     logger.warn('Server', 'Falha ao reconciliar comandos centrais na inicialização', { error })
   }
+  try {
+    reconcileCampaignReservations(db)
+  } catch (error) {
+    logger.warn('Server', 'Falha ao reconciliar reservas de campanhas na inicialização', { error })
+  }
   startHealthMonitor(db, 60000)
   startGroupCurationWorker(db)
   telegramCommanderWorker.start()
@@ -603,6 +610,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       return
     if (await handleAIRoute(req, res, url, auth, { db, send, jsonBody, isAdmin })) return
     if (await queueModule.scheduling(req, res, url, auth)) return
+    if (
+      await handleCampaignsRoute(req, res, url, auth, {
+        db,
+        send,
+        jsonBody,
+        isAdmin,
+        canWriteVehicle,
+        allowedExtensionAccount,
+        publicationDuplicateRisk,
+        groupTarget,
+        recordJobEvent,
+      })
+    )
+      return
     if (await facebookModule.groups(req, res, url, auth)) return
     if (await handleAlertRoute(req, res, url, auth, { db, send, isAdmin, jsonBody })) return
     return send(res, 404, { error: 'Rota não encontrada.' })

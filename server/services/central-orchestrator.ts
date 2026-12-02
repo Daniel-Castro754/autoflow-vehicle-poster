@@ -36,6 +36,11 @@ import {
   listingSnapshotForVehicle,
   reserveListingHash,
 } from './duplicate-checker.ts'
+import {
+  reconcileCampaignReservationsInTx,
+  releaseCampaignReservationsForJobInTx,
+  reserveCampaignGroupsForJobInTx,
+} from './campaign-distribution.ts'
 
 export const CENTRAL_PROTOCOL_VERSION = 3
 export const COMMAND_TTL_MS = 120_000
@@ -499,6 +504,9 @@ export function reconcileOrphanExecutionCommandsInTx(
         ).run(fenceReason, cmd.id)
         fencedCount++
         reconciledCount++
+        releaseCampaignReservationsForJobInTx(db, cmd.organizationId, cmd.jobId, 'fenced', {
+          reason: fenceReason,
+        })
         recordJobEventInline(db, cmd.organizationId, cmd.jobId, 'stalled_publish_ambiguous', null, {
           commandUid: cmd.commandUid,
           recoveredBy: 'orphan_reconciler',
@@ -541,6 +549,9 @@ export function reconcileOrphanExecutionCommandsInTx(
         ).run(cmd.id)
         fencedCount++
         reconciledCount++
+        releaseCampaignReservationsForJobInTx(db, cmd.organizationId, cmd.jobId, 'fenced', {
+          reason: 'orphan_vehicle_sold',
+        })
         recordJobEventInline(db, cmd.organizationId, cmd.jobId, 'stalled_vehicle_sold', null, {
           commandUid: cmd.commandUid,
           recoveredBy: 'orphan_reconciler',
@@ -590,6 +601,9 @@ export function reconcileOrphanExecutionCommandsInTx(
            WHERE id=? AND delivery_state='started'`,
         ).run(cmd.id)
         reconciledCount++
+        releaseCampaignReservationsForJobInTx(db, cmd.organizationId, cmd.jobId, 'error', {
+          reason: 'orphan_lease_expired_exhausted',
+        })
         recordJobEventInline(db, cmd.organizationId, cmd.jobId, 'stalled_exhausted', null, {
           commandUid: cmd.commandUid,
           recoveredBy: 'orphan_reconciler',
@@ -634,6 +648,9 @@ export function reconcileOrphanExecutionCommandsInTx(
          WHERE id=? AND delivery_state='started'`,
       ).run(cmd.id)
       reconciledCount++
+      releaseCampaignReservationsForJobInTx(db, cmd.organizationId, cmd.jobId, 'retry_scheduled', {
+        reason: 'orphan_lease_expired_recovered',
+      })
       recordJobEventInline(
         db,
         cmd.organizationId,
@@ -826,6 +843,7 @@ export function expireStaleExecutionCommandsInTx(
     }
   }
   const orphans = reconcileOrphanExecutionCommandsInTx(db, organizationId, now)
+  reconcileCampaignReservationsInTx(db, organizationId, now)
   return { expiredCount, revokedCount, reconciledOrphansCount: orphans.reconciledCount }
 }
 
@@ -2415,9 +2433,23 @@ export function startExecutionCommand(
           'lease_conflict',
         )
 
+      const campaignGroups = reserveCampaignGroupsForJobInTx(
+        db,
+        auth.organizationId,
+        job.id,
+        accountId,
+        reservationToken,
+        new Date(now + leaseSeconds * 1000).toISOString(),
+        { groupTarget: deps.groupTarget, now },
+      )
+      const effectiveTargetGroups = campaignGroups.hasCampaignAssignments
+        ? campaignGroups.targetGroups
+        : targetGroups
       const autoPublish = liveCmd.autonomyMode === 'full' && liveCmd.autoPublish === 1
       const autoAdvance = Boolean(settings?.autoAdvance) || autoPublish
-      const fillGroups = Boolean(settings?.fillGroups)
+      const fillGroups = campaignGroups.hasCampaignAssignments
+        ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
+        : Boolean(settings?.fillGroups)
       deps.recordJobEvent(auth.organizationId, job.id, 'execution_start_recovered', null, {
         accountId,
         instanceId,
@@ -2426,6 +2458,7 @@ export function startExecutionCommand(
         centralProtocol: CENTRAL_PROTOCOL_VERSION,
         centralRevision: livePolicy.revision,
         centralMode: liveCmd.autonomyMode,
+        ...(campaignGroups.campaignId ? { campaignId: campaignGroups.campaignId } : {}),
       })
       recordOrchestratorDecision(db, {
         organizationId: auth.organizationId,
@@ -2462,7 +2495,7 @@ export function startExecutionCommand(
         automation: {
           autoAdvance,
           fillGroups,
-          targetGroups,
+          targetGroups: effectiveTargetGroups,
           autoPublish,
         },
       }
@@ -2592,8 +2625,22 @@ export function startExecutionCommand(
       )
     }
 
+    const campaignGroups = reserveCampaignGroupsForJobInTx(
+      db,
+      auth.organizationId,
+      job.id,
+      accountId,
+      reservationToken,
+      new Date(now + leaseSeconds * 1000).toISOString(),
+      { groupTarget: deps.groupTarget, now },
+    )
+    const effectiveTargetGroups = campaignGroups.hasCampaignAssignments
+      ? campaignGroups.targetGroups
+      : targetGroups
     const autoAdvance = Boolean(settings?.autoAdvance) || guardResult.autoPublish
-    const fillGroups = Boolean(settings?.fillGroups)
+    const fillGroups = campaignGroups.hasCampaignAssignments
+      ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
+      : Boolean(settings?.fillGroups)
     deps.recordJobEvent(auth.organizationId, job.id, 'filling_started', null, {
       accountId,
       instanceId,
@@ -2602,11 +2649,18 @@ export function startExecutionCommand(
       centralRevision: guardResult.revision,
       centralMode: guardResult.mode,
       triggerSource: guardResult.triggerSource,
+      ...(campaignGroups.campaignId
+        ? {
+            campaignId: campaignGroups.campaignId,
+            reservedGroupCount: campaignGroups.reservedGroupIds.length,
+            skippedLockedGroupCount: campaignGroups.skippedLockedGroupIds.length,
+          }
+        : {}),
       automation: {
         autoAdvance,
         fillGroups,
         autoPublish: guardResult.autoPublish,
-        configuredGroupCount: Math.min(targetGroups.length, 20),
+        configuredGroupCount: Math.min(effectiveTargetGroups.length, 20),
       },
     })
     recordOrchestratorDecision(db, {
@@ -2622,6 +2676,12 @@ export function startExecutionCommand(
         tabId,
         autoPublish: guardResult.autoPublish,
         triggerSource: guardResult.triggerSource,
+        ...(campaignGroups.campaignId
+          ? {
+              campaignId: campaignGroups.campaignId,
+              reservedGroupCount: campaignGroups.reservedGroupIds.length,
+            }
+          : {}),
       },
     })
     updateExecutorFeedback(db, auth.organizationId, accountId, {
@@ -2652,7 +2712,7 @@ export function startExecutionCommand(
       automation: {
         autoAdvance,
         fillGroups,
-        targetGroups,
+        targetGroups: effectiveTargetGroups,
         autoPublish: guardResult.autoPublish,
       },
     }

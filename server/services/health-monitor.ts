@@ -18,6 +18,10 @@ import {
 } from './central-orchestrator.ts'
 import { centralManagedIfConfigured } from './autonomy-guard.ts'
 import { calculateBackoff } from '../lib/retry.ts'
+import {
+  reconcileCampaignReservations,
+  releaseCampaignReservationsForJobInTx,
+} from './campaign-distribution.ts'
 
 function isVehicleSoldForJob(db: DatabaseSync, organizationId: number, jobId: number): boolean {
   try {
@@ -58,6 +62,13 @@ export async function runHealthCheck(
       recoveredCount += expired.expiredCount + expired.reconciledOrphansCount
     } catch (error) {
       logger.warn('HealthMonitor', 'Falha ao reconciliar comandos centrais vencidos ou órfãos', {
+        error,
+      })
+    }
+    try {
+      reconcileCampaignReservations(db)
+    } catch (error) {
+      logger.warn('HealthMonitor', 'Falha ao reconciliar reservas de grupos de campanhas', {
         error,
       })
     }
@@ -192,6 +203,9 @@ export async function runHealthCheck(
                 ? `Trabalho #${job.id} travado com conflito de resultado aberto; mantido bloqueado para revisão.`
                 : `Trabalho #${job.id} travado com publicação incerta; nunca liberado por expiração.`,
             })
+            releaseCampaignReservationsForJobInTx(db, job.organizationId, job.id, 'fenced', {
+              reason: conflictingResult ? 'open_result_conflict' : 'publication_uncertain',
+            })
 
             db.exec('COMMIT')
             recoveredCount++
@@ -274,6 +288,9 @@ export async function runHealthCheck(
               decision: 'fenced_uncertain',
               reason: `Veículo vendido detectado ao recuperar trabalho #${job.id}; devolução à fila bloqueada.`,
             })
+            releaseCampaignReservationsForJobInTx(db, job.organizationId, job.id, 'fenced', {
+              reason: 'vehicle_sold',
+            })
             db.exec('COMMIT')
             recoveredCount++
             continue
@@ -353,6 +370,9 @@ export async function runHealthCheck(
                 'error',
                 'stalled_exhausted',
               )
+            releaseCampaignReservationsForJobInTx(db, job.organizationId, job.id, 'error', {
+              reason: 'stalled_exhausted',
+            })
           } else {
             const managed = centralManagedIfConfigured(db, job.organizationId)
             const delayMs = managed ? calculateBackoff(job.retryCount + 1, 60000, 600000, true) : 0
@@ -437,6 +457,13 @@ export async function runHealthCheck(
                 'retry_scheduled',
                 'stalled_recovered',
               )
+            releaseCampaignReservationsForJobInTx(
+              db,
+              job.organizationId,
+              job.id,
+              'retry_scheduled',
+              { reason: 'stalled_recovered' },
+            )
             if (managed)
               recordOrchestratorDecision(db, {
                 organizationId: job.organizationId,

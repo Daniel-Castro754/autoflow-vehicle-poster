@@ -23,6 +23,7 @@ import {
   PanelLeftOpen,
   Plus,
   Pencil,
+  Rocket,
   Send,
   Settings,
   ShieldCheck,
@@ -51,6 +52,7 @@ import { AiCenterView } from './AiCenterView'
 import { ReadinessDashboard } from './ReadinessDashboard'
 import { ProfileCapacityEditor } from './ProfileCapacityEditor'
 import { GroupsIntelligenceView } from './GroupsIntelligenceView'
+import { CampaignsCenterView } from './CampaignsCenterView'
 
 type Vehicle = VehicleRecord & { updated?: string }
 type TeamUser = {
@@ -173,6 +175,7 @@ const navGroups = [
       ['Visão geral', LayoutDashboard],
       ['Veículos', Car],
       ['Publicações', Send],
+      ['Central de Campanhas', Rocket],
       ['Central de Grupos', Layers],
     ] as const,
   },
@@ -1104,6 +1107,7 @@ export default function App() {
             vehicles={vehicles}
             navigate={setActive}
             canManage={currentUser?.role === 'admin'}
+            notify={notify}
           />
         ) : active === 'Central de IA' ? (
           <AiCenterView
@@ -1115,7 +1119,20 @@ export default function App() {
         ) : active === 'Saúde e autonomia' && currentUser?.role === 'admin' ? (
           <ReadinessDashboard api={api} navigate={setActive} />
         ) : active === 'Publicações' ? (
-          <PublicationsView api={api} reload={loadVehicles} />
+          <PublicationsView
+            api={api}
+            reload={loadVehicles}
+            canManage={currentUser?.role === 'admin'}
+            notify={notify}
+            navigate={setActive}
+          />
+        ) : active === 'Central de Campanhas' ? (
+          <CampaignsCenterView
+            api={api}
+            canManage={currentUser?.role === 'admin'}
+            notify={notify}
+            onNavigate={setActive}
+          />
         ) : active === 'Equipe e contas' ? (
           <TeamView
             api={api}

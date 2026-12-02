@@ -27,6 +27,7 @@ import {
   Pause,
   Play,
   Plus,
+  Rocket,
   RotateCcw,
   Save,
   Search,
@@ -42,7 +43,8 @@ import {
   WifiOff,
   X,
 } from 'lucide-react'
-import { isAbortError } from './api-client'
+import { isAbortError, type ToastTone } from './api-client'
+import { ImmediateCampaignModal } from './ImmediateCampaignModal'
 import { FieldLabel, HelpTip } from './HelpTip'
 import { OperationalHealth } from './OperationalHealth'
 import { OperationalMonitor } from './OperationalMonitor'
@@ -315,17 +317,20 @@ export function OverviewView({
   vehicles,
   navigate,
   canManage,
+  notify,
 }: {
   api: ApiFn
   vehicles: Vehicle[]
   navigate: (page: string) => void
   canManage: boolean
+  notify?: (message: string, tone?: ToastTone) => void
 }) {
   const [data, setData] = useState<OverviewData | null>(null)
   const [pubStats, setPubStats] = useState<GlobalStats['publications'] | null>(null)
   const [autoProfiles, setAutoProfiles] = useState<AutomationProfile[] | null>(null)
   const [overviewError, setOverviewError] = useState(false)
   const [monitoringOpen, setMonitoringOpen] = useState(false)
+  const [campaignModalOpen, setCampaignModalOpen] = useState(false)
   useEffect(() => {
     let mounted = true
     const controller = new AbortController()
@@ -382,10 +387,16 @@ export function OverviewView({
             <Car size={16} />
             Estoque
           </button>
-          <button className="primary" type="button" onClick={() => navigate('Publicações')}>
+          <button className="secondary" type="button" onClick={() => navigate('Publicações')}>
             <Send size={16} />
             Abrir fila
           </button>
+          {canManage && (
+            <button className="primary" type="button" onClick={() => setCampaignModalOpen(true)}>
+              <Rocket size={16} />
+              Publicar veículos disponíveis agora
+            </button>
+          )}
         </div>
       </div>
       {overviewError && (
@@ -690,16 +701,37 @@ export function OverviewView({
           </div>
         )}
       </details>
+      <ImmediateCampaignModal
+        open={campaignModalOpen}
+        onClose={() => setCampaignModalOpen(false)}
+        api={api}
+        notify={notify}
+        triggerSource="immediate_publish"
+        onLaunched={() => navigate('Central de Campanhas')}
+      />
     </section>
   )
 }
 
-export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Promise<void> }) {
+export function PublicationsView({
+  api,
+  reload,
+  canManage,
+  notify,
+  navigate,
+}: {
+  api: ApiFn
+  reload: () => Promise<void>
+  canManage?: boolean
+  notify?: (message: string, tone?: ToastTone) => void
+  navigate?: (page: string) => void
+}) {
   const [accounts, setAccounts] = useState<AccountOption[]>([]),
     [profiles, setProfiles] = useState<AutomationProfile[]>([]),
     [canManageQueue, setCanManageQueue] = useState(false),
     [view, setView] = useState<'central' | 'queue'>('central'),
     [open, setOpen] = useState(false),
+    [campaignModalOpen, setCampaignModalOpen] = useState(false),
     [scheduleJob, setScheduleJob] = useState<Job | null>(null),
     [batchScheduleIds, setBatchScheduleIds] = useState<number[] | null>(null),
     [batchInterval, setBatchInterval] = useState(30),
@@ -1223,8 +1255,14 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
             <RotateCcw size={15} />
             Atualizar
           </button>
+          {(canManage || canManageQueue) && (
+            <button type="button" className="primary" onClick={() => setCampaignModalOpen(true)}>
+              <Rocket size={16} />
+              Publicar veículos disponíveis agora
+            </button>
+          )}
           <div className="action-with-help">
-            <button className="primary" type="button" onClick={() => setOpen(true)}>
+            <button className="secondary" type="button" onClick={() => setOpen(true)}>
               <Plus size={17} />
               Adicionar à fila
             </button>
@@ -1235,6 +1273,18 @@ export function PublicationsView({ api, reload }: { api: ApiFn; reload: () => Pr
           </div>
         </div>
       </div>
+      <ImmediateCampaignModal
+        open={campaignModalOpen}
+        onClose={() => setCampaignModalOpen(false)}
+        api={api}
+        notify={notify}
+        triggerSource="immediate_publish"
+        onLaunched={() => {
+          void load()
+          void reload()
+          navigate?.('Central de Campanhas')
+        }}
+      />
       {message && (
         <div className="inline-message">
           {message}

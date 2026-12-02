@@ -475,7 +475,31 @@ export function centralPublishGuard(
   if (account.sessionActive !== 1) return deny('session_invalid')
   if (account.mode !== 'full') return deny('supervised_only')
   if (openResultConflict(db, org, jobId)) return deny('result_conflict')
-  if (activeListingEvidence(db, org, job.vehicleId, jobId)) return deny('duplicate_listing')
+  let authorizedMultiProfileCampaign: boolean
+  try {
+    authorizedMultiProfileCampaign = Boolean(
+      db
+        .prepare(
+          `SELECT 1 ok FROM campaign_jobs
+           WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
+             AND disposition IN ('created','expedited')
+           LIMIT 1`,
+        )
+        .get(org, jobId, job.accountId),
+    )
+  } catch {
+    authorizedMultiProfileCampaign = false
+  }
+  if (
+    activeListingEvidence(
+      db,
+      org,
+      job.vehicleId,
+      jobId,
+      authorizedMultiProfileCampaign ? job.accountId : undefined,
+    )
+  )
+    return deny('duplicate_listing')
 
   return {
     managed: true,
