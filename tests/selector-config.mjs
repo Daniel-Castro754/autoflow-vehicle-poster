@@ -178,7 +178,7 @@ const locationContext = {
 }
 vm.runInNewContext(
   content.slice(locationStart, locationEnd) +
-    '\nthis.locationApi = { locationTarget, locationMatches, locationConfirmed, findLocationInput }',
+    '\nthis.locationApi = { locationTarget, locationMatches, locationOptionMatches, locationCityOnlyMatches, inspectLocationState, locationConfirmed, findLocationInput }',
   locationContext,
 )
 const loc = locationContext.locationApi
@@ -189,14 +189,63 @@ assert(loc.locationMatches('Criciúma, SC', target))
 assert(!loc.locationMatches('Criciúma, Paraná', target))
 assert(!loc.locationMatches('Criciúma', target))
 assert(!loc.locationMatches('Nova Criciúma, SC', target))
+assert(loc.locationOptionMatches('Criciúma, Santa Catarina', target))
+assert(!loc.locationOptionMatches('Criciúma', target))
+assert(!loc.locationOptionMatches('Criciúma, Paraná', target))
+assert(loc.locationCityOnlyMatches('Criciúma', target))
+assert(loc.locationCityOnlyMatches('Criciúma · Raio de 65 km', target))
+assert(!loc.locationCityOnlyMatches('Criciúma, Paraná', target))
+assert(!loc.locationCityOnlyMatches('Nova Criciúma', target))
 assert(!loc.locationTarget('Criciúma'))
 assert(!loc.locationConfirmed(['Localização'], target, false))
 assert(loc.locationConfirmed(['Localização'], target, true))
+// City-only display ("Criciúma") MUST be rejected without structured option_selected proof.
+locationInput.value = 'Criciúma'
+assert(!loc.locationConfirmed(['Localização'], target, false))
+assert(!loc.locationConfirmed(['Localização'], target, true))
+assert(
+  !loc.locationConfirmed(['Localização'], target, {
+    verified: true,
+    source: 'prepopulated_full',
+    city: 'criciuma',
+    code: 'sc',
+    input: locationInput,
+  }),
+)
+// City-only display IS accepted ONLY when backed by proven option_selected city+state evidence on the same input.
+const validOptionProof = {
+  verified: true,
+  source: 'option_selected',
+  city: 'criciuma',
+  code: 'sc',
+  state: 'santa catarina',
+  input: locationInput,
+  selectedOptionText: 'criciuma santa catarina',
+}
+assert.deepEqual(
+  { ...loc.inspectLocationState(['Localização'], target, validOptionProof) },
+  { ok: true, controlFound: 1, invalid: 0, matchMode: 2, proofState: 2 },
+)
+// Modifying the displayed city or replacing the input invalidates the simplified proof.
+locationInput.value = 'Florianópolis'
+assert(!loc.locationConfirmed(['Localização'], target, validOptionProof))
+locationInput.value = 'Criciúma, Paraná'
+assert(!loc.locationConfirmed(['Localização'], target, validOptionProof))
+locationInput.value = 'Criciúma'
+assert(
+  !loc.locationConfirmed(['Localização'], target, {
+    ...validOptionProof,
+    input: { value: 'Criciúma' },
+  }),
+)
+locationInput.value = 'Criciúma - SC'
 locationRoot.innerText = 'Insira uma localização válida.'
 assert(!loc.locationConfirmed(['Localização'], target, true))
+assert(!loc.locationConfirmed(['Localização'], target, validOptionProof))
 locationRoot.innerText = ''
 locationInput.closest = () => ({})
 assert(!loc.locationConfirmed(['Localização'], target, true))
+assert(!loc.locationConfirmed(['Localização'], target, validOptionProof))
 locationInput.closest = () => null
 locationRoot.querySelectorAll = () => [locationInput, { ...locationInput }]
 assert.equal(loc.findLocationInput(['Localização']), null)
@@ -261,6 +310,8 @@ async function inspectFailedPreflight(locationReady, controlFound, observed) {
     transmissionKind: () => 'automatic',
     transmissionObservation: () => observed,
     verifyLocation: () => locationReady,
+    inspectActionButton: () => ({ button: {}, stateCode: 2 }),
+    formValidationIssues: () => 0,
     advanceToGroups: async () => {
       navigationCalls++
       return false
@@ -294,6 +345,11 @@ assert(
     (entry) => entry.code === 'transmission_checked' && entry.matched === 1,
   ),
 )
+assert(
+  blockedByLocation.diagnostics.some(
+    (entry) => entry.code === 'advance_button_checked' && entry.buttonState === 2,
+  ),
+)
 const absentTransmission = await inspectFailedPreflight(false, false, '')
 assert.deepEqual(absentTransmission.transmission, ['Câmbio', false, true])
 assert.equal(absentTransmission.navigationCalls, 0)
@@ -316,15 +372,28 @@ async function locationSelectionFixture(mode) {
   let committed = false
   class FakeInput {
     constructor() {
-      this.raw = ''
+      this.raw =
+        mode === 'prepopulated_city_only'
+          ? 'Criciúma'
+          : mode === 'prepopulated_full'
+            ? 'Criciúma, SC'
+            : ''
+      this.writtenValues = []
       this.validity = { valid: true }
       this.labels = [{ textContent: 'Localização' }]
+      this.trackerResetTo = null
+      this._valueTracker = {
+        setValue: (v) => {
+          this.trackerResetTo = v
+        },
+      }
     }
     get value() {
       return this.raw
     }
     set value(value) {
       written++
+      this.writtenValues.push(value)
       this.raw = value
     }
     getAttribute(name) {
@@ -364,7 +433,10 @@ async function locationSelectionFixture(mode) {
     if (clickedAt !== null && mode !== 'unconfirmed' && clock >= clickedAt + 4000) {
       opened = false
       committed = true
-      input.raw = 'Criciúma, SC'
+      input.raw =
+        mode === 'simplified_city' || mode === 'prepopulated_city_only'
+          ? 'Criciúma'
+          : 'Criciúma, SC'
     }
   }
   const context = {
@@ -396,11 +468,24 @@ async function locationSelectionFixture(mode) {
   }
   vm.runInNewContext(
     content.slice(locationStart, locationEnd) +
-      '\nthis.select = selectLocation; this.target = locationTarget',
+      '\nthis.select = selectLocation; this.target = locationTarget; this.inspect = inspectLocationState',
     context,
   )
-  const ok = await context.select(['Localização'], context.target('Criciúma - SC'))
-  return { ok, written, clicks, clickedAt, committed }
+  const proof = {}
+  const targetObj = context.target('Criciúma - SC')
+  const ok = await context.select(['Localização'], targetObj, proof)
+  const state = { ...context.inspect(['Localização'], targetObj, ok ? proof : false) }
+  return {
+    ok,
+    written,
+    writtenValues: input.writtenValues,
+    trackerResetTo: input.trackerResetTo,
+    clicks,
+    clickedAt,
+    committed,
+    proof,
+    state,
+  }
 }
 const delayedLocation = await locationSelectionFixture('delayed')
 assert.equal(delayedLocation.ok, true)
@@ -408,16 +493,68 @@ assert.equal(delayedLocation.written, 1)
 assert.equal(delayedLocation.clicks, 1)
 assert(delayedLocation.clickedAt >= 1350)
 assert.equal(delayedLocation.committed, true)
+assert.equal(delayedLocation.proof.source, 'option_selected')
+assert.deepEqual(delayedLocation.state, {
+  ok: true,
+  controlFound: 1,
+  invalid: 0,
+  matchMode: 1,
+  proofState: 2,
+})
+// Production evidence: Facebook displays only "Criciúma" after selecting "Criciúma, Santa Catarina".
+const simplifiedLocation = await locationSelectionFixture('simplified_city')
+assert.equal(simplifiedLocation.ok, true)
+assert.equal(simplifiedLocation.written, 1)
+assert.equal(simplifiedLocation.clicks, 1)
+assert.equal(simplifiedLocation.committed, true)
+assert.equal(simplifiedLocation.proof.source, 'option_selected')
+assert.deepEqual(simplifiedLocation.state, {
+  ok: true,
+  controlFound: 1,
+  invalid: 0,
+  matchMode: 2,
+  proofState: 2,
+})
+// Pre-populated city-only ("Criciúma") MUST NOT be blindly accepted; it proves city+state via autocomplete.
+const prepopCityOnly = await locationSelectionFixture('prepopulated_city_only')
+assert.equal(prepopCityOnly.ok, true)
+assert.equal(prepopCityOnly.written, 1)
+assert.deepEqual(prepopCityOnly.writtenValues, ['Criciúma, SC'])
+assert.equal(prepopCityOnly.trackerResetTo, '')
+assert.equal(prepopCityOnly.clicks, 1)
+assert.equal(prepopCityOnly.proof.source, 'option_selected')
+assert.deepEqual(prepopCityOnly.state, {
+  ok: true,
+  controlFound: 1,
+  invalid: 0,
+  matchMode: 2,
+  proofState: 2,
+})
+// Pre-populated full city+state ("Criciúma, SC") IS preserved without retyping.
+const prepopFull = await locationSelectionFixture('prepopulated_full')
+assert.equal(prepopFull.ok, true)
+assert.equal(prepopFull.written, 0)
+assert.equal(prepopFull.clicks, 0)
+assert.equal(prepopFull.proof.source, 'prepopulated_full')
+assert.deepEqual(prepopFull.state, {
+  ok: true,
+  controlFound: 1,
+  invalid: 0,
+  matchMode: 3,
+  proofState: 1,
+})
 for (const mode of ['ambiguous', 'wrong', 'challenge']) {
   const result = await locationSelectionFixture(mode)
   assert.equal(result.ok, false, mode)
   assert.equal(result.written, 1, mode)
   assert.equal(result.clicks, 0, mode)
+  assert.equal(result.state.ok, false, mode)
 }
 const missingAcknowledgement = await locationSelectionFixture('unconfirmed')
 assert.equal(missingAcknowledgement.ok, false)
 assert.equal(missingAcknowledgement.written, 1)
 assert.equal(missingAcknowledgement.clicks, 1)
+assert.equal(missingAcknowledgement.state.ok, false)
 console.log(
-  '✓ Localização: opção estável, confirmação tardia, ambiguidade, segurança e ausência de repetição.',
+  '✓ Localização: opção estável, exibição simplificada com evidência, pré-preenchimento seguro, ambiguidade e segurança.',
 )

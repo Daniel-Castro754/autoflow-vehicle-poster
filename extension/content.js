@@ -676,19 +676,23 @@
     return city && code ? { query: parts[0], city, code, state: brazilStates[code] } : null
   }
 
-  function locationMatches(value, target) {
-    if (!target) return false
+  function cleanLocationText(value) {
     const raw = String(value || '')
       .replace(/\s*[·•]\s*(?:raio\s+de\s+)?\d+\s*(?:km|mi)\b.*$/gim, '')
       .replace(/\b\d{5}-?\d{3}\b/g, ' ')
       .replace(/^\s*(?:localiza[cç][aã]o|location|ubicaci[oó]n)\s*:?\s*/i, '')
-    const actual = normalize(raw)
+    return normalize(raw)
       .replace(/\b(?:estado de|state of)\s+/g, '')
       .replace(
         /(?: (?:brasil|brazil|br|cidade|city|municipio|town|raio de \d+ km|\d+ km|\d+ mi))+$/g,
         '',
       )
       .trim()
+  }
+
+  function locationMatches(value, target) {
+    if (!target) return false
+    const actual = cleanLocationText(value)
     return (
       actual === target.city + ' ' + target.code ||
       actual === target.city + ' ' + target.state ||
@@ -697,17 +701,72 @@
     )
   }
 
+  function locationOptionMatches(value, target) {
+    return locationMatches(value, target)
+  }
+
+  function locationCityOnlyMatches(value, target) {
+    if (!target) return false
+    return cleanLocationText(value) === target.city
+  }
+
   function locationInputMatches(input, target) {
     if (!input || !target) return false
     if (locationMatches(input.value, target)) return true
     const rawValue = normalize(input.value)
     if (!rawValue || !(rawValue === target.city || rawValue.startsWith(target.city + ' ')))
       return false
+    const describedBy = String(input.getAttribute?.('aria-describedby') || '')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => document.getElementById?.(id)?.textContent)
     const altValues = [
       input.getAttribute?.('aria-valuetext'),
       input.getAttribute?.('data-value'),
+      ...describedBy,
     ].filter(Boolean)
     return altValues.some((candidate) => locationMatches(candidate, target))
+  }
+
+  function locationProofValid(input, target, proof) {
+    if (!input || !target || !proof || typeof proof !== 'object') return false
+    if (proof.verified !== true) return false
+    if (proof.source !== 'option_selected' && proof.source !== 'prepopulated_full') return false
+    if (proof.city !== target.city || proof.code !== target.code) return false
+    if (proof.input && proof.input !== input) return false
+    return true
+  }
+
+  // Returns:
+  // 0 = displayed value not matched for target
+  // 1 = full city+state displayed in input or bound attributes
+  // 2 = simplified city-only displayed (e.g. "Criciúma"), backed by proven option_selected city+state evidence
+  // 3 = pre-populated full city+state preserved without retyping
+  function locationDisplayedMatchMode(input, target, selection) {
+    if (!input || !target) return 0
+    const proofValid = locationProofValid(input, target, selection)
+    if (locationInputMatches(input, target)) {
+      return proofValid && selection.source === 'prepopulated_full' ? 3 : 1
+    }
+    if (
+      proofValid &&
+      selection.source === 'option_selected' &&
+      locationCityOnlyMatches(input.value, target)
+    ) {
+      return 2
+    }
+    return 0
+  }
+
+  function clearLocationProof(proofSink) {
+    if (!proofSink || typeof proofSink !== 'object') return
+    for (const key of Object.keys(proofSink)) delete proofSink[key]
+  }
+
+  function storeLocationProof(proofSink, proof) {
+    if (!proofSink || typeof proofSink !== 'object') return
+    clearLocationProof(proofSink)
+    if (proof && typeof proof === 'object') Object.assign(proofSink, proof)
   }
 
   function findLocationInput(labels) {
@@ -774,19 +833,38 @@
       : null
   }
 
-  function locationConfirmed(labels, target, selected) {
+  function inspectLocationState(labels, target, selection) {
     const input = findLocationInput(labels)
-    return Boolean(
-      selected &&
-      input &&
-      !locationInvalid(input) &&
-      input.getAttribute('aria-expanded') !== 'true' &&
-      !locationList(input, [...document.querySelectorAll('[role="listbox"]')].filter(visible)) &&
-      locationInputMatches(input, target),
+    if (!input) {
+      return { ok: false, controlFound: 0, invalid: 0, matchMode: 0, proofState: 0 }
+    }
+    const invalid = locationInvalid(input)
+    const visibleLists = [...document.querySelectorAll('[role="listbox"]')].filter(visible)
+    const listOpen =
+      input.getAttribute('aria-expanded') === 'true' || Boolean(locationList(input, visibleLists))
+    const proofValid = locationProofValid(input, target, selection)
+    const proofState = proofValid ? (selection.source === 'option_selected' ? 2 : 1) : 0
+    const rawMatchMode = locationDisplayedMatchMode(input, target, selection)
+    const hasSelectionEvidence = Boolean(
+      selection === true ? rawMatchMode === 1 : proofValid && rawMatchMode > 0,
     )
+    const matchMode = hasSelectionEvidence && !listOpen ? rawMatchMode : 0
+    const ok = Boolean(!invalid && !listOpen && hasSelectionEvidence)
+    return {
+      ok,
+      controlFound: 1,
+      invalid: invalid ? 1 : 0,
+      matchMode,
+      proofState,
+    }
   }
 
-  async function selectLocation(labels, target) {
+  function locationConfirmed(labels, target, selected) {
+    return inspectLocationState(labels, target, selected).ok
+  }
+
+  async function selectLocation(labels, target, proofSink = null) {
+    clearLocationProof(proofSink)
     if (!target) return false
     const input = await waitForDom(() => findLocationInput(labels), 6000)
     if (!input) {
@@ -795,20 +873,36 @@
     }
     if (hasHumanChallenge() || input.disabled || input.readOnly) return false
     const previous = [...document.querySelectorAll('[role="listbox"]')].filter(visible)
-    // Preserve a valid pre-populated location already bound by Facebook instead of
-    // overwriting its coordinates unnecessarily.
+    // Preserve a valid pre-populated location already bound by Facebook ONLY when
+    // reliable city+state evidence is present (never city-name coincidence alone).
     if (
       !locationInvalid(input) &&
       input.getAttribute('aria-expanded') !== 'true' &&
       !locationList(input, previous) &&
       locationInputMatches(input, target)
-    )
+    ) {
+      storeLocationProof(proofSink, {
+        verified: true,
+        source: 'prepopulated_full',
+        city: target.city,
+        code: target.code,
+        state: target.state,
+        input,
+        selectedOptionText: normalize(input.value),
+      })
       return true
+    }
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
     if (!setter) return false
     input.scrollIntoView({ block: 'center', behavior: 'auto' })
     input.focus()
-    setter.call(input, target.query)
+    const queryText =
+      normalize(input.value) === normalize(target.query)
+        ? target.query + ', ' + target.code.toUpperCase()
+        : target.query
+    if (input._valueTracker && typeof input._valueTracker.setValue === 'function')
+      input._valueTracker.setValue('')
+    setter.call(input, queryText)
     input.dispatchEvent(new Event('input', { bubbles: true }))
     const matching = () => {
       const current = findLocationInput(labels)
@@ -818,7 +912,7 @@
             (option) =>
               visible(option) &&
               option.getAttribute('aria-disabled') !== 'true' &&
-              locationMatches(option.innerText, target),
+              locationOptionMatches(option.innerText, target),
           )
         : []
     }
@@ -840,22 +934,37 @@
     if (!stable || hasHumanChallenge()) return false
     const matches = matching()
     if (matches.length !== 1 || matches[0] !== stable) return false
+    if (!locationOptionMatches(stable.innerText, target)) return false
+    const proof = {
+      verified: true,
+      source: 'option_selected',
+      city: target.city,
+      code: target.code,
+      state: target.state,
+      input: findLocationInput(labels) || input,
+      selectedOptionText: normalize(stable.innerText),
+    }
     if (typeof stable.dispatchEvent === 'function' && typeof MouseEvent === 'function') {
       stable.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
       stable.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }))
     }
     stable.click()
     // Allow the selection acknowledgement to arrive after a delayed render.
-    // Observe only: a timeout must not trigger another click or text write.
-    if (
-      !(await waitForDom(
-        () => !hasHumanChallenge() && locationConfirmed(labels, target, true),
-        6000,
-      ))
-    )
-      return false
+    // Facebook may display only the city name ("Criciúma") after committing a
+    // proven city+state option ("Criciúma, Santa Catarina"). Observe only:
+    // a timeout must not trigger another click or text write.
+    const confirmSelected = () => {
+      if (hasHumanChallenge()) return false
+      const current = findLocationInput(labels)
+      if (current && proof.input && proof.input !== current && proof.input.isConnected === false)
+        proof.input = current
+      return locationConfirmed(labels, target, proof)
+    }
+    if (!(await waitForDom(confirmSelected, 6000))) return false
     await sleep(350)
-    return !hasHumanChallenge() && locationConfirmed(labels, target, true)
+    if (!confirmSelected()) return false
+    storeLocationProof(proofSink, proof)
+    return true
   }
 
   function contextError(error) {
@@ -2120,8 +2229,10 @@
     const targetLocation = locationTarget(vehicle.location)
     let locationAttempted = false
     let locationSelected = false
-    const recheckLocation = () =>
-      locationConfirmed(locationLabels, targetLocation, locationSelected)
+    const locationProof = {}
+    const inspectCurrentLocation = () =>
+      inspectLocationState(locationLabels, targetLocation, locationSelected ? locationProof : false)
+    const recheckLocation = () => inspectCurrentLocation().ok
     const fieldSteps = [
       {
         key: 'vehicleType',
@@ -2139,7 +2250,7 @@
         run: async () => {
           if (locationAttempted) return recheckLocation()
           locationAttempted = true
-          locationSelected = await selectLocation(locationLabels, targetLocation)
+          locationSelected = await selectLocation(locationLabels, targetLocation, locationProof)
           return locationSelected
         },
         critical: true,
@@ -2291,11 +2402,16 @@
       publishAttempted = false
     const flowIssues = []
     const verifyLocation = () => {
-      const control = findLocationInput(locationLabels)
-      const ok = recheckLocation()
-      resultMap.set('Localização', ['Localização', ok, !control])
-      trace('location_checked', { controlFound: control ? 1 : 0, matched: ok ? 1 : 0 })
-      return ok
+      const state = inspectCurrentLocation()
+      resultMap.set('Localização', ['Localização', state.ok, !state.controlFound])
+      trace('location_checked', {
+        controlFound: state.controlFound,
+        matched: state.ok ? 1 : 0,
+        locationMatchMode: state.matchMode,
+        locationProofState: state.proofState,
+        locationInvalid: state.invalid,
+      })
+      return state.ok
     }
     if (!verifyLocation())
       flowIssues.push(
@@ -2320,6 +2436,17 @@
       // before the transition; the preview alone never establishes success.
       resultMap.set('Câmbio', ['Câmbio', false, true])
       const locationReady = Boolean(resultMap.get('Localização')?.[1])
+      if (!locationReady && typeof inspectActionButton === 'function') {
+        const advanceNames =
+          typeof stageActionNames === 'function' ? stageActionNames('advance') : ['Avançar', 'Next']
+        const exactAdvance = inspectActionButton(advanceNames, true)
+        const advanceState =
+          exactAdvance.stateCode > 0 ? exactAdvance : inspectActionButton(advanceNames, false)
+        trace('advance_button_checked', {
+          buttonState: advanceState.stateCode,
+          formInvalidCount: typeof formValidationIssues === 'function' ? formValidationIssues() : 0,
+        })
+      }
       advanced =
         locationReady &&
         (await advanceToGroups(

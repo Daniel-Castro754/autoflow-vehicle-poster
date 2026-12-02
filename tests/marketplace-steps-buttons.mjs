@@ -54,7 +54,14 @@ const step2Html = await readFile(
 
 // Minimal DOM tree implementation supporting selector matching, closest(),
 // attributes, layout boxes, computed styles, and interactive click handlers.
-class FakeInputElement {}
+class FakeInputElement {
+  get value() {
+    return this._value ?? ''
+  }
+  set value(v) {
+    this._value = String(v ?? '')
+  }
+}
 class FakeSelectElement {}
 class FakeTextAreaElement {}
 
@@ -74,7 +81,7 @@ class FakeElement {
     this.disabled = Boolean(options.disabled)
     this.readOnly = Boolean(options.readOnly)
     this.checked = Boolean(options.checked)
-    this.value = options.value ?? ''
+    this._value = String(options.value ?? '')
     this.validity = options.validity || { valid: true }
     this.scrollTop = 0
     this.scrollHeight = options.scrollHeight ?? 0
@@ -82,8 +89,15 @@ class FakeElement {
     this.clicks = 0
     this.events = []
     this.onClick = options.onClick || null
+    this.onInput = options.onInput || null
     this.labels = options.labels || []
     this._id = this.attrs.get('id') || ''
+  }
+  get value() {
+    return this._value
+  }
+  set value(v) {
+    this._value = String(v ?? '')
   }
   get id() {
     return this.attrs.get('id') || this._id || ''
@@ -175,6 +189,7 @@ class FakeElement {
   scrollIntoView() {}
   dispatchEvent(ev) {
     this.events.push(ev?.type || 'event')
+    if (ev?.type === 'input') this.onInput?.(this, ev)
   }
   click() {
     this.clicks++
@@ -341,6 +356,9 @@ function createContentHarness(initialUrl = 'https://www.facebook.com/marketplace
     formValidationIssues,
     locationTarget,
     locationMatches,
+    locationOptionMatches,
+    locationCityOnlyMatches,
+    inspectLocationState,
     locationConfirmed,
     selectLocation,
     groupRow,
@@ -1232,5 +1250,186 @@ function buildStage2Dom(
   )
   console.log(
     '✓ Cenário 9: Confirmação confiável da publicação (/item/*, /you/selling, banner, erro) e segurança SPA no background.js.',
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: Regressão conclusiva de produção — "Criciúma - SC" -> seleção
+// "Criciúma, Santa Catarina" -> exibição simplificada "Criciúma" -> Etapa 2 -> Postar
+// ---------------------------------------------------------------------------
+{
+  const h = createContentHarness('https://www.facebook.com/marketplace/create/vehicle')
+  const diagnostics = []
+  const trace = (code, details = {}) => diagnostics.push({ code, ...details })
+  const target = h.api.locationTarget('Criciúma - SC')
+  assert.equal(target?.city, 'criciuma')
+  assert.equal(target?.code, 'sc')
+
+  let stage2 = null
+  const stage1 = buildStage1Dom(h.body, {
+    advanceDisabled: true,
+    onAdvance: () => {
+      stage2 = buildStage2Dom(h.body, h.document, h.location, {
+        groupCount: 4,
+        onPublish: () => {
+          h.location.setUrl('https://www.facebook.com/marketplace/item/777888999/')
+        },
+      })
+    },
+  })
+
+  // Real Facebook DOM pattern: input opens listbox with city+state options,
+  // and after clicking "Criciúma, Santa Catarina", displays ONLY "Criciúma",
+  // closes the listbox, and enables the "Avançar" button.
+  const listbox = new FakeElement(
+    'div',
+    { id: 'loc-options', role: 'listbox', hidden: '' },
+    { display: 'none', rect: { left: 16, top: 180, width: 300, height: 120 } },
+  )
+  const locInput = new FakeElement(
+    'input',
+    {
+      'aria-label': 'Localização',
+      'aria-controls': 'loc-options',
+      'aria-expanded': 'false',
+    },
+    {
+      value: '',
+      rect: { left: 16, top: 140, width: 300, height: 36 },
+      onInput: (el) => {
+        el.setAttribute('aria-expanded', 'true')
+        listbox.removeAttribute('hidden')
+        listbox.style.display = 'block'
+        listbox.children = []
+        const rightOpt = new FakeElement(
+          'div',
+          { role: 'option' },
+          {
+            text: 'Criciúma, Santa Catarina',
+            rect: { left: 16, top: 184, width: 300, height: 32 },
+            onClick: () => {
+              // Exact production behavior: input displays simplified city-only "Criciúma".
+              el.value = 'Criciúma'
+              el.setAttribute('aria-expanded', 'false')
+              listbox.setAttribute('hidden', '')
+              listbox.style.display = 'none'
+              stage1.advanceBtn.setAttribute('aria-disabled', 'false')
+              stage1.advanceBtn.setAttribute('tabindex', '0')
+            },
+          },
+        )
+        const wrongOpt = new FakeElement(
+          'div',
+          { role: 'option' },
+          {
+            text: 'Criciúma, Paraná',
+            rect: { left: 16, top: 218, width: 300, height: 32 },
+          },
+        )
+        listbox.append(rightOpt, wrongOpt)
+      },
+    },
+  )
+  stage1.main.append(locInput, listbox)
+
+  // Negative check BEFORE selection: simplified "Criciúma" without proof MUST be rejected.
+  locInput.value = 'Criciúma'
+  assert.equal(h.api.locationConfirmed(['Localização'], target, false), false)
+  assert.equal(h.api.locationConfirmed(['Localização'], target, true), false)
+  assert.deepEqual(
+    { ...h.api.inspectLocationState(['Localização'], target, {}) },
+    { ok: false, controlFound: 1, invalid: 0, matchMode: 0, proofState: 0 },
+  )
+
+  // Real selection flow: even starting from city-only "Criciúma", selectLocation proves
+  // "Criciúma, Santa Catarina" from the autocomplete and accepts the simplified "Criciúma".
+  const locationProof = {}
+  const selected = await h.api.selectLocation(['Localização'], target, locationProof)
+  assert.equal(selected, true)
+  assert.equal(locInput.value, 'Criciúma')
+  assert.equal(locationProof.verified, true)
+  assert.equal(locationProof.source, 'option_selected')
+  assert.equal(locationProof.city, 'criciuma')
+  assert.equal(locationProof.code, 'sc')
+
+  // Revalidation right before Avançar MUST succeed with matchMode=2 and proofState=2.
+  const stateBeforeAdvance = {
+    ...h.api.inspectLocationState(['Localização'], target, locationProof),
+  }
+  assert.deepEqual(stateBeforeAdvance, {
+    ok: true,
+    controlFound: 1,
+    invalid: 0,
+    matchMode: 2,
+    proofState: 2,
+  })
+
+  // Negative guard: if the displayed value drifts or becomes invalid right before advancing,
+  // revalidation MUST block Avançar with zero clicks!
+  locInput.value = 'Criciúma, Paraná'
+  assert.equal(h.api.locationConfirmed(['Localização'], target, locationProof), false)
+  const blockedAdvance = await h.api.advanceToGroups(
+    null,
+    async () => h.api.locationConfirmed(['Localização'], target, locationProof),
+    { trace },
+  )
+  assert.equal(blockedAdvance, false)
+  assert.equal(stage1.advanceBtn.clicks, 0)
+
+  // Restore valid simplified "Criciúma" (still backed by locationProof) and complete full autonomous flow!
+  locInput.value = 'Criciúma'
+  const advanced = await h.api.advanceToGroups(
+    null,
+    async () => {
+      const state = h.api.inspectLocationState(['Localização'], target, locationProof)
+      trace('location_checked', {
+        controlFound: state.controlFound,
+        matched: state.ok ? 1 : 0,
+        locationMatchMode: state.matchMode,
+        locationProofState: state.proofState,
+        locationInvalid: state.invalid,
+      })
+      return state.ok
+    },
+    { trace },
+  )
+  assert.equal(advanced, true)
+  assert.equal(stage1.advanceBtn.clicks, 1)
+  assert.equal(h.api.marketplaceStage(), 'groups')
+  assert.ok(stage2, 'Stage 2 (?step=audience) must mount after Avançar')
+  assert.ok(
+    diagnostics.some(
+      (d) =>
+        d.code === 'location_checked' &&
+        d.matched === 1 &&
+        d.locationMatchMode === 2 &&
+        d.locationProofState === 2 &&
+        d.locationInvalid === 0,
+    ),
+  )
+  assert.ok(diagnostics.some((d) => d.code === 'advance_button_checked' && d.buttonState === 2))
+
+  // Stage 2: select authorized groups and simulate publication.
+  const groupsRes = await h.api.selectConfiguredGroups([
+    'Grupo Veículos 1 | https://www.facebook.com/groups/grupo-1',
+    'Grupo Veículos 2',
+  ])
+  assert.equal(groupsRes.selected.length, 2)
+  assert.equal(groupsRes.missing.length, 0)
+
+  const pubRes = await h.api.publishListing(
+    async () => {},
+    async () => {},
+    401,
+    'doc-401',
+    { executionDocument: '/marketplace/create/vehicle', trace },
+  )
+  assert.equal(pubRes.clicked, true)
+  assert.equal(pubRes.confirmed, true)
+  assert.equal(pubRes.confirmationKind, 1)
+  assert.equal(stage2.publishBtn.clicks, 1)
+  assert.match(h.location.href, /\/marketplace\/item\/777888999\/$/)
+  console.log(
+    '✓ Cenário 10: Regressão de produção (Criciúma - SC -> Criciúma, Santa Catarina -> exibição Criciúma -> Etapa 2 -> Postar).',
   )
 }
