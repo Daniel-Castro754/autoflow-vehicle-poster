@@ -124,7 +124,23 @@ export function activeListingEvidence(
   organizationId: number,
   vehicleId: number,
   excludeJobId = 0,
+  socialAccountId?: number | null,
 ) {
+  if (typeof socialAccountId === 'number' && Number.isInteger(socialAccountId)) {
+    return db
+      .prepare(
+        `SELECT ledger.publication_job_id jobId,ledger.external_listing_id externalListingId,
+        ledger.canonical_url canonicalUrl,ledger.last_confirmed_at lastConfirmedAt,
+        COALESCE(account.label,'Perfil não definido') accountLabel
+      FROM publication_listing_ledger ledger
+      LEFT JOIN social_accounts account ON account.id=ledger.social_account_id
+      WHERE ledger.organization_id=? AND ledger.vehicle_id=? AND ledger.social_account_id=?
+        AND ledger.publication_job_id!=? AND ledger.status='active'
+      ORDER BY datetime(ledger.last_confirmed_at) DESC,ledger.id DESC LIMIT 1`,
+      )
+      .get(organizationId, vehicleId, socialAccountId, excludeJobId) as
+      Record<string, unknown> | undefined
+  }
   return db
     .prepare(
       `SELECT ledger.publication_job_id jobId,ledger.external_listing_id externalListingId,

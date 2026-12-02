@@ -16,6 +16,7 @@ import {
   releaseUnpublishedHash,
   DuplicateListingHashError,
 } from '../services/duplicate-checker.ts'
+import { releaseCampaignReservationsForJobInTx } from '../services/campaign-distribution.ts'
 
 type AuthContext = { userId: number; organizationId: number }
 type Dependencies = {
@@ -802,8 +803,32 @@ export async function handlePublicationManagementRoute(
         })
       if (nextStatus === 'removed')
         markListingRemoved(db, auth.organizationId, Number(publication[1]))
-      if (nextStatus === 'canceled')
+      if (nextStatus === 'canceled') {
         releaseUnpublishedHash(db, auth.organizationId, Number(publication[1]))
+        releaseCampaignReservationsForJobInTx(
+          db,
+          auth.organizationId,
+          Number(publication[1]),
+          'canceled',
+          { reason: 'manual_canceled' },
+        )
+      } else if (nextStatus === 'completed') {
+        releaseCampaignReservationsForJobInTx(
+          db,
+          auth.organizationId,
+          Number(publication[1]),
+          'completed',
+          { reason: 'manual_confirmed' },
+        )
+      } else if (nextStatus === 'error') {
+        releaseCampaignReservationsForJobInTx(
+          db,
+          auth.organizationId,
+          Number(publication[1]),
+          'error',
+          { reason: 'manual_error' },
+        )
+      }
       const eventType: Record<string, string> = {
         pending: 'retry_requested',
         filling: 'filling_started',

@@ -14,6 +14,7 @@ import './ui/automation.css'
 import './ui/management.css'
 import './ui/complementary.css'
 import './ui/groups-intelligence.css'
+import './ui/campaigns.css'
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

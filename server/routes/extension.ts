@@ -68,6 +68,11 @@ import {
   ingestGroupObservations,
   recordGroupConfirmedPublications,
 } from '../services/group-intelligence.ts'
+import {
+  extendCampaignReservationsInTx,
+  releaseCampaignReservationsForJobInTx,
+  reserveCampaignGroupsForJobInTx,
+} from '../services/campaign-distribution.ts'
 
 type AuthContext = { userId: number; organizationId: number; sessionId?: string }
 type Group = { id: number; name: string; groupKey: string; url: string }
@@ -812,6 +817,7 @@ export async function handleExtensionRoute(
     if (configuredGroups.length) targetGroups = configuredGroups.map(groupTarget)
     const leaseToken = randomBytes(24).toString('hex'),
       leaseSeconds = 120
+    let effectiveFillGroups = Boolean(settings?.fillGroups)
     // Checking and reserving capacity must be atomic across API processes.
     db.exec('BEGIN IMMEDIATE')
     let acquired: boolean
@@ -889,18 +895,33 @@ export async function handleExtensionRoute(
           instanceId,
         )
       acquired = result.changes === 1
-      if (acquired)
+      if (acquired) {
+        const campaignGroups = reserveCampaignGroupsForJobInTx(
+          db,
+          auth.organizationId,
+          job.id,
+          accountId,
+          leaseToken,
+          new Date(Date.now() + leaseSeconds * 1000).toISOString(),
+          { groupTarget },
+        )
+        if (campaignGroups.hasCampaignAssignments) {
+          targetGroups = campaignGroups.targetGroups
+          effectiveFillGroups = Boolean(settings?.fillGroups) && targetGroups.length > 0
+        }
         recordJobEvent(auth.organizationId, job.id, 'filling_started', null, {
           accountId,
           instanceId,
           ...(guard.managed ? { centralRevision: guard.revision, centralMode: 'supervised' } : {}),
+          ...(campaignGroups.campaignId ? { campaignId: campaignGroups.campaignId } : {}),
           automation: {
             autoAdvance: Boolean(settings?.autoAdvance),
-            fillGroups: Boolean(settings?.fillGroups),
+            fillGroups: effectiveFillGroups,
             autoPublish: managedReservationRevision === null && Boolean(settings?.autoPublish),
             configuredGroupCount: Math.min(targetGroups.length, 20),
           },
         })
+      }
       db.exec('COMMIT')
     } catch (error) {
       db.exec('ROLLBACK')
@@ -933,7 +954,7 @@ export async function handleExtensionRoute(
       vehicle: { ...vehicle, title: preparedTitle, description: preparedDescription, images },
       automation: {
         autoAdvance: Boolean(settings?.autoAdvance),
-        fillGroups: Boolean(settings?.fillGroups),
+        fillGroups: effectiveFillGroups,
         targetGroups,
         autoPublish: managedReservationRevision === null && Boolean(settings?.autoPublish),
       },
@@ -1253,6 +1274,13 @@ export async function handleExtensionRoute(
       return send(res, 409, {
         error: 'O bloqueio desta execução expirou ou pertence a outra instância.',
       })
+    extendCampaignReservationsInTx(
+      db,
+      auth.organizationId,
+      jobId,
+      leaseToken,
+      new Date(Date.now() + 120_000).toISOString(),
+    )
     return send(res, 200, { ok: true, leaseSeconds: 120 })
   }
   const publishNotClicked = url.pathname.match(
@@ -1537,6 +1565,9 @@ export async function handleExtensionRoute(
           'fenced',
           'sale_interrupted_error',
         )
+        releaseCampaignReservationsForJobInTx(db, auth.organizationId, job.id, 'fenced', {
+          reason: 'sale_interrupted_error',
+        })
         db.exec('COMMIT')
         inTx = false
       } catch (txError) {
@@ -1593,6 +1624,9 @@ export async function handleExtensionRoute(
             'fenced',
             'publish_result_unknown',
           )
+          releaseCampaignReservationsForJobInTx(db, auth.organizationId, job.id, 'fenced', {
+            reason: 'publish_result_unknown',
+          })
           db.exec('COMMIT')
           inTx = false
         } catch (txError) {
@@ -1711,6 +1745,13 @@ export async function handleExtensionRoute(
             'retry_scheduled',
             failureCode || 'transient_retry',
           )
+          releaseCampaignReservationsForJobInTx(
+            db,
+            auth.organizationId,
+            job.id,
+            'retry_scheduled',
+            { reason: failureCode || 'transient_retry' },
+          )
           recordOrchestratorDecision(db, {
             organizationId: auth.organizationId,
             accountId: targetAccountId,
@@ -1769,6 +1810,9 @@ export async function handleExtensionRoute(
           'error',
           failureCode || 'fill_error',
         )
+        releaseCampaignReservationsForJobInTx(db, auth.organizationId, job.id, 'error', {
+          reason: failureCode || 'fill_error',
+        })
         db.exec('COMMIT')
         inTx = false
       } catch (txError) {
@@ -1945,6 +1989,10 @@ export async function handleExtensionRoute(
           'completed',
           latePublished ? 'late_publish_confirmed' : 'published',
         )
+        releaseCampaignReservationsForJobInTx(db, auth.organizationId, job.id, 'completed', {
+          selectedGroups: report.selectedGroups,
+          reason: latePublished ? 'late_publish_confirmed' : 'published',
+        })
         if (latePublished)
           recordOrchestratorDecision(db, {
             organizationId: auth.organizationId,
@@ -2034,6 +2082,13 @@ export async function handleExtensionRoute(
         incomingLeaseToken,
         'awaiting_confirmation',
         reviewKind || 'awaiting_confirmation',
+      )
+      releaseCampaignReservationsForJobInTx(
+        db,
+        auth.organizationId,
+        job.id,
+        report.publishAttempted ? 'fenced' : 'awaiting_confirmation',
+        { reason: reviewKind || 'awaiting_confirmation' },
       )
       db.exec('COMMIT')
       inTx = false

@@ -921,6 +921,145 @@ const migrations: Migration[] = [
     CREATE INDEX IF NOT EXISTS idx_group_publications_org_time
       ON marketplace_group_publications(organization_id,confirmed_at DESC);`,
   },
+  {
+    version: 43,
+    columns: [],
+    sql: `CREATE TABLE IF NOT EXISTS campaign_settings (
+      organization_id INTEGER PRIMARY KEY REFERENCES organizations(id),
+      default_strategy TEXT NOT NULL DEFAULT 'balanced_rotation' CHECK(default_strategy IN ('balanced_rotation','top_ranked','round_robin')),
+      max_groups_per_job INTEGER NOT NULL DEFAULT 20 CHECK(max_groups_per_job >= 1 AND max_groups_per_job <= 20),
+      weight_members INTEGER NOT NULL DEFAULT 60 CHECK(weight_members >= 0 AND weight_members <= 100),
+      weight_relevance INTEGER NOT NULL DEFAULT 20 CHECK(weight_relevance >= 0 AND weight_relevance <= 100),
+      weight_history INTEGER NOT NULL DEFAULT 10 CHECK(weight_history >= 0 AND weight_history <= 100),
+      weight_freshness INTEGER NOT NULL DEFAULT 10 CHECK(weight_freshness >= 0 AND weight_freshness <= 100),
+      rotation_cooldown_hours INTEGER NOT NULL DEFAULT 24 CHECK(rotation_cooldown_hours >= 0 AND rotation_cooldown_hours <= 720),
+      updated_by INTEGER REFERENCES users(id),
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS campaigns (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      name TEXT NOT NULL DEFAULT '',
+      trigger_source TEXT NOT NULL DEFAULT 'immediate_publish' CHECK(trigger_source IN ('immediate_publish','campaign_center','api')),
+      idempotency_key TEXT NOT NULL,
+      request_fingerprint TEXT NOT NULL DEFAULT '',
+      strategy TEXT NOT NULL DEFAULT 'balanced_rotation' CHECK(strategy IN ('balanced_rotation','top_ranked','round_robin')),
+      max_groups_per_job INTEGER NOT NULL DEFAULT 20 CHECK(max_groups_per_job >= 1 AND max_groups_per_job <= 20),
+      weights_json TEXT NOT NULL DEFAULT '{}',
+      selected_account_ids_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','completed','partial','blocked','canceled')),
+      round_number INTEGER NOT NULL DEFAULT 1 CHECK(round_number >= 1),
+      total_vehicles_evaluated INTEGER NOT NULL DEFAULT 0,
+      total_pairs_evaluated INTEGER NOT NULL DEFAULT 0,
+      jobs_created INTEGER NOT NULL DEFAULT 0,
+      jobs_expedited INTEGER NOT NULL DEFAULT 0,
+      jobs_skipped INTEGER NOT NULL DEFAULT 0,
+      total_assigned_groups INTEGER NOT NULL DEFAULT 0,
+      gross_potential_members INTEGER NOT NULL DEFAULT 0,
+      has_approximate_members INTEGER NOT NULL DEFAULT 0 CHECK(has_approximate_members IN (0,1)),
+      unknown_member_groups_count INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER REFERENCES users(id),
+      started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      completed_at TEXT,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(organization_id, idempotency_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_campaigns_org_created
+      ON campaigns(organization_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_campaigns_org_fingerprint
+      ON campaigns(organization_id, request_fingerprint, started_at DESC);
+    CREATE TABLE IF NOT EXISTS campaign_rounds (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+      round_number INTEGER NOT NULL DEFAULT 1 CHECK(round_number >= 1),
+      strategy TEXT NOT NULL DEFAULT 'balanced_rotation',
+      assigned_jobs_count INTEGER NOT NULL DEFAULT 0,
+      assigned_groups_count INTEGER NOT NULL DEFAULT 0,
+      gross_potential_members INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(organization_id, campaign_id, round_number)
+    );
+    CREATE INDEX IF NOT EXISTS idx_campaign_rounds_org_round
+      ON campaign_rounds(organization_id, round_number DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS campaign_jobs (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+      round_id INTEGER REFERENCES campaign_rounds(id) ON DELETE SET NULL,
+      publication_job_id INTEGER REFERENCES publication_jobs(id) ON DELETE SET NULL,
+      vehicle_id INTEGER NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
+      social_account_id INTEGER NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+      disposition TEXT NOT NULL CHECK(disposition IN ('created','expedited','skipped')),
+      block_reason TEXT NOT NULL DEFAULT '',
+      block_message TEXT NOT NULL DEFAULT '',
+      requested_groups_count INTEGER NOT NULL DEFAULT 20,
+      assigned_groups_count INTEGER NOT NULL DEFAULT 0,
+      gross_potential_members INTEGER NOT NULL DEFAULT 0,
+      has_approximate_members INTEGER NOT NULL DEFAULT 0 CHECK(has_approximate_members IN (0,1)),
+      unknown_member_groups_count INTEGER NOT NULL DEFAULT 0,
+      rotation_slot INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(organization_id, campaign_id, vehicle_id, social_account_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_campaign_jobs_campaign
+      ON campaign_jobs(organization_id, campaign_id, social_account_id);
+    CREATE INDEX IF NOT EXISTS idx_campaign_jobs_pub_job
+      ON campaign_jobs(organization_id, publication_job_id);
+    CREATE TABLE IF NOT EXISTS campaign_job_group_assignments (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+      round_id INTEGER REFERENCES campaign_rounds(id) ON DELETE SET NULL,
+      publication_job_id INTEGER NOT NULL REFERENCES publication_jobs(id) ON DELETE CASCADE,
+      social_account_id INTEGER NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+      group_id INTEGER NOT NULL REFERENCES marketplace_groups(id) ON DELETE CASCADE,
+      group_key TEXT NOT NULL DEFAULT '',
+      group_name TEXT NOT NULL DEFAULT '',
+      group_url TEXT NOT NULL DEFAULT '',
+      target_value TEXT NOT NULL DEFAULT '',
+      rank_position INTEGER NOT NULL DEFAULT 1,
+      score REAL NOT NULL DEFAULT 0,
+      score_members REAL NOT NULL DEFAULT 0,
+      score_relevance REAL NOT NULL DEFAULT 0,
+      score_history REAL NOT NULL DEFAULT 0,
+      score_freshness REAL NOT NULL DEFAULT 0,
+      member_count INTEGER,
+      member_count_approximate INTEGER NOT NULL DEFAULT 0 CHECK(member_count_approximate IN (0,1)),
+      rotation_bucket INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'assigned' CHECK(status IN ('assigned','reserved','published','released','canceled','failed')),
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(organization_id, publication_job_id, group_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_campaign_assign_job
+      ON campaign_job_group_assignments(organization_id, publication_job_id, rank_position);
+    CREATE INDEX IF NOT EXISTS idx_campaign_assign_group_recent
+      ON campaign_job_group_assignments(organization_id, group_id, created_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS campaign_group_reservations (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      group_id INTEGER NOT NULL REFERENCES marketplace_groups(id) ON DELETE CASCADE,
+      group_key TEXT NOT NULL DEFAULT '',
+      campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL,
+      publication_job_id INTEGER NOT NULL REFERENCES publication_jobs(id) ON DELETE CASCADE,
+      social_account_id INTEGER NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+      lease_token TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','released','completed','expired','fenced')),
+      reserved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      expires_at TEXT NOT NULL,
+      released_at TEXT,
+      release_reason TEXT NOT NULL DEFAULT ''
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_campaign_group_res_active_unique
+      ON campaign_group_reservations(organization_id, group_id)
+      WHERE status = 'active';
+    CREATE INDEX IF NOT EXISTS idx_campaign_res_job
+      ON campaign_group_reservations(organization_id, publication_job_id, status);
+    CREATE INDEX IF NOT EXISTS idx_campaign_res_expires
+      ON campaign_group_reservations(status, expires_at);`,
+  },
 ]
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {

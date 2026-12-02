@@ -341,6 +341,56 @@ for (const legacy of [true, false]) {
   }
 }
 
+// Upgrade 42 -> 43: preserves all 42 prior checksums and adds smart campaign tables cleanly.
+{
+  const db = new DatabaseSync(':memory:')
+  try {
+    initializeBaseSchema(db)
+    applyMigrations(db)
+    db.exec(`
+      DROP TABLE IF EXISTS campaign_group_reservations;
+      DROP TABLE IF EXISTS campaign_job_group_assignments;
+      DROP TABLE IF EXISTS campaign_jobs;
+      DROP TABLE IF EXISTS campaign_rounds;
+      DROP TABLE IF EXISTS campaigns;
+      DROP TABLE IF EXISTS campaign_settings;
+      DELETE FROM schema_migrations WHERE version>=43;
+      INSERT INTO organizations(id,name) VALUES(1,'Schema42');
+      INSERT INTO marketplace_groups(id,organization_id,name,url,group_key,member_count,privacy,priority)
+        VALUES(1,1,'Feirão SC','https://www.facebook.com/groups/feirao-sc','feirao-sc',21200,'Público',1);
+    `)
+    const prior = db
+      .prepare('SELECT version,checksum FROM schema_migrations ORDER BY version')
+      .all()
+    assert.equal(prior.length, 42)
+    applyMigrations(db)
+    applyMigrations(db)
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT version,checksum FROM schema_migrations WHERE version<=42 ORDER BY version',
+        )
+        .all(),
+      prior,
+    )
+    assert.equal(
+      db.prepare('SELECT COUNT(*) n FROM schema_migrations').get().n,
+      EXPECTED_SCHEMA_VERSION,
+    )
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM campaigns').get().n, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM campaign_rounds').get().n, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM campaign_jobs').get().n, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM campaign_job_group_assignments').get().n, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM campaign_group_reservations').get().n, 0)
+    assert.equal(
+      db.prepare('SELECT member_count FROM marketplace_groups WHERE id=1').get().member_count,
+      21200,
+    )
+  } finally {
+    db.close()
+  }
+}
+
 const port = await pickFreePort()
 const base = `http://127.0.0.1:${port}/api`
 const dataDir = await mkdtemp(join(tmpdir(), 'autoflow-safety-test-'))
