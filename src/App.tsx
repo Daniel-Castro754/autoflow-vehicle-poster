@@ -12,6 +12,7 @@ import {
   ChevronDown,
   CircleAlert,
   Info,
+  Layers,
   LayoutDashboard,
   Laptop,
   LogOut,
@@ -49,6 +50,7 @@ import VehiclesView, { type VehicleRecord } from './Vehicles'
 import { AiCenterView } from './AiCenterView'
 import { ReadinessDashboard } from './ReadinessDashboard'
 import { ProfileCapacityEditor } from './ProfileCapacityEditor'
+import { GroupsIntelligenceView } from './GroupsIntelligenceView'
 
 type Vehicle = VehicleRecord & { updated?: string }
 type TeamUser = {
@@ -171,6 +173,7 @@ const navGroups = [
       ['Visão geral', LayoutDashboard],
       ['Veículos', Car],
       ['Publicações', Send],
+      ['Central de Grupos', Layers],
     ] as const,
   },
   {
@@ -1126,6 +1129,14 @@ export default function App() {
             onUpdateAccount={updateAccount}
             onDeleteAccount={deleteAccount}
             onSetAccountAutomation={setAccountAutomation}
+          />
+        ) : active === 'Central de Grupos' ? (
+          <GroupsIntelligenceView
+            api={api}
+            token={token}
+            canManage={currentUser?.role === 'admin'}
+            notify={notify}
+            onOpenSettings={() => setActive('Configurações')}
           />
         ) : active === 'Relatórios' ? (
           <ReportsView api={api} vehicles={vehicles} />

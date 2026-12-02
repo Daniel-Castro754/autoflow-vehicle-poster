@@ -13,7 +13,14 @@ export type MarketplaceGroup = {
   city?: string
   state?: string
   memberCount?: number
+  memberCountRaw?: string
+  memberCountApproximate?: number
+  memberUpdatedAt?: string | null
   privacy?: string
+  category?: string
+  availabilityStatus?: string
+  lastCollectedAt?: string | null
+  confirmedPublicationsCount?: number
 }
 
 export function createMarketplaceGroupService(db: DatabaseSync) {
@@ -60,7 +67,10 @@ export function createMarketplaceGroupService(db: DatabaseSync) {
   function marketplaceGroups(organizationId: number, activeOnly = false) {
     return db
       .prepare(
-        `SELECT id,name,url,group_key groupKey,active,priority,success_count successCount,failure_count failureCount,last_found_at lastFoundAt,city,state,member_count memberCount,privacy
+        `SELECT id,name,url,group_key groupKey,active,priority,success_count successCount,failure_count failureCount,last_found_at lastFoundAt,
+          city,state,member_count memberCount,member_count_raw memberCountRaw,member_count_approximate memberCountApproximate,
+          member_updated_at memberUpdatedAt,privacy,category,availability_status availabilityStatus,
+          last_collected_at lastCollectedAt,confirmed_publications_count confirmedPublicationsCount
       FROM marketplace_groups WHERE organization_id=?${activeOnly ? ' AND active=1' : ''} ORDER BY priority,id`,
       )
       .all(organizationId) as MarketplaceGroup[]
@@ -114,11 +124,18 @@ export function createMarketplaceGroupService(db: DatabaseSync) {
         city: record.city === undefined ? previous?.city || '' : String(record.city || ''),
         state: record.state === undefined ? previous?.state || '' : String(record.state || ''),
         memberCount:
-          record.memberCount === undefined
+          record.memberCount === undefined ||
+          (Number(record.memberCount) === 0 && (previous?.memberCount || 0) > 0)
             ? previous?.memberCount || 0
             : Number(record.memberCount),
         privacy:
           record.privacy === undefined ? previous?.privacy || '' : String(record.privacy || ''),
+        category:
+          record.category === undefined
+            ? previous?.category || ''
+            : String(record.category || '')
+                .trim()
+                .slice(0, 60),
       }
     })
     if (
@@ -148,7 +165,7 @@ export function createMarketplaceGroupService(db: DatabaseSync) {
     for (const group of incoming) {
       if (group.id) {
         db.prepare(
-          'UPDATE marketplace_groups SET name=?,url=?,group_key=?,active=?,priority=?,city=?,state=?,member_count=?,privacy=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?',
+          'UPDATE marketplace_groups SET name=?,url=?,group_key=?,active=?,priority=?,city=?,state=?,member_count=?,privacy=?,category=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?',
         ).run(
           group.name,
           group.url,
@@ -159,12 +176,13 @@ export function createMarketplaceGroupService(db: DatabaseSync) {
           group.state,
           group.memberCount,
           group.privacy,
+          group.category,
           group.id,
           organizationId,
         )
       } else {
         db.prepare(
-          'INSERT INTO marketplace_groups (organization_id,name,url,group_key,active,priority,city,state,member_count,privacy) VALUES (?,?,?,?,?,?,?,?,?,?)',
+          'INSERT INTO marketplace_groups (organization_id,name,url,group_key,active,priority,city,state,member_count,privacy,category) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
         ).run(
           organizationId,
           group.name,
@@ -176,6 +194,7 @@ export function createMarketplaceGroupService(db: DatabaseSync) {
           group.state,
           group.memberCount,
           group.privacy,
+          group.category,
         )
       }
     }

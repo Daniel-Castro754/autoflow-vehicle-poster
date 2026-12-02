@@ -1729,11 +1729,184 @@
     )
   }
 
-  async function selectConfiguredGroups(groups) {
+  function parseGroupMemberCount(rawText) {
+    const text = String(rawText || '').replace(/\u00a0/g, ' ')
+    if (!text) return { count: null, raw: '', approximate: false }
+    const patterns = [
+      // Abbreviated PT-BR / ES-ES / EN-US formats: "1,2 mil membros", "21,2 mil membros", "1,5 mi membros", "12.4K members", "1.2M members"
+      /(\d+(?:[.,]\d+)?)\s*(milh[oõ]es|milh[aã]o|millones|mill[oó]n|millions?|mi|mil|m|k)\s*(?:de\s+)?(?:membros|members|miembros)\b/i,
+      // Exact numeric formats: "850 membros", "1.250 membros", "1,250 members", "12 400 membros"
+      /(\d{1,3}(?:[.,\s]\d{3})+|\d+)\s*(?:membros|members|miembros)\b/i,
+    ]
+    const abbrMatch = text.match(patterns[0])
+    if (abbrMatch) {
+      const rawNumber = abbrMatch[1]
+      const unit = normalize(abbrMatch[2])
+      let multiplier = 1
+      if (['mil', 'k'].includes(unit)) multiplier = 1000
+      else if (
+        ['mi', 'm', 'milhao', 'milhoes', 'million', 'millions', 'millon', 'millones'].includes(unit)
+      )
+        multiplier = 1_000_000
+      const parsed = Number(rawNumber.replace(',', '.'))
+      if (Number.isFinite(parsed) && parsed > 0) {
+        const count = Math.round(parsed * multiplier)
+        if (count > 0 && count <= 500_000_000) {
+          return {
+            count,
+            raw: abbrMatch[0].replace(/\s+/g, ' ').trim().slice(0, 80),
+            approximate: true,
+          }
+        }
+      }
+    }
+    const exactMatch = text.match(patterns[1])
+    if (exactMatch) {
+      const digits = exactMatch[1].replace(/[.,\s]/g, '')
+      const count = Number(digits)
+      if (Number.isSafeInteger(count) && count > 0 && count <= 500_000_000) {
+        return {
+          count,
+          raw: exactMatch[0].replace(/\s+/g, ' ').trim().slice(0, 80),
+          approximate: false,
+        }
+      }
+    }
+    return { count: null, raw: '', approximate: false }
+  }
+
+  function extractGroupPrivacy(rawText) {
+    const text = normalize(rawText)
+    if (!text) return ''
+    if (/\b(?:grupo privado|private group|privado|private)\b/.test(text)) return 'Privado'
+    if (/\b(?:grupo publico|public group|publico|public)\b/.test(text)) return 'Público'
+    return ''
+  }
+
+  function extractGroupMetadataFromCheckbox(checkbox, capReached, collectedAt) {
+    if (!checkbox) return null
+    let row = checkbox
+    let node = checkbox.parentElement
+    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+      const count = node.querySelectorAll('input[type="checkbox"],[role="checkbox"]').length
+      if (count !== 1) break
+      row = node
+      const rowText = String(row.innerText || row.textContent || '').trim()
+      if (
+        rowText.length > 0 &&
+        (row.querySelector('a[href*="/groups/"]') || rowText.includes('\n'))
+      )
+        break
+    }
+    const link = row.querySelector('a[href*="/groups/"]')
+    const href = String(link?.getAttribute?.('href') || '').trim()
+    const idFromHref = href.match(/\/groups\/([^/?#]+)/i)?.[1] || ''
+    const idFromAttr = String(
+      row.getAttribute?.('data-group-id') || checkbox.getAttribute?.('data-group-id') || '',
+    ).trim()
+    const groupKey = (idFromHref || idFromAttr).slice(0, 140)
+    const url = groupKey ? `https://www.facebook.com/groups/${groupKey}` : ''
+    const rawRowText = String(row.innerText || row.textContent || '').trim()
+    const lines = rawRowText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const linkName = String(link?.innerText || link?.textContent || '').trim()
+    const ariaName = String(checkbox.getAttribute?.('aria-label') || '').trim()
+    const candidateName =
+      linkName ||
+      ariaName ||
+      lines.find(
+        (line) =>
+          !/(?:membros|members|miembros|grupo publico|grupo privado|public group|private group)/i.test(
+            normalize(line),
+          ),
+      ) ||
+      lines[0] ||
+      ''
+    const name = candidateName.replace(/\s+/g, ' ').trim().slice(0, 180)
+    if (!name && !groupKey) return null
+    const parsedMembers = parseGroupMemberCount(rawRowText)
+    const privacy = extractGroupPrivacy(rawRowText)
+    const normalizedRow = normalize(rawRowText)
+    const restricted =
+      /\b(?:somente administradores|apenas administradores|only admins|nao e possivel publicar|cannot post|restrito|restricted|aguardando aprovacao|pending approval)\b/.test(
+        normalizedRow,
+      )
+    let availabilityStatus = 'available'
+    if (restricted) availabilityStatus = 'restricted'
+    else if (!checkboxState(checkbox) && checkboxDisabled(checkbox))
+      availabilityStatus = capReached ? 'available' : 'unavailable'
+    return {
+      row,
+      data: {
+        name: name || groupKey,
+        url,
+        groupKey,
+        memberCount: parsedMembers.count,
+        memberCountRaw: parsedMembers.raw,
+        isApproximate: parsedMembers.approximate,
+        privacy,
+        availabilityStatus,
+        collectedAt,
+      },
+    }
+  }
+
+  function collectAudienceGroupsMetadata(accumulator = new Map(), rowIds = new WeakMap()) {
+    try {
+      const checkboxes = groupCheckboxes()
+      if (!checkboxes.length) return [...accumulator.values()]
+      const capReached = countSelectedGroups() >= MAX_MARKETPLACE_GROUPS
+      const collectedAt = new Date().toISOString()
+      let nextNodeId = rowIds.__seq || 0
+      for (const checkbox of checkboxes) {
+        const extracted = extractGroupMetadataFromCheckbox(checkbox, capReached, collectedAt)
+        if (!extracted) continue
+        const { row, data } = extracted
+        let key
+        if (data.groupKey) {
+          key = 'id:' + normalize(data.groupKey)
+        } else {
+          let nodeId = rowIds.get(row)
+          if (!nodeId) {
+            nodeId = ++nextNodeId
+            rowIds.set(row, nodeId)
+            rowIds.__seq = nextNodeId
+          }
+          key = 'node:' + nodeId
+        }
+        const prev = accumulator.get(key)
+        if (!prev) {
+          if (accumulator.size < 250) accumulator.set(key, data)
+        } else {
+          accumulator.set(key, {
+            ...prev,
+            ...data,
+            // Never overwrite a valid collected count with null inside the same pass.
+            memberCount: data.memberCount ?? prev.memberCount,
+            memberCountRaw: data.memberCount ? data.memberCountRaw : prev.memberCountRaw,
+            isApproximate: data.memberCount ? data.isApproximate : prev.isApproximate,
+            privacy: data.privacy || prev.privacy,
+          })
+        }
+      }
+    } catch {
+      // Complementary telemetry must never interrupt selection or publication.
+    }
+    return [...accumulator.values()]
+  }
+
+  async function selectConfiguredGroups(groups, onObserve = null) {
     const selected = [],
       missing = []
     let limitReached = false
     await waitForDom(() => groupCheckboxes().length > 0, 5000)
+    try {
+      onObserve?.()
+    } catch {
+      /* complementary */
+    }
     const existingSelected = countSelectedGroups()
     const seen = new Set()
     const targets = []
@@ -1762,6 +1935,11 @@
         )
         scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
         await waitForDom(() => groupRow(target), 350)
+        try {
+          onObserve?.()
+        } catch {
+          /* complementary */
+        }
         if (scroller.scrollTop === before || scroller.scrollTop === lastTop) break
         lastTop = scroller.scrollTop
       }
@@ -2176,12 +2354,16 @@
           'O Facebook não liberou a segunda etapa após as tentativas de preenchimento e correção.',
         )
       if (advanced && automation.fillGroups) {
+        const observedGroups = new Map()
+        const observedRowIds = new WeakMap()
+        const observeGroups = () => collectAudienceGroupsMetadata(observedGroups, observedRowIds)
+        observeGroups()
         const configuredGroups = Array.isArray(automation.targetGroups)
           ? automation.targetGroups
           : []
         if (!configuredGroups.length) flowIssues.push('Nenhum grupo foi configurado.')
         else {
-          const groupResult = await selectConfiguredGroups(configuredGroups)
+          const groupResult = await selectConfiguredGroups(configuredGroups, observeGroups)
           selectedGroups = groupResult.selected
           missingGroups = groupResult.missing
           trace('groups_checked', {
@@ -2196,6 +2378,30 @@
             )
           else if (missingGroups.length)
             flowIssues.push('A seleção de todos os grupos não foi confirmada.')
+        }
+        const collected = observeGroups()
+        if (jobId && collected.length > 0) {
+          // Complementary telemetry: fire-and-forget so metadata failures never block publication.
+          void runtimeMessage({
+            type: 'AUTOFLOW_GROUPS_METADATA',
+            jobId,
+            document: executionDocument,
+            documentId: task.documentId,
+            collectedAt: new Date().toISOString(),
+            groups: collected.slice(0, 250),
+          }).catch(() => {})
+        }
+      } else if (advanced && jobId) {
+        const collected = collectAudienceGroupsMetadata()
+        if (collected.length > 0) {
+          void runtimeMessage({
+            type: 'AUTOFLOW_GROUPS_METADATA',
+            jobId,
+            document: executionDocument,
+            documentId: task.documentId,
+            collectedAt: new Date().toISOString(),
+            groups: collected.slice(0, 250),
+          }).catch(() => {})
         }
       }
       const groupsReady =

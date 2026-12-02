@@ -411,7 +411,7 @@ const facebookModule = createFacebookMarketplaceModule({
     imageBaseUrl,
     imageVariantSecret: secret,
   },
-  groups: { db, send, isAdmin, marketplaceGroups, groupTarget },
+  groups: { db, send, jsonBody, isAdmin, marketplaceGroups, groupTarget },
 })
 const queueModule = createPublicationQueueModule({
   db,

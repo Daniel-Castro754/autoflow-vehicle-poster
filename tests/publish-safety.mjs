@@ -12,10 +12,13 @@ import { initializeBaseSchema } from '../server/database/schema.ts'
 import { applyMigrations } from '../server/database/migrations.ts'
 import assert from 'node:assert/strict'
 
-// Test-only rollback of migrations 39..41 to construct genuine older fixtures.
+// Test-only rollback of migrations 39..42 to construct genuine older fixtures.
 // Drop triggers before their referenced tables. Never use this on live data.
 function removeAutonomySchema(db) {
   db.exec(`
+    DROP TABLE IF EXISTS marketplace_group_publications;
+    DROP TABLE IF EXISTS marketplace_group_profiles;
+    DROP TABLE IF EXISTS marketplace_group_member_history;
     DROP TABLE IF EXISTS central_executor_presence;
     DROP TABLE IF EXISTS central_orchestrator_decisions;
     DROP TABLE IF EXISTS central_execution_commands;
@@ -241,13 +244,16 @@ for (const legacy of [true, false]) {
   }
 }
 
-// Upgrade 40 -> 41: preserves all 40 prior checksums, policies, settings and jobs.
+// Upgrade 40 -> 42: preserves all 40 prior checksums, policies, settings and jobs.
 {
   const db = new DatabaseSync(':memory:')
   try {
     initializeBaseSchema(db)
     applyMigrations(db)
     db.exec(`
+      DROP TABLE IF EXISTS marketplace_group_publications;
+      DROP TABLE IF EXISTS marketplace_group_profiles;
+      DROP TABLE IF EXISTS marketplace_group_member_history;
       DROP TABLE central_executor_presence;
       DROP TABLE central_orchestrator_decisions;
       DROP TABLE central_execution_commands;
@@ -281,6 +287,55 @@ for (const legacy of [true, false]) {
     assert.equal(db.prepare('SELECT COUNT(*) n FROM central_execution_commands').get().n, 0)
     assert.equal(db.prepare('SELECT COUNT(*) n FROM central_orchestrator_decisions').get().n, 0)
     assert.equal(db.prepare('SELECT COUNT(*) n FROM central_executor_presence').get().n, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM marketplace_group_member_history').get().n, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM marketplace_group_profiles').get().n, 0)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM marketplace_group_publications').get().n, 0)
+  } finally {
+    db.close()
+  }
+}
+
+// Upgrade 41 -> 42: preserves all 41 prior checksums and existing groups metadata.
+{
+  const db = new DatabaseSync(':memory:')
+  try {
+    initializeBaseSchema(db)
+    applyMigrations(db)
+    db.exec(`
+      DROP TABLE IF EXISTS marketplace_group_publications;
+      DROP TABLE IF EXISTS marketplace_group_profiles;
+      DROP TABLE IF EXISTS marketplace_group_member_history;
+      DELETE FROM schema_migrations WHERE version>=42;
+      INSERT INTO organizations(id,name) VALUES(1,'Schema41');
+      INSERT INTO marketplace_groups(id,organization_id,name,url,group_key,member_count,privacy,priority)
+        VALUES(1,1,'Feirão Sul','https://www.facebook.com/groups/feirao-sul','feirao-sul',18400,'Público',1);
+    `)
+    const prior = db
+      .prepare('SELECT version,checksum FROM schema_migrations ORDER BY version')
+      .all()
+    assert.equal(prior.length, 41)
+    applyMigrations(db)
+    applyMigrations(db)
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT version,checksum FROM schema_migrations WHERE version<=41 ORDER BY version',
+        )
+        .all(),
+      prior,
+    )
+    assert.equal(
+      db.prepare('SELECT COUNT(*) n FROM schema_migrations').get().n,
+      EXPECTED_SCHEMA_VERSION,
+    )
+    const preserved = db
+      .prepare(
+        'SELECT member_count,availability_status,confirmed_publications_count FROM marketplace_groups WHERE id=1',
+      )
+      .get()
+    assert.equal(preserved.member_count, 18400)
+    assert.equal(preserved.availability_status, 'unknown')
+    assert.equal(preserved.confirmed_publications_count, 0)
   } finally {
     db.close()
   }
