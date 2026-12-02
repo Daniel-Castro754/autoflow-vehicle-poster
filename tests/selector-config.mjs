@@ -11,7 +11,7 @@ assert.match(config.version, /^\d{4}\.\d{2}\.\d+$/)
 assert.deepEqual([...config.supportedLocales], ['pt-BR', 'en-US', 'es-ES'])
 
 const normalize = (value) =>
-  String(value || '')
+  String(value ?? '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
@@ -555,6 +555,107 @@ assert.equal(missingAcknowledgement.ok, false)
 assert.equal(missingAcknowledgement.written, 1)
 assert.equal(missingAcknowledgement.clicks, 1)
 assert.equal(missingAcknowledgement.state.ok, false)
+
+// Native validation errors ("Insira uma localização válida", aria-errormessage, :invalid, data-invalid)
+// MUST NEVER treat "Criciúma, SC" as valid even when text matches city+state.
+{
+  const errNode = {
+    innerText: 'Insira uma localização válida',
+    textContent: 'Insira uma localização válida',
+    getAttribute: (k) => (k === 'role' ? 'alert' : null),
+  }
+  const invalidLocInput = {
+    value: 'Criciúma, SC',
+    validity: { valid: true },
+    getAttribute: (name) => (name === 'aria-errormessage' ? 'loc-err-msg' : null),
+    closest: () => null,
+    labels: [{ textContent: 'Localização' }],
+    matches: () => false,
+  }
+  const invalidRoot = { innerText: '', querySelectorAll: () => [invalidLocInput] }
+  const invalidCtx = {
+    normalize,
+    rootScope: () => invalidRoot,
+    visible: () => true,
+    document: {
+      getElementById: (id) => (id === 'loc-err-msg' ? errNode : null),
+      querySelectorAll: () => [],
+    },
+  }
+  vm.runInNewContext(
+    content.slice(locationStart, locationEnd) +
+      '\nthis.api = { locationTarget, locationInvalid, inspectLocationState, locationQueryCandidates }',
+    invalidCtx,
+  )
+  const t = invalidCtx.api.locationTarget('Criciúma - SC')
+  assert.equal(invalidCtx.api.locationInvalid(invalidLocInput), true)
+  const state = { ...invalidCtx.api.inspectLocationState(['Localização'], t, true) }
+  assert.equal(state.ok, false)
+  assert.equal(state.invalid, 1)
+  // :invalid native pseudo-class must also reject "Criciúma, SC"
+  invalidLocInput.getAttribute = () => null
+  invalidLocInput.matches = (sel) => sel === ':invalid'
+  assert.equal(invalidCtx.api.locationInvalid(invalidLocInput), true)
+  invalidLocInput.matches = () => false
+  assert.equal(invalidCtx.api.locationInvalid(invalidLocInput), false)
+  // Query candidates offer unambiguous fallback sequence when prepopulated with city only vs empty
+  assert.deepEqual(
+    [...invalidCtx.api.locationQueryCandidates(t, 'Criciúma')],
+    ['Criciúma, SC', 'Criciúma', 'Criciúma, Santa Catarina'],
+  )
+  assert.deepEqual(
+    [...invalidCtx.api.locationQueryCandidates(t, '')],
+    ['Criciúma', 'Criciúma, Santa Catarina', 'Criciúma, SC'],
+  )
+}
+
+// Alphanumeric vehicle models must NOT falsely match partial text or unrelated digits; numeric km/price MUST match formatted strings; custom combobox Ano MUST NOT duplicate innerText+textContent digits.
+{
+  const fuzzyStart = content.indexOf('  const fuzzyMatch =')
+  const fuzzyEnd = content.indexOf('  const aliases =', fuzzyStart)
+  const matchStart = content.indexOf('  function isNumericExpectation(')
+  const matchEnd = content.indexOf('  async function confirmField(', matchStart)
+  assert(fuzzyStart >= 0 && fuzzyEnd > fuzzyStart)
+  assert(matchStart >= 0 && matchEnd > matchStart)
+  const matchCtx = {
+    normalize,
+    valuesFor: (v) => [String(v)],
+  }
+  vm.runInNewContext(
+    content.slice(fuzzyStart, fuzzyEnd) +
+      '\n' +
+      content.slice(matchStart, matchEnd) +
+      '\nthis.valueMatches = valueMatches; this.controlMatchesValue = controlMatchesValue',
+    matchCtx,
+  )
+  assert.equal(matchCtx.valueMatches('45.000', 45000), true)
+  assert.equal(matchCtx.valueMatches('45,000 km', '45000'), true)
+  assert.equal(matchCtx.valueMatches('R$ 85.900', 85900), true)
+  assert.equal(matchCtx.valueMatches('0', 0), true)
+  assert.equal(matchCtx.valueMatches('2010', 'HB20 1.0 Sense'), false)
+  assert.equal(matchCtx.valueMatches('200', 'T-Cross 200 TSI'), false)
+  assert.equal(matchCtx.valueMatches('T', 'Toyota'), false)
+  assert.equal(matchCtx.valueMatches('Vol', 'Volkswagen'), false)
+  assert.equal(matchCtx.valueMatches('HB20 1.0 Sense', 'HB20 1.0 Sense'), true)
+  assert.equal(matchCtx.valueMatches('T-Cross 200 TSI', 'T-Cross 200 TSI'), true)
+  // Real Comet <div role="combobox"> with both innerText and textContent containing "Ano 2024"
+  const yearCombo = {
+    tagName: 'DIV',
+    innerText: 'Ano\n2024',
+    textContent: 'Ano2024',
+    getAttribute: (k) => (k === 'data-value' ? '2024' : null),
+  }
+  assert.equal(matchCtx.controlMatchesValue(yearCombo, '2024'), true)
+  assert.equal(matchCtx.controlMatchesValue(yearCombo, '2023'), false)
+  const yearComboOpaqueAttr = {
+    tagName: 'DIV',
+    innerText: 'Ano\n2024',
+    textContent: 'Ano2024',
+    getAttribute: (k) => (k === 'data-value' ? 'fb_id_99' : null),
+  }
+  assert.equal(matchCtx.controlMatchesValue(yearComboOpaqueAttr, '2024'), true)
+}
+
 console.log(
-  '✓ Localização: opção estável, exibição simplificada com evidência, pré-preenchimento seguro, ambiguidade e segurança.',
+  '✓ Localização: opção estável, exibição simplificada com evidência, validação nativa, fallback de consulta e segurança.',
 )
