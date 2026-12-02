@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <title>Marketplace — Veículo à venda | Facebook</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: system-ui, sans-serif;
+      }
+      [role='banner'] {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 52px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 16px;
+        background: #ffffff;
+        border-bottom: 1px solid #d0d7de;
+      }
+      .layout {
+        display: flex;
+        margin-top: 56px;
+        min-height: 760px;
+      }
+      main[role='main'] {
+        width: 360px;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        border-right: 1px solid #d0d7de;
+      }
+      .field-group {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .sticky-footer {
+        margin-top: auto;
+        padding-top: 16px;
+      }
+      .preview-pane {
+        flex: 1;
+        padding: 24px;
+      }
+      [role='button'] {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 96px;
+        min-height: 36px;
+        padding: 8px 16px;
+        cursor: pointer;
+        border-radius: 6px;
+        border: 1px solid #cbd5e1;
+      }
+      [role='button'][aria-disabled='true'] {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      [role='listbox'][hidden] {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Barra global sanitizada (chrome do Facebook que deve ser ignorado pelo executor) -->
+    <div role="banner" aria-label="Facebook">
+      <a href="/marketplace">Marketplace</a>
+      <div role="navigation" aria-label="Navegação global">
+        <div role="button" aria-label="Publicar" tabindex="0"><span>Publicar</span></div>
+        <div role="button" aria-label="Postar" tabindex="0"><span>Postar</span></div>
+      </div>
+    </div>
+
+    <div class="layout">
+      <main role="main" aria-label="Formulário de veículo do Marketplace">
+        <h1>Veículo à venda</h1>
+
+        <section aria-label="Upload de fotos">
+          <div>Fotos · <span id="photo-counter">0</span>/20</div>
+          <label>
+            Upload de fotos
+            <input type="file" accept="image/*" multiple />
+          </label>
+        </section>
+
+        <form id="vehicle-form" novalidate>
+          <div class="field-group">
+            <label for="field-vehicle-type">Tipo de veículo</label>
+            <select id="field-vehicle-type" aria-label="Tipo de veículo" required>
+              <option value="">Selecione</option>
+              <option value="car">Carro/picape</option>
+              <option value="moto">Motocicleta</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="field-location">Localização</label>
+            <input
+              id="field-location"
+              type="text"
+              role="combobox"
+              aria-label="Localização"
+              aria-autocomplete="list"
+              aria-controls="location-listbox"
+              aria-expanded="false"
+              required
+            />
+            <div id="location-listbox" role="listbox" hidden></div>
+          </div>
+
+          <div class="field-group">
+            <label for="field-year">Ano</label>
+            <select id="field-year" aria-label="Ano" required>
+              <option value="">Selecione</option>
+              <option value="2023">2023</option>
+              <option value="2024">2024</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="field-make">Fabricante</label>
+            <input id="field-make" type="text" aria-label="Fabricante" required />
+          </div>
+
+          <div class="field-group">
+            <label for="field-model">Modelo</label>
+            <input id="field-model" type="text" aria-label="Modelo" required />
+          </div>
+
+          <div class="field-group">
+            <label for="field-mileage">Quilometragem</label>
+            <input id="field-mileage" type="text" aria-label="Quilometragem" required />
+          </div>
+
+          <div class="field-group">
+            <label for="field-price">Preço</label>
+            <input id="field-price" type="text" aria-label="Preço" required />
+          </div>
+
+          <div class="field-group">
+            <label for="field-transmission">Câmbio</label>
+            <select id="field-transmission" aria-label="Câmbio" required>
+              <option value="">Selecione</option>
+              <option value="automatic">Automático</option>
+              <option value="manual">Manual</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="field-fuel">Combustível</label>
+            <select id="field-fuel" aria-label="Combustível" required>
+              <option value="">Selecione</option>
+              <option value="flex">Flex</option>
+              <option value="gasoline">Gasolina</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="field-body">Estilo da carroceria</label>
+            <select id="field-body" aria-label="Estilo da carroceria" required>
+              <option value="">Selecione</option>
+              <option value="suv">SUV</option>
+              <option value="sedan">Sedã</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="field-condition">Condição do veículo</label>
+            <select id="field-condition" aria-label="Condição do veículo" required>
+              <option value="">Selecione</option>
+              <option value="excellent">Excelente</option>
+              <option value="good">Bom</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="field-ext-color">Cor externa</label>
+            <select id="field-ext-color" aria-label="Cor externa">
+              <option value="">Selecione</option>
+              <option value="silver">Prateado</option>
+              <option value="black">Preto</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="field-int-color">Cor interna</label>
+            <select id="field-int-color" aria-label="Cor interna">
+              <option value="">Selecione</option>
+              <option value="black">Preto</option>
+              <option value="gray">Cinza</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="field-description">Descrição</label>
+            <textarea id="field-description" aria-label="Descrição" required></textarea>
+          </div>
+
+          <div id="stage1-validation-alert" role="alert" hidden>
+            Preencha todos os campos obrigatórios antes de avançar.
+          </div>
+
+          <div class="sticky-footer" id="stage1-footer">
+            <div
+              id="btn-advance"
+              role="button"
+              aria-label="Avançar"
+              aria-disabled="false"
+              tabindex="0"
+            >
+              <span><span>Avançar</span></span>
+            </div>
+          </div>
+        </form>
+      </main>
+
+      <!-- Prévia lateral com botão distrator de carrossel de fotos -->
+      <aside class="preview-pane" aria-label="Prévia do anúncio">
+        <h2>Prévia</h2>
+        <div role="button" aria-label="Avançar foto" tabindex="0">Avançar</div>
+        <div role="button" aria-label="Enviar mensagem" tabindex="0">Enviar mensagem</div>
+      </aside>
+    </div>
+  </body>
+</html>

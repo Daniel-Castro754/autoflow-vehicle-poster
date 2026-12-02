@@ -95,6 +95,58 @@ assert.deepEqual(
   ]),
   [{ code: 'transmission_checked' }],
 )
+assert.deepEqual(
+  sanitizeExecutionDiagnostics([
+    {
+      code: 'stage_checked',
+      stageCode: 2,
+      urlMatched: 1,
+      headingMatched: 1,
+      buttonState: 2,
+      pageUrl: 'https://www.facebook.com/private',
+    },
+    {
+      code: 'advance_button_checked',
+      buttonState: 1,
+      formInvalidCount: 3,
+    },
+    {
+      code: 'groups_checked',
+      count: 18,
+      expected: 20,
+      existingSelected: 2,
+      limitReached: 1,
+    },
+    {
+      code: 'publish_button_checked',
+      buttonState: 2,
+      stageCode: 2,
+    },
+    {
+      code: 'publish_duplicate_prevented',
+    },
+    {
+      code: 'publication_confirmed',
+      confirmationKind: 2,
+    },
+    {
+      code: 'stage_checked',
+      stageCode: 9,
+      buttonState: 5,
+      formInvalidCount: 99,
+      confirmationKind: 7,
+    },
+  ]),
+  [
+    { code: 'stage_checked', stageCode: 2, urlMatched: 1, headingMatched: 1, buttonState: 2 },
+    { code: 'advance_button_checked', buttonState: 1, formInvalidCount: 3 },
+    { code: 'groups_checked', count: 18, expected: 20, existingSelected: 2, limitReached: 1 },
+    { code: 'publish_button_checked', buttonState: 2, stageCode: 2 },
+    { code: 'publish_duplicate_prevented' },
+    { code: 'publication_confirmed', confirmationKind: 2 },
+    { code: 'stage_checked' },
+  ],
+)
 
 // Operational isolation is advisory, time-bounded and scoped by tenant/profile.
 const decisionDb = {}

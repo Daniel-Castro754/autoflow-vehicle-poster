@@ -11,6 +11,7 @@
     aliases: {},
     fields: {},
   }
+  const MAX_MARKETPLACE_GROUPS = Number(selectorConfig.stages?.groups?.maxGroups) || 20
   function detectPageLocale() {
     const declared = String(
       document.documentElement?.lang || globalThis.navigator?.language || '',
@@ -35,6 +36,15 @@
       ...new Set([...localized, ...fallbackLocalized, ...allKnown, ...fallback].filter(Boolean)),
     ]
   }
+  function stageLabels(stageName, property, fallback = []) {
+    const map = selectorConfig.stages?.[stageName]?.[property]
+    const localized = map?.[pageLocale] || []
+    const fallbackLocalized = map?.[selectorConfig.fallbackLocale] || []
+    const allKnown = map && typeof map === 'object' ? Object.values(map).flat() : []
+    return [
+      ...new Set([...localized, ...fallbackLocalized, ...allKnown, ...fallback].filter(Boolean)),
+    ]
+  }
   // Marcado por fillText/selectCustom quando o controle não é localizado no DOM (diferente
   // de "localizado, mas o valor não confirmou") — usado por step() para sinalizar possível
   // mudança de layout do Facebook em vez de um problema pontual de dados do veículo.
@@ -46,12 +56,28 @@
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, ' ')
       .trim()
+  const elementRect = (element) => {
+    const box = element?.getBoundingClientRect?.()
+    if (box && box.width > 0 && box.height > 0) return box
+    if (
+      element &&
+      typeof getComputedStyle === 'function' &&
+      getComputedStyle(element).display === 'contents'
+    ) {
+      for (const child of element.children || []) {
+        const childBox = child.getBoundingClientRect?.()
+        if (childBox && childBox.width > 0 && childBox.height > 0) return childBox
+      }
+    }
+    return box || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+  }
   const visible = (element) => {
-    const box = element.getBoundingClientRect()
-    const style = getComputedStyle(element)
-    return (
-      box.width > 0 && box.height > 0 && style.visibility !== 'hidden' && style.display !== 'none'
-    )
+    if (!element) return false
+    if (element.closest?.('[hidden],[inert]')) return false
+    const style = typeof getComputedStyle === 'function' ? getComputedStyle(element) : null
+    if (style && (style.visibility === 'hidden' || style.display === 'none')) return false
+    const box = elementRect(element)
+    return box.width > 0 && box.height > 0
   }
   const attributeText = (element) => {
     const labelledBy = String(element.getAttribute?.('aria-labelledby') || '')
@@ -631,14 +657,19 @@
     to: 'tocantins',
   }
   function locationTarget(value) {
-    const parts = String(value || '')
+    const cleaned = String(value || '')
+      .replace(/\s*[·•]\s*.*$/, '')
+      .replace(/\s*\(\s*[^)]*\s*\)\s*/g, ' ')
       .trim()
-      .split(/\s*,\s*|\s+[-–—]\s+/)
+    const parts = cleaned
+      .split(/\s*,\s*|\s+[-–—/]\s+|\s*\/\s*/)
+      .map((part) => part.trim())
       .filter(Boolean)
-    if (['brasil', 'brazil'].includes(normalize(parts.at(-1)))) parts.pop()
+    while (parts.length > 2 && ['brasil', 'brazil', 'br'].includes(normalize(parts.at(-1))))
+      parts.pop()
     if (parts.length !== 2) return null
     const city = normalize(parts[0])
-    const state = normalize(parts[1])
+    const state = normalize(parts[1]).replace(/^(?:estado de|state of)\s+/, '')
     const code = Object.keys(brazilStates).find(
       (key) => key === state || brazilStates[key] === state,
     )
@@ -647,8 +678,36 @@
 
   function locationMatches(value, target) {
     if (!target) return false
-    const actual = normalize(value).replace(/ (?:brasil|brazil)$/, '')
-    return actual === target.city + ' ' + target.code || actual === target.city + ' ' + target.state
+    const raw = String(value || '')
+      .replace(/\s*[·•]\s*(?:raio\s+de\s+)?\d+\s*(?:km|mi)\b.*$/gim, '')
+      .replace(/\b\d{5}-?\d{3}\b/g, ' ')
+      .replace(/^\s*(?:localiza[cç][aã]o|location|ubicaci[oó]n)\s*:?\s*/i, '')
+    const actual = normalize(raw)
+      .replace(/\b(?:estado de|state of)\s+/g, '')
+      .replace(
+        /(?: (?:brasil|brazil|br|cidade|city|municipio|town|raio de \d+ km|\d+ km|\d+ mi))+$/g,
+        '',
+      )
+      .trim()
+    return (
+      actual === target.city + ' ' + target.code ||
+      actual === target.city + ' ' + target.state ||
+      actual === target.city + ' ' + target.code + ' ' + target.state ||
+      actual === target.city + ' ' + target.state + ' ' + target.code
+    )
+  }
+
+  function locationInputMatches(input, target) {
+    if (!input || !target) return false
+    if (locationMatches(input.value, target)) return true
+    const rawValue = normalize(input.value)
+    if (!rawValue || !(rawValue === target.city || rawValue.startsWith(target.city + ' ')))
+      return false
+    const altValues = [
+      input.getAttribute?.('aria-valuetext'),
+      input.getAttribute?.('data-value'),
+    ].filter(Boolean)
+    return altValues.some((candidate) => locationMatches(candidate, target))
   }
 
   function findLocationInput(labels) {
@@ -674,7 +733,7 @@
     if (direct.length) return direct.length === 1 ? direct[0] : null
     const wrapped = inputs.filter((input) => {
       let node = input.parentElement
-      for (let depth = 0; node && node !== root && depth < 4; depth++, node = node.parentElement) {
+      for (let depth = 0; node && node !== root && depth < 6; depth++, node = node.parentElement) {
         if (inputs.filter((item) => node.contains(item)).length !== 1) break
         if (
           [...node.querySelectorAll('label,span,div')].some(
@@ -723,7 +782,7 @@
       !locationInvalid(input) &&
       input.getAttribute('aria-expanded') !== 'true' &&
       !locationList(input, [...document.querySelectorAll('[role="listbox"]')].filter(visible)) &&
-      locationMatches(input.value, target),
+      locationInputMatches(input, target),
     )
   }
 
@@ -735,9 +794,18 @@
       return false
     }
     if (hasHumanChallenge() || input.disabled || input.readOnly) return false
+    const previous = [...document.querySelectorAll('[role="listbox"]')].filter(visible)
+    // Preserve a valid pre-populated location already bound by Facebook instead of
+    // overwriting its coordinates unnecessarily.
+    if (
+      !locationInvalid(input) &&
+      input.getAttribute('aria-expanded') !== 'true' &&
+      !locationList(input, previous) &&
+      locationInputMatches(input, target)
+    )
+      return true
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
     if (!setter) return false
-    const previous = [...document.querySelectorAll('[role="listbox"]')].filter(visible)
     input.scrollIntoView({ block: 'center', behavior: 'auto' })
     input.focus()
     setter.call(input, target.query)
@@ -772,6 +840,10 @@
     if (!stable || hasHumanChallenge()) return false
     const matches = matching()
     if (matches.length !== 1 || matches[0] !== stable) return false
+    if (typeof stable.dispatchEvent === 'function' && typeof MouseEvent === 'function') {
+      stable.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+      stable.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }))
+    }
     stable.click()
     // Allow the selection acknowledgement to arrive after a delayed render.
     // Observe only: a timeout must not trigger another click or text write.
@@ -815,13 +887,14 @@
   }
   function startExecutionActivity(task) {
     if (!task?.jobId || !task.documentId) return () => {}
+    const executionDocument = task.document || location.pathname
     let stopped = false
     const ping = () => {
       if (stopped) return
       void runtimeMessage({
         type: 'AUTOFLOW_EXECUTION_ACTIVITY',
         jobId: task.jobId,
-        document: location.pathname,
+        document: executionDocument,
         documentId: task.documentId,
       }).catch((error) => {
         if (error.code === 'CONTEXT_INVALIDATED') {
@@ -985,55 +1058,98 @@
   }
 
   function controlText(element) {
+    const labelledBy =
+      typeof document?.getElementById === 'function'
+        ? String(element.getAttribute?.('aria-labelledby') || '')
+            .split(/\s+/)
+            .filter(Boolean)
+            .map((id) => document.getElementById(id)?.textContent || '')
+        : []
     return normalize(
       [
         element.innerText,
         element.textContent,
         element.getAttribute?.('aria-label'),
         element.getAttribute?.('title'),
+        ...labelledBy,
       ]
         .filter(Boolean)
         .join(' '),
     )
   }
   function controlEnabled(element) {
-    return Boolean(
-      element &&
-      visible(element) &&
-      element.getAttribute('aria-disabled') !== 'true' &&
-      !element.disabled &&
-      !element.closest('[aria-disabled="true"]'),
+    if (!element || !visible(element)) return false
+    if (
+      element.disabled ||
+      element.getAttribute?.('aria-disabled') === 'true' ||
+      element.getAttribute?.('data-disabled') === 'true'
     )
+      return false
+    if (element.closest?.('[aria-disabled="true"],[aria-hidden="true"],[hidden],[inert]'))
+      return false
+    if (
+      typeof getComputedStyle === 'function' &&
+      getComputedStyle(element).pointerEvents === 'none'
+    )
+      return false
+    return true
   }
 
-  function actionButton(names, exactOnly = false) {
-    const keys = names.map(normalize)
+  function actionButton(names, exactOnly = false, options = {}) {
+    const keys = names.map(normalize).filter(Boolean)
+    const includeDisabled = Boolean(options?.includeDisabled)
+    const isCandidate = includeDisabled
+      ? (element) => (typeof visible === 'function' ? visible(element) : Boolean(element))
+      : controlEnabled
     const candidates = [
       ...document.querySelectorAll(
         'button,[role="button"],input[type="button"],input[type="submit"]',
       ),
-    ].filter(controlEnabled)
+    ].filter(isCandidate)
     let best = null,
       bestScore = -Infinity
     for (const button of candidates) {
-      const text = controlText(button) || normalize(button.value)
-      const exact = keys.some((key) =>
-        [
-          text,
-          button.innerText,
-          button.textContent,
-          button.value,
-          button.getAttribute?.('aria-label'),
-          button.getAttribute?.('title'),
-        ].some((value) => normalize(value) === key),
+      if (
+        button.closest?.(
+          '#autoflow-notice,#autoflow-start-error,[role="banner"],[aria-hidden="true"],[hidden],[inert]',
+        )
       )
+        continue
+      const box =
+        typeof elementRect === 'function' ? elementRect(button) : button.getBoundingClientRect()
+      if (box && box.height > 0 && box.top >= 0 && box.top < 56) continue
+      const labelledBy =
+        typeof document?.getElementById === 'function'
+          ? String(button.getAttribute?.('aria-labelledby') || '')
+              .split(/\s+/)
+              .filter(Boolean)
+              .map((id) => document.getElementById(id)?.textContent || '')
+          : []
+      const text = controlText(button) || normalize(button.value)
+      const ariaLabel = normalize(button.getAttribute?.('aria-label'))
+      const values = [
+        text,
+        button.innerText,
+        button.textContent,
+        button.value,
+        button.getAttribute?.('aria-label'),
+        button.getAttribute?.('title'),
+        ...labelledBy,
+      ]
+      const isMediaArrow = /\b(?:foto|photo|imagem|image|slide|carrossel|carousel|video)\b/.test(
+        text + ' ' + ariaLabel,
+      )
+      if (isMediaArrow) continue
+      const exact = keys.some((key) => values.some((value) => normalize(value) === key))
       const contained = keys.some((key) => exactOrPrefix(text, key) || text.includes(key))
       if (!exact && (exactOnly || !contained)) continue
-      const box = button.getBoundingClientRect()
       let score = exact ? 1000 : 500
-      if (box.left < window.innerWidth * 0.42) score += 180
-      if (box.top > window.innerHeight * 0.55) score += 120
+      if (box.left < window.innerWidth * 0.45) score += 180
+      if (box.top > window.innerHeight * 0.55) score += 140
+      if (button.closest?.('[role="main"],form,[role="form"]')) score += 80
+      if (ariaLabel && keys.includes(ariaLabel)) score += 60
       if (button.tagName === 'BUTTON') score += 40
+      else if (button.getAttribute?.('role') === 'button') score += 20
       if (score > bestScore) {
         best = button
         bestScore = score
@@ -1044,6 +1160,14 @@
 
   function firePointerClick(element) {
     element.focus?.({ preventScroll: true })
+    const box = typeof elementRect === 'function' ? elementRect(element) : null
+    const coords =
+      box && box.width > 0 && box.height > 0
+        ? {
+            clientX: Math.round(box.left + box.width / 2),
+            clientY: Math.round(box.top + box.height / 2),
+          }
+        : {}
     const init = {
       bubbles: true,
       cancelable: true,
@@ -1051,6 +1175,7 @@
       view: window,
       button: 0,
       buttons: 1,
+      ...coords,
     }
     try {
       element.dispatchEvent(
@@ -1082,6 +1207,14 @@
     element.click()
   }
 
+  function inspectActionButton(names, exactOnly = true) {
+    const enabled = actionButton(names, exactOnly)
+    if (enabled) return { button: enabled, state: 'enabled', stateCode: 2 }
+    const disabled = actionButton(names, exactOnly, { includeDisabled: true })
+    if (disabled) return { button: disabled, state: 'disabled', stateCode: 1 }
+    return { button: null, state: 'missing', stateCode: 0 }
+  }
+
   function waitForDom(test, timeout = 20000) {
     const current = test()
     if (current) return Promise.resolve(current)
@@ -1104,7 +1237,16 @@
         subtree: true,
         childList: true,
         attributes: true,
-        attributeFilter: ['aria-disabled', 'aria-checked', 'disabled', 'href'],
+        attributeFilter: [
+          'aria-disabled',
+          'aria-checked',
+          'data-disabled',
+          'disabled',
+          'href',
+          'tabindex',
+          'hidden',
+          'aria-hidden',
+        ],
       })
       const poll = setInterval(check, 350)
       const deadline = setTimeout(() => finish(null), timeout)
@@ -1154,40 +1296,282 @@
   }
 
   function marketplaceStage() {
-    const text = normalize(document.body.innerText)
-    if (
-      /\/marketplace\/item\//.test(location.pathname) ||
-      text.includes('seu classificado foi publicado')
-    )
-      return 'published'
-    if (
-      text.includes('anunciar em mais locais') ||
-      text.includes('anunciar nos seus grupos') ||
-      actionButton(['Publicar', 'Postar', 'Publish'], true)
-    )
-      return 'groups'
-    if (actionButton(['Avançar', 'Next'])) return 'details'
-    return 'unknown'
+    return inspectMarketplaceStage().stage
   }
 
-  async function advanceToGroups(repair, beforeAdvance) {
-    if (marketplaceStage() === 'groups') return true
+  function stageActionNames(kind) {
+    if (kind === 'advance')
+      return stageLabels('details', 'advanceButton', ['Avançar', 'Next', 'Siguiente'])
+    if (kind === 'publish')
+      return stageLabels('groups', 'publishButton', ['Postar', 'Publicar', 'Publish', 'Post'])
+    return []
+  }
+
+  function stageTextExcludingNotices() {
+    const body = document.body
+    if (!body) return ''
+    const notices = [
+      document.getElementById?.('autoflow-notice'),
+      document.getElementById?.('autoflow-start-error'),
+    ].filter(Boolean)
+    let raw = String(body.innerText || '')
+    for (const notice of notices) {
+      const fragment = String(notice.innerText || '').trim()
+      if (fragment) raw = raw.replace(fragment, ' ')
+    }
+    return normalize(raw)
+  }
+
+  function stageHeadingMatched(stageName, fallback = []) {
+    const keys = stageLabels(stageName, 'headings', fallback).map(normalize).filter(Boolean)
+    if (!keys.length) return false
+    const title = normalize(document.title || '')
+    if (title && keys.some((key) => title.includes(key))) return true
+    const nodes = [...document.querySelectorAll('h1,h2,h3,[role="heading"],span,div')].filter(
+      (element) => {
+        if (!visible(element)) return false
+        if (
+          element.closest?.(
+            '#autoflow-notice,#autoflow-start-error,[role="banner"],[aria-hidden="true"],[hidden],[inert]',
+          )
+        )
+          return false
+        const text = normalize(element.innerText || element.textContent)
+        return Boolean(text && text.length <= 120)
+      },
+    )
+    return nodes.some((node) => {
+      const text = normalize(node.innerText || node.textContent)
+      return keys.some((key) => text === key || text.includes(key))
+    })
+  }
+
+  function hasPublishErrorBanner() {
+    const errorPatterns = [
+      'nao foi possivel publicar',
+      'erro ao publicar',
+      'algo deu errado',
+      'could not publish',
+      'unable to publish',
+      'something went wrong',
+      'tente novamente mais tarde',
+      'try again later',
+    ]
+    const alerts = [...document.querySelectorAll('[role="alert"]')].filter(
+      (el) => visible(el) && !el.closest?.('#autoflow-notice,#autoflow-start-error'),
+    )
+    return alerts.some((alert) => {
+      const text = normalize(alert.innerText || alert.textContent)
+      return errorPatterns.some((pattern) => text.includes(pattern))
+    })
+  }
+
+  function formValidationIssues() {
+    const root = typeof rootScope === 'function' ? rootScope() : document.body
+    if (!root) return 0
+    const invalidControls = [
+      ...root.querySelectorAll(
+        'input:invalid,select:invalid,textarea:invalid,[aria-invalid="true"]',
+      ),
+    ].filter((el) => visible(el) && !el.closest?.('#autoflow-notice,#autoflow-start-error'))
+    const alerts = [...root.querySelectorAll('[role="alert"]')].filter(
+      (el) => visible(el) && !el.closest?.('#autoflow-notice,#autoflow-start-error'),
+    )
+    return Math.min(20, invalidControls.length + alerts.length)
+  }
+
+  function inspectMarketplaceStage() {
+    if (hasHumanChallenge() || document.querySelector?.('input[type="password"]')) {
+      return {
+        stage: 'unknown',
+        stageCode: 0,
+        urlMatched: 0,
+        headingMatched: 0,
+        buttonState: 0,
+        hasGroupControls: false,
+        confirmationKind: 0,
+      }
+    }
+    const pathname = String(location?.pathname || '').replace(/\/+$/, '')
+    const searchParams = new URLSearchParams(String(location?.search || ''))
+    const stepParam = normalize(searchParams.get('step'))
+    const expectedAudienceStep = normalize(selectorConfig.stages?.groups?.stepParam || 'audience')
+    const isCreateVehiclePath = pathname === '/marketplace/create/vehicle'
+    const urlIsAudience = isCreateVehiclePath && stepParam === expectedAudienceStep
+    const isItemUrl = /\/marketplace\/item\/[A-Za-z0-9_-]+/.test(pathname)
+    const confirmTexts = stageLabels('published', 'confirmTexts', [
+      'seu classificado foi publicado',
+      'classificado publicado',
+      'anuncio publicado',
+      'your listing is live',
+      'listing published',
+    ])
+      .map(normalize)
+      .filter(Boolean)
+    const pageText = stageTextExcludingNotices()
+    const hasConfirmText =
+      !hasPublishErrorBanner() && confirmTexts.some((phrase) => pageText.includes(phrase))
+    if (isItemUrl || hasConfirmText) {
+      return {
+        stage: 'published',
+        stageCode: 3,
+        urlMatched: isItemUrl ? 1 : 0,
+        headingMatched: hasConfirmText ? 1 : 0,
+        buttonState: 0,
+        hasGroupControls: false,
+        confirmationKind: isItemUrl ? 1 : 3,
+      }
+    }
+    const publishBtn = inspectActionButton(stageActionNames('publish'), true)
+    const advanceExact = inspectActionButton(stageActionNames('advance'), true)
+    const advanceBtn =
+      advanceExact.stateCode > 0
+        ? advanceExact
+        : inspectActionButton(stageActionNames('advance'), false)
+    const groupsHeading = stageHeadingMatched('groups', [
+      'anunciar em mais locais',
+      'anunciar nos seus grupos',
+      'list in more places',
+      'publicar en mas lugares',
+    ])
+    const hasGroupControls =
+      groupCheckboxes().length > 0 ||
+      /(?:ate|up to|hasta)\s+20\s+(?:grupos|groups|locais|places)/.test(pageText)
+    if (urlIsAudience) {
+      const stageMounted = groupsHeading || publishBtn.stateCode > 0 || hasGroupControls
+      if (stageMounted) {
+        return {
+          stage: 'groups',
+          stageCode: 2,
+          urlMatched: 1,
+          headingMatched: groupsHeading ? 1 : 0,
+          buttonState: publishBtn.stateCode,
+          hasGroupControls,
+          confirmationKind: 0,
+        }
+      }
+      return {
+        stage: 'unknown',
+        stageCode: 0,
+        urlMatched: 1,
+        headingMatched: 0,
+        buttonState: 0,
+        hasGroupControls: false,
+        confirmationKind: 0,
+      }
+    }
+    if (
+      (groupsHeading &&
+        (publishBtn.stateCode > 0 || hasGroupControls || advanceBtn.stateCode === 0)) ||
+      (publishBtn.stateCode === 2 && advanceBtn.stateCode === 0)
+    ) {
+      return {
+        stage: 'groups',
+        stageCode: 2,
+        urlMatched: 0,
+        headingMatched: groupsHeading ? 1 : 0,
+        buttonState: publishBtn.stateCode,
+        hasGroupControls,
+        confirmationKind: 0,
+      }
+    }
+    const detailsHeading = stageHeadingMatched('details', [
+      'veiculo a venda',
+      'vehicle for sale',
+      'vehiculo en venta',
+    ])
+    const hasDetailsControls = Boolean(
+      document.querySelector?.('input[type="file"],[role="combobox"],textarea'),
+    )
+    if (advanceBtn.stateCode > 0 || (isCreateVehiclePath && hasDetailsControls)) {
+      return {
+        stage: 'details',
+        stageCode: 1,
+        urlMatched: isCreateVehiclePath ? 1 : 0,
+        headingMatched: detailsHeading ? 1 : 0,
+        buttonState: advanceBtn.stateCode,
+        hasGroupControls: false,
+        confirmationKind: 0,
+      }
+    }
+    return {
+      stage: 'unknown',
+      stageCode: 0,
+      urlMatched: isCreateVehiclePath ? 1 : 0,
+      headingMatched: 0,
+      buttonState: 0,
+      hasGroupControls: false,
+      confirmationKind: 0,
+    }
+  }
+
+  function stageDiagnosticFields(info) {
+    return {
+      stageCode: Number(info?.stageCode) || 0,
+      urlMatched: info?.urlMatched ? 1 : 0,
+      headingMatched: info?.headingMatched ? 1 : 0,
+      buttonState: Number(info?.buttonState) || 0,
+    }
+  }
+
+  async function advanceToGroups(repair, beforeAdvance, options = {}) {
+    const traceFn = typeof options?.trace === 'function' ? options.trace : () => {}
+    const names =
+      typeof stageActionNames === 'function' ? stageActionNames('advance') : ['Avançar', 'Next']
+    const isChallenge = () => typeof hasHumanChallenge === 'function' && hasHumanChallenge()
+    const isEnabled = (el) =>
+      typeof controlEnabled === 'function' ? controlEnabled(el) : Boolean(el)
+    const findNext = () => actionButton(names, true) || actionButton(names, false)
+    const recordAdvanceButton = () => {
+      if (typeof inspectActionButton !== 'function') return
+      const exact = inspectActionButton(names, true)
+      const inspected = exact.stateCode > 0 ? exact : inspectActionButton(names, false)
+      traceFn('advance_button_checked', {
+        buttonState: inspected.stateCode,
+        formInvalidCount: typeof formValidationIssues === 'function' ? formValidationIssues() : 0,
+      })
+    }
+    if (marketplaceStage() === 'groups') {
+      if (typeof inspectMarketplaceStage === 'function')
+        traceFn('stage_checked', stageDiagnosticFields(inspectMarketplaceStage()))
+      return true
+    }
+    recordAdvanceButton()
     for (let attempt = 0; attempt < 3; attempt++) {
-      let button = await waitForDom(
-        () => actionButton(['Avançar', 'Next']),
-        attempt === 0 ? 8000 : 5000,
-      )
+      if (isChallenge()) return false
+      let button = await waitForDom(findNext, attempt === 0 ? 8000 : 5000)
       if (!button && repair) {
         if ((await repair(attempt)) === false) return false
-        button = await waitForDom(() => actionButton(['Avançar', 'Next']), 6000)
+        button = await waitForDom(findNext, 6000)
       }
-      if (!button) continue
+      if (!button) {
+        recordAdvanceButton()
+        continue
+      }
       button.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' })
       await sleep(350)
+      if (isChallenge()) return false
       if (beforeAdvance && (await beforeAdvance()) === false) return false
-      firePointerClick(button)
-      const advanced = await waitForDom(() => marketplaceStage() === 'groups', 9000)
-      if (advanced) return true
+      const current = findNext() || button
+      if (!isEnabled(current) || isChallenge()) {
+        recordAdvanceButton()
+        continue
+      }
+      traceFn('advance_button_checked', {
+        buttonState: 2,
+        formInvalidCount: typeof formValidationIssues === 'function' ? formValidationIssues() : 0,
+      })
+      firePointerClick(current)
+      const advanced = await waitForDom(
+        () => !isChallenge() && marketplaceStage() === 'groups',
+        9000,
+      )
+      if (advanced) {
+        if (typeof inspectMarketplaceStage === 'function')
+          traceFn('stage_checked', stageDiagnosticFields(inspectMarketplaceStage()))
+        return true
+      }
+      if (isChallenge()) return false
       if (repair && (await repair(attempt)) === false) return false
       await sleep(700)
     }
@@ -1219,37 +1603,110 @@
       : checkbox.getAttribute('aria-checked') === 'true'
   }
 
+  function checkboxDisabled(checkbox) {
+    return Boolean(
+      !checkbox ||
+      checkbox.disabled ||
+      checkbox.getAttribute?.('aria-disabled') === 'true' ||
+      checkbox.getAttribute?.('data-disabled') === 'true' ||
+      checkbox.closest?.('[aria-disabled="true"],[inert]'),
+    )
+  }
+
+  function isGroupCheckbox(checkbox) {
+    if (!checkbox || !visible(checkbox)) return false
+    if (checkbox.getAttribute?.('role') === 'switch') return false
+    if (
+      checkbox.closest?.(
+        '#autoflow-notice,#autoflow-start-error,[role="banner"],[aria-hidden="true"],[hidden],[inert]',
+      )
+    )
+      return false
+    const nonGroupHints = (
+      selectorConfig.stages?.groups?.nonGroupToggleHints || [
+        'ocultar dos amigos',
+        'hide from friends',
+        'ocultar a amigos',
+        'ocultar de amigos',
+      ]
+    )
+      .map(normalize)
+      .filter(Boolean)
+    const ownText = controlText(checkbox)
+    if (ownText && nonGroupHints.some((hint) => ownText.includes(hint))) return false
+    let node = checkbox.parentElement
+    for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
+      if (node.querySelectorAll('input[type="checkbox"],[role="checkbox"]').length !== 1) break
+      const rowText = normalize(node.innerText || node.textContent)
+      if (rowText && rowText.length <= 160 && nonGroupHints.some((hint) => rowText.includes(hint)))
+        return false
+    }
+    return true
+  }
+
+  function groupCheckboxes() {
+    return [...document.querySelectorAll('input[type="checkbox"],[role="checkbox"]')].filter(
+      isGroupCheckbox,
+    )
+  }
+
+  function countSelectedGroups() {
+    const domChecked = groupCheckboxes().filter(checkboxState).length
+    let uiCount = 0
+    const text = stageTextExcludingNotices()
+    const match = text.match(/\b(\d{1,2})\s*(?:de|of)\s*20\s*(?:grupos|groups|locais|places)?\b/)
+    const slashMatch = String(document.body?.innerText || '').match(
+      /(?:grupos|locais|groups|places)[^\n]{0,40}?\b(\d{1,2})\s*\/\s*20\b/i,
+    )
+    const parsed = Number(slashMatch?.[1] || match?.[1] || 0)
+    if (Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= MAX_MARKETPLACE_GROUPS)
+      uiCount = parsed
+    return Math.min(MAX_MARKETPLACE_GROUPS, Math.max(domChecked, uiCount))
+  }
+
   function groupRow(target) {
-    const candidates = [
-      ...document.querySelectorAll('input[type="checkbox"],[role="checkbox"]'),
-    ].filter(visible)
+    const candidates = groupCheckboxes()
     let best = null,
       bestScore = -Infinity
     for (const checkbox of candidates) {
       let node = checkbox
       for (let depth = 0; node && depth < 9; depth++, node = node.parentElement) {
-        const text = normalize(node.innerText || node.textContent)
-        const links = [...node.querySelectorAll('a[href*="/groups/"]')].map((link) =>
-          normalize(link.getAttribute('href')),
+        const text = normalize(
+          [node.innerText || node.textContent, checkbox.getAttribute?.('aria-label')]
+            .filter(Boolean)
+            .join(' '),
         )
-        const idMatch =
-          target.groupId &&
-          links.some(
-            (href) => href.includes(`groups ${target.groupId}`) || href.includes(target.groupId),
-          )
-        const nameMatch =
+        const linkIds = [...node.querySelectorAll('a[href*="/groups/"]')].map((link) => {
+          const href = String(link.getAttribute('href') || '')
+          const extracted = href.match(/\/groups\/([^/?#]+)/i)?.[1] || ''
+          return normalize(extracted)
+        })
+        const dataGroupId = normalize(
+          node.getAttribute?.('data-group-id') || checkbox.getAttribute?.('data-group-id') || '',
+        )
+        const idMatch = Boolean(
+          target.groupId && (linkIds.includes(target.groupId) || dataGroupId === target.groupId),
+        )
+        const singleCheckbox =
+          node.querySelectorAll('input[type="checkbox"],[role="checkbox"]').length === 1
+        const exactName = Boolean(target.normalizedName && text === target.normalizedName)
+        const prefixName = Boolean(
+          target.normalizedName && text.startsWith(target.normalizedName + ' '),
+        )
+        const containsName = Boolean(
           target.normalizedName &&
-          (text === target.normalizedName ||
-            text.startsWith(target.normalizedName + ' ') ||
-            text.includes(target.normalizedName))
+          target.normalizedName.length >= 4 &&
+          singleCheckbox &&
+          text.includes(target.normalizedName),
+        )
+        const nameMatch = exactName || prefixName || containsName
         if (!idMatch && !nameMatch) continue
         let score =
           (idMatch ? 1200 : 0) +
-          (nameMatch ? 600 : 0) -
+          (exactName ? 900 : prefixName ? 700 : containsName ? 500 : 0) -
           depth * 25 -
           Math.max(0, text.length - target.normalizedName.length) * 0.15
-        if (node.querySelectorAll('input[type="checkbox"],[role="checkbox"]').length === 1)
-          score += 120
+        if (singleCheckbox) score += 120
         if (score > bestScore) {
           best = { checkbox, row: node }
           bestScore = score
@@ -1262,8 +1719,8 @@
   function groupsScroller() {
     const candidates = [...document.querySelectorAll('div')].filter((element) => {
       if (!visible(element) || element.scrollHeight <= element.clientHeight + 30) return false
-      const box = element.getBoundingClientRect()
-      return box.left < window.innerWidth * 0.4 && box.height > 200
+      const box = elementRect(element)
+      return box.left < window.innerWidth * 0.45 && box.height > 180
     })
     return (
       candidates.sort(
@@ -1275,8 +1732,20 @@
   async function selectConfiguredGroups(groups) {
     const selected = [],
       missing = []
-    for (const configured of groups.slice(0, 20)) {
+    let limitReached = false
+    await waitForDom(() => groupCheckboxes().length > 0, 5000)
+    const existingSelected = countSelectedGroups()
+    const seen = new Set()
+    const targets = []
+    for (const configured of groups) {
       const target = groupTarget(configured)
+      const key = target.groupId || target.normalizedName || normalize(target.raw)
+      if (!key || seen.has(key)) continue
+      seen.add(key)
+      targets.push(target)
+      if (targets.length >= MAX_MARKETPLACE_GROUPS) break
+    }
+    for (const target of targets) {
       let scroller = groupsScroller(),
         match = null,
         lastTop = -1
@@ -1300,64 +1769,144 @@
         missing.push(target.raw)
         continue
       }
-      if (!checkboxState(match.checkbox)) {
-        match.row.scrollIntoView({ block: 'center', behavior: 'auto' })
-        await sleep(180)
-        for (let attempt = 0; attempt < 2 && !checkboxState(match.checkbox); attempt++) {
-          firePointerClick(match.checkbox)
-          await waitForDom(() => checkboxState(match.checkbox), 1500)
+      if (checkboxState(match.checkbox)) {
+        selected.push(target.raw)
+        continue
+      }
+      if (countSelectedGroups() >= MAX_MARKETPLACE_GROUPS || checkboxDisabled(match.checkbox)) {
+        limitReached = true
+        missing.push(target.raw)
+        continue
+      }
+      match.row.scrollIntoView({ block: 'center', behavior: 'auto' })
+      await sleep(180)
+      for (let attempt = 0; attempt < 2 && !checkboxState(match.checkbox); attempt++) {
+        if (checkboxDisabled(match.checkbox)) {
+          limitReached = true
+          break
         }
+        const clickTarget =
+          attempt === 1 &&
+          match.row !== match.checkbox &&
+          match.row.querySelectorAll('input[type="checkbox"],[role="checkbox"]').length === 1 &&
+          !match.row.querySelector('a[href]')
+            ? match.row
+            : match.checkbox
+        firePointerClick(clickTarget)
+        await waitForDom(() => checkboxState(match.checkbox), 1500)
       }
       if (checkboxState(match.checkbox)) selected.push(target.raw)
       else missing.push(target.raw)
     }
-    return { selected, missing }
+    return {
+      selected,
+      missing,
+      limitReached,
+      existingSelected,
+      selectedCount: countSelectedGroups(),
+    }
   }
 
-  async function publishListing(beforeClick, checkPermission, jobId, documentId) {
-    if (hasHumanChallenge()) return { clicked: false, confirmed: false }
-    if (marketplaceStage() !== 'groups') return { clicked: false, confirmed: false }
+  const publishDispatchedJobs = new Set()
+
+  function detectPublicationConfirmation(initialUrl) {
+    if (hasHumanChallenge() || document.querySelector?.('input[type="password"]'))
+      return { blocked: true, confirmationKind: 0 }
+    const pathname = String(location?.pathname || '').replace(/\/+$/, '')
+    if (location.href !== initialUrl && /\/marketplace\/item\/[A-Za-z0-9_-]+/.test(pathname))
+      return { blocked: false, confirmationKind: 1 }
+    if (
+      location.href !== initialUrl &&
+      /\/marketplace\/you\/(?:selling|dashboard)$/.test(pathname) &&
+      !hasPublishErrorBanner()
+    )
+      return { blocked: false, confirmationKind: 2 }
+    const stageInfo = inspectMarketplaceStage()
+    if (stageInfo.stage === 'published' && !hasPublishErrorBanner())
+      return { blocked: false, confirmationKind: stageInfo.confirmationKind || 3 }
+    return { blocked: false, confirmationKind: 0 }
+  }
+
+  async function publishListing(beforeClick, checkPermission, jobId, documentId, options = {}) {
+    const traceFn = typeof options?.trace === 'function' ? options.trace : () => {}
+    const executionDocument = options?.executionDocument || location.pathname
+    const dispatchKey = jobId ? 'job:' + jobId : documentId ? 'doc:' + documentId : ''
+    if (dispatchKey && publishDispatchedJobs.has(dispatchKey)) {
+      traceFn('publish_duplicate_prevented')
+      return { clicked: false, confirmed: false, confirmationKind: 0, duplicatePrevented: true }
+    }
+    if (hasHumanChallenge()) return { clicked: false, confirmed: false, confirmationKind: 0 }
+    if (marketplaceStage() !== 'groups') {
+      const settledStage = await waitForDom(() => marketplaceStage() === 'groups', 4000)
+      if (!settledStage) return { clicked: false, confirmed: false, confirmationKind: 0 }
+    }
+    const publishNames = stageActionNames('publish')
+    const initialInspect = inspectActionButton(publishNames, true)
+    traceFn('publish_button_checked', {
+      buttonState: initialInspect.stateCode,
+      stageCode: inspectMarketplaceStage().stageCode,
+    })
     const button = await waitForDom(
-      () => actionButton(['Publicar', 'Postar', 'Publish'], true),
+      () => !hasHumanChallenge() && actionButton(publishNames, true),
       18000,
     )
-    if (!button || marketplaceStage() !== 'groups') return { clicked: false, confirmed: false }
+    if (!button || marketplaceStage() !== 'groups') {
+      const latestInspect = inspectActionButton(publishNames, true)
+      traceFn('publish_button_checked', {
+        buttonState: latestInspect.stateCode,
+        stageCode: inspectMarketplaceStage().stageCode,
+      })
+      return { clicked: false, confirmed: false, confirmationKind: 0 }
+    }
     const initialUrl = location.href
     button.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' })
     await sleep(400)
-    if (hasHumanChallenge()) return { clicked: false, confirmed: false }
-    const current = actionButton(['Publicar', 'Postar', 'Publish'], true)
-    if (!current || !controlEnabled(current)) return { clicked: false, confirmed: false }
+    if (hasHumanChallenge()) return { clicked: false, confirmed: false, confirmationKind: 0 }
+    const current = actionButton(publishNames, true)
+    if (!current || !controlEnabled(current) || marketplaceStage() !== 'groups')
+      return { clicked: false, confirmed: false, confirmationKind: 0 }
     try {
       if (checkPermission) await checkPermission()
-      if (!controlEnabled(current) || hasHumanChallenge())
-        return { clicked: false, confirmed: false }
+      if (!controlEnabled(current) || hasHumanChallenge() || marketplaceStage() !== 'groups')
+        return { clicked: false, confirmed: false, confirmationKind: 0 }
       if (beforeClick) await beforeClick()
     } catch (error) {
       await runtimeMessage({
         type: 'AUTOFLOW_PUBLISH_ABORTED',
         jobId,
-        document: location.pathname,
+        document: executionDocument,
         documentId,
       }).catch(() => {})
-      return { clicked: false, confirmed: false, error: error.message || String(error) }
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        error: error.message || String(error),
+      }
     }
-    let confirmed = false
+    if (dispatchKey && publishDispatchedJobs.has(dispatchKey)) {
+      traceFn('publish_duplicate_prevented')
+      return { clicked: false, confirmed: false, confirmationKind: 0, duplicatePrevented: true }
+    }
+    if (dispatchKey) publishDispatchedJobs.add(dispatchKey)
+    traceFn('publish_button_checked', {
+      buttonState: 2,
+      stageCode: inspectMarketplaceStage().stageCode,
+    })
+    let confirmationKind = 0
     try {
       firePointerClick(current)
-      confirmed = Boolean(
-        await waitForDom(() => {
-          if (hasHumanChallenge()) return false
-          return (
-            (location.href !== initialUrl && /\/marketplace\/item\//.test(location.pathname)) ||
-            marketplaceStage() === 'published'
-          )
-        }, 45000),
-      )
+      const outcome = await waitForDom(() => {
+        const result = detectPublicationConfirmation(initialUrl)
+        if (result.blocked) return { blocked: true, confirmationKind: 0 }
+        return result.confirmationKind ? result : null
+      }, 45000)
+      if (outcome && !outcome.blocked && outcome.confirmationKind)
+        confirmationKind = outcome.confirmationKind
     } catch (error) {
       console.warn('AutoFlow: a confirmação do clique não chegou', error)
     }
-    return { clicked: true, confirmed }
+    return { clicked: true, confirmed: confirmationKind > 0, confirmationKind }
   }
 
   async function step(label, run) {
@@ -1378,6 +1927,7 @@
   async function fill(task) {
     const vehicle = task.vehicle || task
     const jobId = task.jobId
+    const executionDocument = task.document || location.pathname
     const automation = task.automation || {}
     const diagnostics = []
     task.diagnostics = diagnostics
@@ -1387,6 +1937,7 @@
         diagnostics.push({ code, elapsedMs: Date.now() - started, ...details })
     }
     trace('form_started')
+    trace('stage_checked', stageDiagnosticFields(inspectMarketplaceStage()))
     const locationLabels = fieldLabels('location', ['localizacao', 'location'])
     const targetLocation = locationTarget(vehicle.location)
     let locationAttempted = false
@@ -1593,11 +2144,15 @@
       const locationReady = Boolean(resultMap.get('Localização')?.[1])
       advanced =
         locationReady &&
-        (await advanceToGroups(repairFields, async () => {
-          if (!verifyLocation()) return false
-          await recheckTransmission()
-          return true
-        }))
+        (await advanceToGroups(
+          repairFields,
+          async () => {
+            if (!verifyLocation()) return false
+            await recheckTransmission()
+            return true
+          },
+          { trace },
+        ))
       // Navigation may have been skipped or no Next button found. Inspect
       // the current control without changing it; do not invent a missing
       // selector merely because beforeAdvance was never invoked.
@@ -1610,7 +2165,12 @@
         flowIssues.push(
           'Localização não confirmada após a validação do formulário. Revise a cidade manualmente; o avanço foi interrompido.',
         )
-      trace(advanced ? 'advanced' : 'advance_failed')
+      trace(
+        advanced ? 'advanced' : 'advance_failed',
+        typeof inspectMarketplaceStage === 'function'
+          ? stageDiagnosticFields(inspectMarketplaceStage())
+          : undefined,
+      )
       if (!advanced && locationReady && !locationBlocked)
         flowIssues.push(
           'O Facebook não liberou a segunda etapa após as tentativas de preenchimento e correção.',
@@ -1626,9 +2186,15 @@
           missingGroups = groupResult.missing
           trace('groups_checked', {
             count: selectedGroups.length,
-            expected: configuredGroups.length,
+            expected: Math.min(configuredGroups.length, MAX_MARKETPLACE_GROUPS),
+            existingSelected: groupResult.existingSelected || 0,
+            limitReached: groupResult.limitReached ? 1 : 0,
           })
-          if (missingGroups.length)
+          if (groupResult.limitReached && missingGroups.length)
+            flowIssues.push(
+              'O limite de 20 grupos do Facebook foi atingido antes de concluir todos os grupos configurados.',
+            )
+          else if (missingGroups.length)
             flowIssues.push('A seleção de todos os grupos não foi confirmada.')
         }
       }
@@ -1658,7 +2224,7 @@
             runtimeMessage({
               type: 'AUTOFLOW_PUBLISH_STARTED',
               jobId,
-              document: location.pathname,
+              document: executionDocument,
               documentId: task.documentId,
               report: reportBeforePublish,
             }),
@@ -1666,6 +2232,7 @@
             runtimeMessage({ type: 'AUTOFLOW_PUBLISH_CHECK', jobId, documentId: task.documentId }),
           jobId,
           task.documentId,
+          { trace, executionDocument },
         )
         publishAttempted = publication.clicked
         published = publication.confirmed
@@ -1675,10 +2242,15 @@
             : publishAttempted
               ? 'publication_uncertain'
               : 'publication_not_clicked',
+          { confirmationKind: publication.confirmationKind || 0 },
         )
         if (publication.clicked && !published) {
           flowIssues.push(
             'O clique em Publicar foi enviado, mas o Facebook não confirmou o resultado. A tentativa foi preservada para reconciliação; não será repetida automaticamente.',
+          )
+        } else if (publication.duplicatePrevented) {
+          flowIssues.push(
+            'Novo clique em Publicar bloqueado porque esta execução já disparou uma tentativa anterior.',
           )
         } else if (!publication.clicked) {
           flowIssues.push(
@@ -1739,7 +2311,7 @@
     return reportResult({
       type: 'AUTOFLOW_FILL_RESULT',
       jobId,
-      document: location.pathname,
+      document: executionDocument,
       documentId: task.documentId,
       report: {
         filledCount: results.length - missing.length,
@@ -1845,6 +2417,7 @@
   async function run(task) {
     if (task?.jobId && runningJobs.has(task.jobId)) return
     if (task?.jobId) runningJobs.add(task.jobId)
+    const executionDocument = task?.document || location.pathname
     let boundTask = task
     let stopActivity = () => {}
     try {
@@ -1852,9 +2425,9 @@
         const execution = await runtimeMessage({
           type: 'AUTOFLOW_EXECUTION_STARTED',
           jobId: task.jobId,
-          document: location.pathname,
+          document: executionDocument,
         })
-        boundTask = { ...task, documentId: execution.documentId }
+        boundTask = { ...task, document: executionDocument, documentId: execution.documentId }
       }
       const session = marketplaceSessionStatus()
       // A login or checkpoint takes precedence over a stale startup timeout.
@@ -1878,7 +2451,7 @@
         return await reportResult({
           type: 'AUTOFLOW_FILL_ERROR',
           jobId: boundTask.jobId,
-          document: location.pathname,
+          document: executionDocument,
           documentId: boundTask.documentId,
           error: error.message || String(error),
           diagnostics: boundTask.diagnostics,

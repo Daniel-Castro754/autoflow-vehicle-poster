@@ -282,15 +282,31 @@ function pendingPublishes(data) {
     entries[data.pendingPublish.jobId] = data.pendingPublish
   return entries
 }
-function senderMatchesExecution(sender, job, requireDocumentId = true) {
+function isPostPublishMarketplacePath(pathname) {
+  const normalized = String(pathname || '').replace(/\/+$/, '')
+  return (
+    /^\/marketplace\/item\/[A-Za-z0-9_-]+(?:\/.*)?$/.test(normalized) ||
+    /^\/marketplace\/you\/(?:selling|dashboard)$/.test(normalized)
+  )
+}
+function senderMatchesExecution(
+  sender,
+  job,
+  requireDocumentId = true,
+  allowPostPublishPath = false,
+) {
   if (sender.tab?.id !== job?.tabId || sender.frameId !== 0) return false
   try {
     const url = new URL(sender.url || '')
     const expectedPath = String(job.document || '').replace(/\/+$/, '')
+    const actualPath = url.pathname.replace(/\/+$/, '')
+    const pathMatches =
+      actualPath === expectedPath ||
+      (allowPostPublishPath && isPostPublishMarketplacePath(actualPath))
     return (
       ['facebook.com', 'www.facebook.com'].includes(url.hostname) &&
       url.protocol === 'https:' &&
-      url.pathname.replace(/\/+$/, '') === expectedPath &&
+      pathMatches &&
       (!requireDocumentId || (Boolean(job.documentId) && sender.documentId === job.documentId))
     )
   } catch {
@@ -2349,8 +2365,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         })
         return
       }
+      const allowPostPublishPath =
+        message.type === 'AUTOFLOW_FILL_RESULT' &&
+        Boolean(message.report?.published || message.report?.publishAttempted)
       if (
-        !senderMatchesExecution(_sender, pendingJob) ||
+        !senderMatchesExecution(_sender, pendingJob, true, allowPostPublishPath) ||
         message.document !== pendingJob.document
       ) {
         sendResponse({ ok: false, error: 'O resultado veio de outra aba ou documento.' })
