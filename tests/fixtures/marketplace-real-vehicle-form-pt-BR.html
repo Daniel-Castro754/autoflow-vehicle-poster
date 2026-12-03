@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <title>Marketplace — Fixture real de campos de veículo (02/12/2026)</title>
+  </head>
+  <body>
+    <div role="banner" aria-label="Facebook">
+      <input
+        type="search"
+        role="combobox"
+        aria-label="Pesquisar no Facebook"
+        placeholder="Pesquisar no Facebook"
+      />
+    </div>
+    <main role="main" aria-label="Formulário de veículo do Marketplace">
+      <h1>Veículo à venda</h1>
+      <section aria-label="Upload de fotos">
+        <div>Fotos · <span id="real-photo-counter">0</span>/20</div>
+        <label>
+          Upload de fotos
+          <input type="file" accept="image/*" multiple />
+        </label>
+      </section>
+      <form id="real-vehicle-form" novalidate>
+        <label
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="lb-type"
+        >
+          <span>Tipo de veículo</span>
+        </label>
+        <div id="lb-type" role="listbox" hidden>
+          <div role="option" aria-selected="false">Carro/picape</div>
+          <div role="option" aria-selected="false">Motocicleta</div>
+        </div>
+
+        <label
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="lb-year"
+        >
+          <span>Ano</span>
+        </label>
+        <div id="lb-year" role="listbox" hidden>
+          <div role="option" aria-selected="false">2024</div>
+          <div role="option" aria-selected="false">2023</div>
+        </div>
+
+        <!-- Fabricante vazio continua apresentando o próprio rótulo -->
+        <label
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="lb-make"
+        >
+          <span>Fabricante</span>
+        </label>
+        <div id="lb-make" role="listbox" hidden>
+          <div role="option" aria-selected="false">Toyota</div>
+          <div role="option" aria-selected="false">Honda</div>
+        </div>
+
+        <label>
+          <span>Modelo</span>
+          <input type="text" autocomplete="off" />
+        </label>
+
+        <label>
+          <span>Quilometragem</span>
+          <input type="text" autocomplete="off" />
+        </label>
+
+        <label>
+          <span>Preço</span>
+          <input type="text" autocomplete="off" />
+        </label>
+
+        <label
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="lb-condition"
+        >
+          <span>Condição do veículo</span>
+        </label>
+        <div id="lb-condition" role="listbox" hidden>
+          <div role="option" aria-selected="false">Excelente</div>
+          <div role="option" aria-selected="false">Bom</div>
+        </div>
+
+        <!-- Combustível real apresenta dois itens idênticos com o rótulo Gasolina -->
+        <label
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="lb-fuel"
+        >
+          <span>Combustível</span>
+        </label>
+        <div id="lb-fuel" role="listbox" hidden>
+          <div role="option" aria-selected="false">Gasolina</div>
+          <div role="option" aria-selected="false">Gasolina</div>
+          <div role="option" aria-selected="false">Flex</div>
+          <div role="option" aria-selected="false">Diesel</div>
+        </div>
+
+        <!-- Câmbio real apresenta Transmissão manual e Transmissão automática -->
+        <label
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="lb-transmission"
+        >
+          <span>Câmbio</span>
+        </label>
+        <div id="lb-transmission" role="listbox" hidden>
+          <div role="option" aria-selected="false">Transmissão manual</div>
+          <div role="option" aria-selected="false">Transmissão automática</div>
+        </div>
+
+        <label
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="lb-body"
+        >
+          <span>Estilo da carroceria</span>
+        </label>
+        <div id="lb-body" role="listbox" hidden>
+          <div role="option" aria-selected="false">Sedã</div>
+          <div role="option" aria-selected="false">SUV</div>
+        </div>
+
+        <label>
+          <span>Descrição</span>
+          <textarea></textarea>
+        </label>
+
+        <div class="location-wrapper">
+          <input
+            type="text"
+            role="combobox"
+            aria-label="Localização"
+            aria-autocomplete="list"
+            autocomplete="off"
+            aria-expanded="false"
+            aria-controls="lb-location-dyn"
+            aria-describedby="desc-location-dyn"
+          />
+          <span id="desc-location-dyn"></span>
+          <ul id="lb-location-dyn" role="listbox" aria-busy="false" hidden></ul>
+        </div>
+
+        <div role="button" aria-label="Avançar" aria-disabled="true" tabindex="-1">Avançar</div>
+      </form>
+    </main>
+  </body>
+</html>
