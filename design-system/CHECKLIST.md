@@ -4,18 +4,20 @@ Toda alteração de interface no AutoFlow deve satisfazer integralmente os itens
 
 ## Tokens e identidade visual
 
-- [ ] Todos os tokens foram editados apenas em `design-system/tokens.json` e sincronizados via `npm run tokens:build`.
-- [ ] `npm run tokens:check` e `npm run test:design-tokens` passaram sem erros.
+- [ ] Todos os tokens e temas foram editados apenas em `design-system/tokens.json` e sincronizados via `npm run tokens:build`.
+- [ ] `npm run tokens:check`, `npm run test:design-tokens` e `npm run test:themes` passaram sem erros.
 - [ ] Nenhum novo hex hardcoded substitui tokens semânticos `--af-*`.
 - [ ] Nenhum gradiente decorativo, animação excessiva ou card aninhado desnecessário foi introduzido.
 - [ ] Tipografia `Inter` com fallback e `tabular-nums` aplicados em métricas e tabelas.
 
-## Tema claro, tema escuro e contraste WCAG AA
+## Sistema multi-tema (10 paletas), modo claro e contraste WCAG AA
 
-- [ ] Tema escuro segue exatamente `#0B1117`, `#121C24`, `#1A2832`, `#293740`, `#10C98B`, `#3B82F6`, `#F5B942` e `#EF626C`.
-- [ ] Tema claro mantém paridade completa de legibilidade e hierarquia.
+- [ ] AutoFlow Original segue exatamente `#0B1117`, `#121C24`, `#1A2832`, `#293740`, `#10C98B`, `#3B82F6`, `#F5B942`, `#EF626C`, `#F1F5F9` e `#A5B6C5`.
+- [ ] Todas as 10 paletas oficiais + modo claro mantêm paridade completa em login, sidebar, cabeçalho, tabelas, formulários, modais, drawers e toasts.
+- [ ] Temas vibrantes (`ruby-racing`, `orange-ignite`, `hot-pink`) mantêm verde inequívoco para estados de sucesso, separado da cor primária.
 - [ ] Nenhuma pílula/badge clara ou caixa branca vaza sobre superfícies escuras.
-- [ ] Todos os pares de texto/badge atingem contraste `>= 4.5:1` (WCAG AA).
+- [ ] Todos os pares de texto, botões primários, badges, sidebar e tooltips atingem contraste `>= 4.5:1` (WCAG AA) nos 10 temas.
+- [ ] Persistência em `localStorage`, zero-FOUC na inicialização, `Restaurar padrão` e fallback seguro de preferência inválida validados.
 
 ## Layout, navegação e responsividade
 

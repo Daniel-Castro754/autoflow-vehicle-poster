@@ -231,11 +231,13 @@ export function CampaignsCenterView({
   canManage,
   notify,
   onNavigate,
+  embedded = false,
 }: {
   api: ApiFn
   canManage: boolean
   notify: (message: string, tone?: ToastTone) => void
   onNavigate?: (page: string) => void
+  embedded?: boolean
 }) {
   const [data, setData] = useState<CampaignsOverviewPayload | null>(null)
   const [selectedCampaign, setSelectedCampaign] = useState<CampaignDetail | null>(null)
@@ -459,12 +461,19 @@ export function CampaignsCenterView({
   const active = selectedCampaign
 
   return (
-    <section className="content campaigns-page">
-      <PageHeader
-        kicker="MOTOR DE DISTRIBUIÇÃO INTELIGENTE"
-        title="Central de Campanhas"
-        subtitle="Disparo imediato multi-perfil, ranking configurável de grupos, distribuição sem colisão e rotação coordenada."
-        actions={
+    <section
+      className={embedded ? 'campaigns-page campaigns-page--embedded' : 'content campaigns-page'}
+      aria-label="Central de Campanhas"
+    >
+      {embedded ? (
+        <div className="camp-embedded-head">
+          <div>
+            <h2>Central de Campanhas</h2>
+            <p>
+              Disparo imediato multi-perfil, ranking de grupos, distribuição sem colisão e rotação
+              coordenada.
+            </p>
+          </div>
           <div className="camp-header-actions">
             <button
               type="button"
@@ -493,8 +502,44 @@ export function CampaignsCenterView({
               </button>
             )}
           </div>
-        }
-      />
+        </div>
+      ) : (
+        <PageHeader
+          kicker="MOTOR DE DISTRIBUIÇÃO INTELIGENTE"
+          title="Central de Campanhas"
+          subtitle="Disparo imediato multi-perfil, ranking configurável de grupos, distribuição sem colisão e rotação coordenada."
+          actions={
+            <div className="camp-header-actions">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => void loadOverview(undefined, selectedCampaign?.id)}
+                disabled={loading}
+              >
+                <RefreshCw size={15} />
+                Atualizar
+              </button>
+              {canManage && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => void handleReconcile()}
+                  disabled={reconciling}
+                >
+                  <ShieldCheck size={15} />
+                  Reconciliar reservas
+                </button>
+              )}
+              {canManage && (
+                <button type="button" className="primary" onClick={() => setLaunchOpen(true)}>
+                  <Rocket size={15} />
+                  Publicar veículos disponíveis agora
+                </button>
+              )}
+            </div>
+          }
+        />
+      )}
 
       <div className="camp-disclaimer" role="note">
         <Info size={15} />

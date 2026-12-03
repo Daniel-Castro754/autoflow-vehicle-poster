@@ -11,12 +11,13 @@ design-system/tokens.json
         │
         ▼  npm run tokens:build (scripts/generate-tokens.mjs)
         ├── src/tokens.generated.css      (folha canônica completa)
+        ├── src/ui/themes.css             (10 paletas oficiais [data-theme] + autoflow-light + seletor)
         ├── src/design-system.css         (bloco @generated-tokens sincronizado)
         └── src/ui/primitives.css         (bloco @generated-tokens de badges sincronizado)
 ```
 
-- **Validação automática:** `npm run tokens:check` e `npm run test:design-tokens` falham caso haja divergência entre `tokens.json` e qualquer arquivo CSS gerado, ou se algum par de cores violar WCAG AA (`>= 4.5:1`).
-- **Proibição de deriva:** Nenhum componente ou stylesheet de página deve introduzir cores hexadecimais hardcoded para superfícies, bordas, texto ou status quando já existir token `--af-*`.
+- **Validação automática:** `npm run tokens:check`, `npm run test:design-tokens` e `npm run test:themes` falham caso haja divergência entre `tokens.json` e qualquer arquivo CSS gerado, ou se algum par de cores em qualquer um dos 10 temas violar WCAG AA (`>= 4.5:1`).
+- **Proibição de deriva:** Nenhum componente ou stylesheet de página deve introduzir cores hexadecimais hardcoded para superfícies, bordas, texto ou status quando já existir token `--af-*`. Consulte [`design-system/THEMES.md`](THEMES.md) antes de criar ou estender qualquer tema.
 
 ## 2. Arquitetura da cascata CSS
 
@@ -30,6 +31,7 @@ O projeto utiliza React 19, TypeScript, Vite 8, `lucide-react` e CSS semântico 
 6. `src/final-polish.css` — acessibilidade de modais/drawers, responsividade e impressão.
 7. Folhas específicas de módulos (`zip-import.css`, `central-autonomy.css`).
 8. Camada de primitivos e refinamento (`src/ui/primitives.css`, `operations.css`, `automation.css`, `management.css`, `complementary.css`, `groups-intelligence.css`, `campaigns.css`).
+9. `src/ui/themes.css` — paletas oficiais `[data-theme="<id>"]`, tokens complementares e ponte semântica multi-tema (importada por último para garantir consistência integral em todas as telas).
 
 > **Regra crítica de escopo:** Regras de cabeçalho global devem ser sempre qualificadas como `.app-shell > main > header`, nunca como `header` global, evitando vazamento para `<header>` internos de páginas ou painéis.
 

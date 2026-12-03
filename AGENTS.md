@@ -8,20 +8,21 @@ Antes de criar, refatorar ou estilizar qualquer página, componente, modal, pain
 
 1. [`DESIGN.md`](DESIGN.md) — Identidade visual oficial, paleta, tipografia, densidade e restrições.
 2. [`design-system/MASTER.md`](design-system/MASTER.md) — Arquitetura de tokens, fonte única de verdade e cascata CSS.
-3. [`design-system/tokens.json`](design-system/tokens.json) — Fonte única de verdade para cores, tipografia, espaçamentos, raios e dimensões.
-4. [`design-system/COMPONENTS.md`](design-system/COMPONENTS.md) — Primitivos oficiais em `src/ui/index.tsx` e regras de reuso.
-5. [`design-system/LAYOUT.md`](design-system/LAYOUT.md) — Shell global, menu lateral recolhível, cabeçalho, navegação e breakpoints.
-6. [`design-system/UX-RULES.md`](design-system/UX-RULES.md) — Acessibilidade WCAG AA, estados honestos, atalhos e densidade.
-7. [`design-system/CHECKLIST.md`](design-system/CHECKLIST.md) — Checklist obrigatório antes de abrir qualquer PR de UI.
-8. O guia específico da página em [`design-system/pages/`](design-system/pages/).
+3. [`design-system/tokens.json`](design-system/tokens.json) — Fonte única de verdade para cores, tipografia, espaçamentos, raios, dimensões e as 10 paletas oficiais.
+4. [`design-system/THEMES.md`](design-system/THEMES.md) — Sistema multi-tema (10 paletas oficiais + modo claro), tokens complementares, persistência e contraste WCAG AA.
+5. [`design-system/COMPONENTS.md`](design-system/COMPONENTS.md) — Primitivos oficiais em `src/ui/index.tsx` e regras de reuso.
+6. [`design-system/LAYOUT.md`](design-system/LAYOUT.md) — Shell global, menu lateral recolhível, cabeçalho, navegação e breakpoints.
+7. [`design-system/UX-RULES.md`](design-system/UX-RULES.md) — Acessibilidade WCAG AA, estados honestos, atalhos e densidade.
+8. [`design-system/CHECKLIST.md`](design-system/CHECKLIST.md) — Checklist obrigatório antes de abrir qualquer PR de UI.
+9. O guia específico da página em [`design-system/pages/`](design-system/pages/).
 
 ## 2. Regras inegociáveis de Design System
 
-- **Fonte única de verdade:** Nunca duplique tokens visuais manualmente em CSS ou documentação. Altere apenas `design-system/tokens.json` e execute `npm run tokens:build`. O check `npm run tokens:check` (e `npm run test:design-tokens`) valida sincronização automática no CI.
-- **Zero sistemas concorrentes:** Reutilize e evolua `src/ui/index.tsx` e os estilos semânticos existentes (`src/tokens.generated.css`, `src/design-system.css`, `src/ui/primitives.css`). Não introduza Tailwind CSS, Material UI, Ant Design, Chakra UI ou bibliotecas de componentes concorrentes.
+- **Fonte única de verdade:** Nunca duplique tokens visuais manualmente em CSS ou documentação. Altere apenas `design-system/tokens.json` e execute `npm run tokens:build`. Os checks `npm run tokens:check`, `npm run test:design-tokens` e `npm run test:themes` validam sincronização e contraste automaticamente.
+- **Zero sistemas concorrentes:** Reutilize e evolua `src/ui/index.tsx`, `src/ui/themes.ts`, `src/ui/theme-provider.tsx` e os estilos semânticos existentes (`src/tokens.generated.css`, `src/ui/themes.css`, `src/design-system.css`, `src/ui/primitives.css`). Não introduza Tailwind CSS, Material UI, Ant Design, Chakra UI ou bibliotecas de componentes concorrentes.
 - **Estética sóbria:** Proibido usar gradientes decorativos, animações excessivas, cards aninhados desnecessários ou indicadores duplicados.
-- **Tema claro e escuro obrigatórios:** Todo novo componente ou ajuste visual deve manter paridade completa entre tema escuro (`#0B1117` / `#121C24` / `#1A2832`) e tema claro (`#F6F8FA` / `#FFFFFF`), sem badges ou superfícies claras vazando no tema escuro.
-- **Contraste WCAG AA:** Todo par texto/fundo deve atingir no mínimo `4.5:1` (texto normal) e `3:1` (componentes/bordas de foco).
+- **Compatibilidade obrigatória com os 10 temas oficiais e modo claro:** Nunca utilize cores hexadecimais hardcoded em componentes, páginas, modais, drawers, tabelas ou formulários. Consuma sempre tokens semânticos `--af-*` (`--af-bg`, `--af-surface`, `--af-surface-raised`, `--af-border`, `--af-text`, `--af-muted`, `--af-primary`, `--af-ok-*`, `--af-info-*`, `--af-warn-*`, `--af-danger-*`, etc.) para que qualquer nova tela funcione perfeitamente em todos os 10 temas oficiais (`autoflow-original`, `tokyo-night`, `nord`, `dracula`, `catppuccin-mocha`, `gruvbox-dark`, `rose-pine-dawn`, `ruby-racing`, `orange-ignite`, `hot-pink`) e no modo claro auxiliar.
+- **Contraste WCAG AA:** Todo par texto/fundo, botão, badge, sidebar e tooltip deve atingir no mínimo `4.5:1` (texto normal) e `3:1` (componentes/bordas de foco) em todos os temas.
 
 ## 3. Preservação operacional rigorosa
 

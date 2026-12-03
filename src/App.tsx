@@ -23,7 +23,7 @@ import {
   PanelLeftOpen,
   Plus,
   Pencil,
-  Rocket,
+  Search,
   Send,
   Settings,
   ShieldCheck,
@@ -44,6 +44,17 @@ import {
   type ToastTone,
 } from './api-client'
 import { formatSyncClock } from './ui/format'
+import { CommandPalette } from './ui/CommandPalette'
+import { useTheme } from './ui/theme-context'
+import {
+  NAV_GROUPS,
+  canAccessPage,
+  groupTitleForPage,
+  resolveNavigationTarget,
+  type CanonicalPage,
+  type PublicationsTab,
+  type SettingsArea,
+} from './navigation'
 import { OverviewView, PublicationsView, ReportsView, SettingsView } from './Views'
 import { calculateTeamSummary } from './management-metrics'
 import { DrawerFocusGuard } from './DrawerFocusGuard'
@@ -52,7 +63,6 @@ import { AiCenterView } from './AiCenterView'
 import { ReadinessDashboard } from './ReadinessDashboard'
 import { ProfileCapacityEditor } from './ProfileCapacityEditor'
 import { GroupsIntelligenceView } from './GroupsIntelligenceView'
-import { CampaignsCenterView } from './CampaignsCenterView'
 
 type Vehicle = VehicleRecord & { updated?: string }
 type TeamUser = {
@@ -167,43 +177,22 @@ const apiClient = createResilientRequestClient({
   maxBackoffMs: 1500,
 })
 const request = apiClient.request
-const navGroups = [
-  {
-    id: 'operation',
-    title: 'Operação',
-    items: [
-      ['Visão geral', LayoutDashboard],
-      ['Veículos', Car],
-      ['Publicações', Send],
-      ['Central de Campanhas', Rocket],
-      ['Central de Grupos', Layers],
-    ] as const,
-  },
-  {
-    id: 'automation',
-    title: 'Automação',
-    items: [
-      ['Central de IA', Bot],
-      ['Saúde e autonomia', ShieldCheck],
-    ] as const,
-  },
-  {
-    id: 'management',
-    title: 'Gestão',
-    items: [
-      ['Equipe e contas', Users],
-      ['Relatórios', BarChart3],
-      ['Configurações', Settings],
-    ] as const,
-  },
-] as const
-
-function groupTitleForPage(page: string): string {
-  for (const group of navGroups) {
-    if (group.items.some(([label]) => label === page)) return group.title
-  }
-  return 'Operação'
+const NAV_ICONS: Record<CanonicalPage, typeof Car> = {
+  'Visão geral': LayoutDashboard,
+  Veículos: Car,
+  Publicações: Send,
+  Grupos: Layers,
+  'Central de automação': Bot,
+  'Saúde do sistema': ShieldCheck,
+  Relatórios: BarChart3,
+  Configurações: Settings,
 }
+
+const navGroups = NAV_GROUPS.map((group) => ({
+  id: group.id,
+  title: group.title,
+  items: group.items.map((item) => [item.label, NAV_ICONS[item.label]] as const),
+}))
 
 function storedStringList(key: string) {
   try {
@@ -218,16 +207,25 @@ export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem('autoflow_token') || '')
   const [authError, setAuthError] = useState('')
   const [loading, setLoading] = useState(Boolean(token))
-  const [active, setActive] = useState('Veículos')
+  const [active, setActive] = useState<CanonicalPage>('Veículos')
+  const [publicationsTabRequest, setPublicationsTabRequest] = useState<{
+    tab: PublicationsTab
+    nonce: number
+  }>({ tab: 'central', nonce: 0 })
+  const [activePublicationsTab, setActivePublicationsTab] = useState<PublicationsTab>('central')
+  const [settingsAreaRequest, setSettingsAreaRequest] = useState<{
+    area: SettingsArea
+    nonce: number
+  }>({ area: 'general', nonce: 0 })
+  const [activeSettingsArea, setActiveSettingsArea] = useState<SettingsArea>('general')
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
   const [inventoryVersion, setInventoryVersion] = useState(0)
   const [vehicles, setVehicles] = useState<Vehicle[]>(token ? [] : seed)
   const [operationalStats, setOperationalStats] = useState<OperationalStats | null>(null)
   const [toast, setToast] = useState<{ message: string; tone: ToastTone } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
   const [organizationName, setOrganizationName] = useState('AutoPrime Veículos')
-  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
-    localStorage.getItem('autoflow_theme') === 'dark' ? 'dark' : 'light',
-  )
+  const { themeId, mode: theme, setMode: changeTheme, setThemeId, resetTheme } = useTheme()
   const [notificationsOpen, setNotificationsOpen] = useState(false)
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
@@ -344,6 +342,43 @@ export default function App() {
   const [team, setTeam] = useState<TeamUser[]>([])
   const [accounts, setAccounts] = useState<SocialAccount[]>([])
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
+
+  const navigate = useCallback(
+    (destination: string) => {
+      const target = resolveNavigationTarget(destination, currentUser?.role)
+      setActive(target.page)
+      if (target.publicationsTab) {
+        setActivePublicationsTab(target.publicationsTab)
+        setPublicationsTabRequest((prev) => ({
+          tab: target.publicationsTab!,
+          nonce: prev.nonce + 1,
+        }))
+      }
+      if (target.settingsArea) {
+        setActiveSettingsArea(target.settingsArea)
+        setSettingsAreaRequest((prev) => ({
+          area: target.settingsArea!,
+          nonce: prev.nonce + 1,
+        }))
+      }
+      setMobileMenuOpen(false)
+      setAccountMenuOpen(false)
+    },
+    [currentUser?.role],
+  )
+
+  useEffect(() => {
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setNotificationsOpen(false)
+        setAccountMenuOpen(false)
+        setCommandPaletteOpen((open) => !open)
+      }
+    }
+    window.addEventListener('keydown', onGlobalKeyDown)
+    return () => window.removeEventListener('keydown', onGlobalKeyDown)
+  }, [])
 
   const clearSession = useCallback((message = '') => {
     localStorage.removeItem('autoflow_token')
@@ -526,11 +561,6 @@ export default function App() {
       controller.abort()
     }
   }, [token, clearSession, markApiHealth, markApiHealthy, notify])
-
-  function changeTheme(next: 'light' | 'dark') {
-    setTheme(next)
-    localStorage.setItem('autoflow_theme', next)
-  }
 
   function toggleSidebarCollapsed() {
     setSidebarCollapsed((prev) => {
@@ -878,8 +908,7 @@ export default function App() {
           data-tooltip={organizationName}
           aria-label={`Empresa: ${organizationName}`}
           onClick={() => {
-            setActive('Configurações')
-            setMobileMenuOpen(false)
+            navigate('Configurações')
           }}
         >
           <span className="workspace-logo">
@@ -897,9 +926,7 @@ export default function App() {
         </button>
         <nav aria-label="Páginas principais">
           {navGroups.map((group) => {
-            const items = group.items.filter(
-              ([label]) => label !== 'Saúde e autonomia' || currentUser?.role === 'admin',
-            )
+            const items = group.items.filter(([label]) => canAccessPage(label, currentUser?.role))
             if (!items.length) return null
             return (
               <div className="nav-group" key={group.id}>
@@ -914,9 +941,7 @@ export default function App() {
                     title={sidebarCollapsed ? label : undefined}
                     data-tooltip={label}
                     onClick={() => {
-                      setActive(label)
-                      setMobileMenuOpen(false)
-                      setAccountMenuOpen(false)
+                      navigate(label)
                     }}
                   >
                     <Icon size={17} aria-hidden="true" />
@@ -982,8 +1007,35 @@ export default function App() {
             <span className="crumb-group">{activeGroup}</span>
             <b className="crumb-group-sep">/</b>
             <strong title={active}>{active}</strong>
+            {active === 'Publicações' && activePublicationsTab === 'campaigns' && (
+              <>
+                <b className="crumb-group-sep">/</b>
+                <span className="crumb-sub">Campanhas</span>
+              </>
+            )}
+            {active === 'Configurações' && activeSettingsArea === 'team' && (
+              <>
+                <b className="crumb-group-sep">/</b>
+                <span className="crumb-sub">Equipe e contas</span>
+              </>
+            )}
           </div>
           <div className="header-actions">
+            <button
+              type="button"
+              className="af-cmd-trigger"
+              onClick={() => {
+                setNotificationsOpen(false)
+                setAccountMenuOpen(false)
+                setCommandPaletteOpen(true)
+              }}
+              aria-label="Abrir menu rápido de navegação"
+              title="Navegação rápida (Ctrl+K)"
+            >
+              <Search size={14} aria-hidden="true" />
+              <span className="af-cmd-trigger__label">Ir para…</span>
+              <kbd>Ctrl K</kbd>
+            </button>
             <span
               className={`sync-pill sync-pill--${apiStatus}`}
               role="status"
@@ -1034,7 +1086,7 @@ export default function App() {
                   onDismissAll={dismissAllNotifications}
                   onNavigate={(id, page) => {
                     markNotificationRead(id)
-                    setActive(page)
+                    navigate(page)
                     setNotificationsOpen(false)
                   }}
                 />
@@ -1077,8 +1129,17 @@ export default function App() {
                     type="button"
                     role="menuitem"
                     onClick={() => {
-                      setActive('Configurações')
-                      setAccountMenuOpen(false)
+                      navigate('Equipe e contas')
+                    }}
+                  >
+                    <Users size={15} aria-hidden="true" />
+                    Equipe e contas
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      navigate('Configurações')
                     }}
                   >
                     <Settings size={15} aria-hidden="true" />
@@ -1105,55 +1166,36 @@ export default function App() {
           <OverviewView
             api={api}
             vehicles={vehicles}
-            navigate={setActive}
+            navigate={navigate}
             canManage={currentUser?.role === 'admin'}
             notify={notify}
           />
-        ) : active === 'Central de IA' ? (
+        ) : active === 'Central de automação' ? (
           <AiCenterView
             api={api}
             vehicles={vehicles}
             reloadVehicles={loadVehicles}
-            navigate={setActive}
+            navigate={navigate}
           />
-        ) : active === 'Saúde e autonomia' && currentUser?.role === 'admin' ? (
-          <ReadinessDashboard api={api} navigate={setActive} />
+        ) : active === 'Saúde do sistema' && currentUser?.role === 'admin' ? (
+          <ReadinessDashboard api={api} navigate={navigate} />
         ) : active === 'Publicações' ? (
           <PublicationsView
             api={api}
             reload={loadVehicles}
             canManage={currentUser?.role === 'admin'}
             notify={notify}
-            navigate={setActive}
+            navigate={navigate}
+            requestedTab={publicationsTabRequest}
+            onTabChange={setActivePublicationsTab}
           />
-        ) : active === 'Central de Campanhas' ? (
-          <CampaignsCenterView
-            api={api}
-            canManage={currentUser?.role === 'admin'}
-            notify={notify}
-            onNavigate={setActive}
-          />
-        ) : active === 'Equipe e contas' ? (
-          <TeamView
-            api={api}
-            team={team}
-            accounts={accounts}
-            canManage={currentUser?.role === 'admin'}
-            onToggleUser={toggleUser}
-            onAddUser={addUser}
-            onAddAccount={addAccount}
-            onRefreshProfiles={loadTeam}
-            onUpdateAccount={updateAccount}
-            onDeleteAccount={deleteAccount}
-            onSetAccountAutomation={setAccountAutomation}
-          />
-        ) : active === 'Central de Grupos' ? (
+        ) : active === 'Grupos' ? (
           <GroupsIntelligenceView
             api={api}
             token={token}
             canManage={currentUser?.role === 'admin'}
             notify={notify}
-            onOpenSettings={() => setActive('Configurações')}
+            onOpenSettings={() => navigate('Configurações')}
           />
         ) : active === 'Relatórios' ? (
           <ReportsView api={api} vehicles={vehicles} />
@@ -1163,6 +1205,27 @@ export default function App() {
             onSaved={loadOrganizationName}
             theme={theme}
             onThemeChange={changeTheme}
+            activeThemeId={themeId}
+            onSelectTheme={setThemeId}
+            onResetTheme={resetTheme}
+            requestedArea={settingsAreaRequest}
+            onAreaChange={setActiveSettingsArea}
+            teamArea={
+              <TeamView
+                api={api}
+                team={team}
+                accounts={accounts}
+                canManage={currentUser?.role === 'admin'}
+                onToggleUser={toggleUser}
+                onAddUser={addUser}
+                onAddAccount={addAccount}
+                onRefreshProfiles={loadTeam}
+                onUpdateAccount={updateAccount}
+                onDeleteAccount={deleteAccount}
+                onSetAccountAutomation={setAccountAutomation}
+                embedded
+              />
+            }
           />
         ) : (
           <VehiclesView
@@ -1176,6 +1239,16 @@ export default function App() {
           />
         )}
       </main>
+      <CommandPalette
+        open={commandPaletteOpen}
+        role={currentUser?.role}
+        theme={theme}
+        sidebarCollapsed={sidebarCollapsed}
+        onClose={() => setCommandPaletteOpen(false)}
+        onNavigate={navigate}
+        onToggleTheme={() => changeTheme(theme === 'light' ? 'dark' : 'light')}
+        onToggleSidebar={toggleSidebarCollapsed}
+      />
       {toast && (
         <div className={`toast toast--${toast.tone}`} data-tone={toast.tone}>
           {toast.tone === 'error' ? (
@@ -1323,6 +1396,7 @@ function TeamView({
   onUpdateAccount,
   onDeleteAccount,
   onSetAccountAutomation,
+  embedded = false,
 }: {
   api: <T = Record<string, unknown>>(path: string, options?: RequestInit) => Promise<T>
   team: TeamUser[]
@@ -1335,6 +1409,7 @@ function TeamView({
   onUpdateAccount: (e: React.FormEvent<HTMLFormElement>, account: SocialAccount) => Promise<boolean>
   onDeleteAccount: (account: SocialAccount) => Promise<void>
   onSetAccountAutomation: (account: SocialAccount, paused: boolean) => Promise<void>
+  embedded?: boolean
 }) {
   const [modal, setModal] = useState<'user' | 'account' | 'editAccount' | null>(null)
   const [editingAccount, setEditingAccount] = useState<SocialAccount | null>(null)
@@ -1349,11 +1424,14 @@ function TeamView({
   }, [onRefreshProfiles])
   const { activeMembers, pausedProfiles, unassignedProfiles } = calculateTeamSummary(team, accounts)
   return (
-    <section className="content team-page">
+    <section
+      className={embedded ? 'team-page team-page--embedded' : 'content team-page'}
+      aria-label="Equipe e contas"
+    >
       <div className="title-row">
         <div>
-          <span className="page-kicker">ACESSOS E PERFIS LOCAIS</span>
-          <h1>Equipe e contas</h1>
+          {!embedded && <span className="page-kicker">ACESSOS E PERFIS LOCAIS</span>}
+          {embedded ? <h2>Equipe e contas</h2> : <h1>Equipe e contas</h1>}
           <p>Gerencie pessoas, atribuições e perfis Brave sem compartilhar credenciais pessoais.</p>
         </div>
         {canManage && (

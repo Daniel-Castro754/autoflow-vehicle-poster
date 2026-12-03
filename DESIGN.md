@@ -33,6 +33,17 @@ Identidade visual permanente, compacta, profissional e orientada à operação d
 - **Primária:** `#0B875B` com texto `#FFFFFF` (`4.53:1`, hover `#086F4A` `6.21:1`)
 - **Semântica:** Informação `#2563EB`, Atenção `#B47209`, Erro `#C93842`
 
+### Sistema de 10 temas oficiais (detalhes em [`design-system/THEMES.md`](design-system/THEMES.md))
+
+Mantendo **AutoFlow Original** como identidade padrão, o usuário pode selecionar instantaneamente em **Configurações → Aparência** entre 10 paletas oficiais organizadas em 4 categorias:
+
+- **Clássico:** AutoFlow Original (`autoflow-original`, padrão)
+- **Tecnológicos e corporativos:** Tokyo Night (`tokyo-night`), Nord (`nord`), Dracula (`dracula`), Catppuccin Mocha (`catppuccin-mocha`)
+- **Quentes e vibrantes:** Gruvbox Dark (`gruvbox-dark`), Ruby Racing (`ruby-racing`), Orange Ignite (`orange-ignite`), Hot Pink (`hot-pink`)
+- **Claros:** Rosé Pine Dawn (`rose-pine-dawn`) + modo claro rápido auxiliar (`autoflow-light`)
+
+Todas as paletas compartilham o mesmo conjunto de tokens semânticos (`--af-*`), preservam verde inequívoco para estados de sucesso nos temas vibrantes e passam em verificação automática WCAG AA (`>= 4.5:1`).
+
 ## Tipografia e métricas de interface
 
 - **Fonte principal:** `Inter` com fallback nativo `-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif`.
@@ -55,6 +66,7 @@ Identidade visual permanente, compacta, profissional e orientada à operação d
 ## Mapa da documentação
 
 - [`design-system/MASTER.md`](design-system/MASTER.md) — Arquitetura, pipeline de tokens e governança.
+- [`design-system/THEMES.md`](design-system/THEMES.md) — Catálogo oficial de 10 temas, tokens complementares e persistência.
 - [`design-system/tokens.json`](design-system/tokens.json) — Fonte única de verdade.
 - [`design-system/COMPONENTS.md`](design-system/COMPONENTS.md) — Catálogo de componentes e estados.
 - [`design-system/LAYOUT.md`](design-system/LAYOUT.md) — Shell, navegação e responsividade.

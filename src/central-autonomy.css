@@ -3,39 +3,39 @@
 .readiness-dashboard {
   display: grid;
   gap: 12px;
-  --sa-ok-bg: #e7f6f0;
-  --sa-ok-border: #b6e0d1;
-  --sa-ok-fg: #115e46;
-  --sa-active-bg: #e8f3fb;
-  --sa-active-border: #b6d6ee;
-  --sa-active-fg: #134d7a;
-  --sa-warn-bg: #fdf4e3;
-  --sa-warn-border: #e6cb99;
-  --sa-warn-fg: #7a4b0c;
-  --sa-danger-bg: #fdecec;
-  --sa-danger-border: #ebb8bc;
-  --sa-danger-fg: #8c232a;
-  --sa-neutral-bg: var(--readiness-surface-muted);
-  --sa-neutral-border: var(--readiness-border);
-  --sa-neutral-fg: var(--readiness-description);
+  --sa-ok-bg: #e6f7f0;
+  --sa-ok-border: #a7e3cb;
+  --sa-ok-fg: #0a5c40;
+  --sa-active-bg: #ebf3fe;
+  --sa-active-border: #b5d1fa;
+  --sa-active-fg: #154b8a;
+  --sa-warn-bg: #fef5e4;
+  --sa-warn-border: #f0cf92;
+  --sa-warn-fg: #7a4b08;
+  --sa-danger-bg: #fdecee;
+  --sa-danger-border: #f2b8be;
+  --sa-danger-fg: #9e1f2a;
+  --sa-neutral-bg: var(--af-surface-muted);
+  --sa-neutral-border: var(--af-border);
+  --sa-neutral-fg: var(--af-muted);
 }
 
 .theme-dark .readiness-dashboard {
-  --sa-ok-bg: #143228;
-  --sa-ok-border: #2a634f;
-  --sa-ok-fg: #8ce3c3;
-  --sa-active-bg: #142c3e;
-  --sa-active-border: #2b5a7d;
-  --sa-active-fg: #8fd0fa;
-  --sa-warn-bg: #352915;
-  --sa-warn-border: #6f5425;
-  --sa-warn-fg: #f3c987;
-  --sa-danger-bg: #3a1d20;
-  --sa-danger-border: #78373d;
-  --sa-danger-fg: #ffadb2;
-  --sa-neutral-bg: var(--readiness-surface-muted);
-  --sa-neutral-border: var(--readiness-border);
-  --sa-neutral-fg: var(--readiness-description);
+  --sa-ok-bg: #0d2921;
+  --sa-ok-border: #1d5a47;
+  --sa-ok-fg: #6ee7b7;
+  --sa-active-bg: #11253d;
+  --sa-active-border: #234b7a;
+  --sa-active-fg: #93c5fd;
+  --sa-warn-bg: #2f2410;
+  --sa-warn-border: #664d1e;
+  --sa-warn-fg: #fcd374;
+  --sa-danger-bg: #35171d;
+  --sa-danger-border: #6e2c37;
+  --sa-danger-fg: #fda4af;
+  --sa-neutral-bg: var(--af-surface-raised);
+  --sa-neutral-border: var(--af-border);
+  --sa-neutral-fg: var(--af-muted);
 }
 
 /* 1. Cabeçalho compacto (div dedicado, sem conflito com topbar global) */

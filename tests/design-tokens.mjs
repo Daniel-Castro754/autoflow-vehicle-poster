@@ -106,6 +106,7 @@ const requiredDocs = [
   'AGENTS.md',
   'DESIGN.md',
   'design-system/MASTER.md',
+  'design-system/THEMES.md',
   'design-system/tokens.json',
   'design-system/COMPONENTS.md',
   'design-system/LAYOUT.md',
