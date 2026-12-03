@@ -334,8 +334,11 @@
     'selecionar',
     'selecione uma opcao',
     'escolher',
+    'escolha',
+    'escolha uma opcao',
     'select',
     'select an option',
+    'select option',
     'choose',
     'selecciona',
     'seleccionar',
@@ -344,27 +347,43 @@
     'none',
   ])
 
-  function stripControlLabelPrefix(rawValue, labels = []) {
+  const FALSE_POSITIVE_CODES = {
+    label_only: 1,
+    placeholder_only: 2,
+    still_expanded: 3,
+    embedded_options: 4,
+    hidden_text_only: 5,
+    invalid_control: 6,
+  }
+
+  function classifyStrippedText(rawValue, labels = []) {
     let text = normalize(rawValue).replace(/(?: obrigatorio| required| opcional| optional)+$/, '')
-    if (!text) return ''
+    if (!text) return { value: '', reason: '' }
     const keys = [...new Set((labels || []).map(normalize).filter(Boolean))].sort(
       (a, b) => b.length - a.length,
     )
+    let hadLabelPrefix = false
     let stripped = true
     while (stripped && text) {
       stripped = false
       for (const key of keys) {
-        if (text === key) return ''
+        if (text === key) return { value: '', reason: 'label_only' }
         if (text.startsWith(key + ' ')) {
           text = text.slice(key.length + 1).trim()
+          hadLabelPrefix = true
           stripped = true
           break
         }
       }
     }
     text = text.replace(/(?: obrigatorio| required| opcional| optional)+$/, '').trim()
-    if (!text || UNSELECTED_PLACEHOLDERS.has(text)) return ''
-    return text
+    if (!text) return { value: '', reason: hadLabelPrefix ? 'label_only' : '' }
+    if (UNSELECTED_PLACEHOLDERS.has(text)) return { value: '', reason: 'placeholder_only' }
+    return { value: text, reason: '' }
+  }
+
+  function stripControlLabelPrefix(rawValue, labels = []) {
+    return classifyStrippedText(rawValue, labels).value
   }
 
   function isDirectValueControl(element) {
@@ -396,21 +415,23 @@
       element?.tagName === 'INPUT' ||
       element?.tagName === 'TEXTAREA'
     ) {
-      return element.value !== undefined && element.value !== null && String(element.value) !== ''
-        ? [element.value]
-        : []
+      const val = element.value !== undefined && element.value !== null ? String(element.value) : ''
+      if (!val.trim() || UNSELECTED_PLACEHOLDERS.has(normalize(val))) return []
+      return [val]
     }
+    // Prefer visible innerText over textContent so hidden descendants never create false positives.
+    const visibleText = element.innerText !== undefined ? element.innerText : element.textContent
     const raw = [
       ...new Set(
         [
           element.getAttribute?.('aria-valuetext'),
           element.getAttribute?.('data-value'),
-          element.innerText,
-          element.textContent,
+          visibleText,
         ].filter((v) => v !== undefined && v !== null && String(v).trim() !== ''),
       ),
     ]
-    if (!labels || !labels.length) return raw
+    if (!labels || !labels.length)
+      return raw.filter((item) => !UNSELECTED_PLACEHOLDERS.has(normalize(item)))
     return [...new Set(raw.map((item) => stripControlLabelPrefix(item, labels)).filter(Boolean))]
   }
 
@@ -423,16 +444,125 @@
         invalid: true,
         observedValues: [],
         hasValue: false,
+        falsePositiveReason: '',
+        falsePositiveCode: 0,
+        identity: { found: false, tagName: '', role: '', controlKind: 'missing', direct: false },
+        observed: {
+          values: [],
+          hasValue: false,
+          expanded: false,
+          hasEmbeddedOptions: false,
+          hiddenTextOnly: false,
+        },
+        validity: {
+          disabled: false,
+          invalid: true,
+          valid: false,
+          falsePositiveReason: '',
+          falsePositiveCode: 0,
+        },
         matches: () => false,
       }
     }
+    const tagName = String(element.tagName || '').toUpperCase()
+    const role = String(element.getAttribute?.('role') || '').toLowerCase()
+    const direct = isDirectValueControl(element)
+    const controlKind =
+      tagName === 'SELECT'
+        ? 'select'
+        : tagName === 'TEXTAREA'
+          ? 'textarea'
+          : tagName === 'INPUT'
+            ? role === 'combobox' || Boolean(element.getAttribute?.('aria-autocomplete'))
+              ? 'input_combobox'
+              : 'input'
+            : role === 'combobox' || element.getAttribute?.('aria-haspopup') === 'listbox'
+              ? tagName === 'LABEL'
+                ? 'label_combobox'
+                : 'custom_combobox'
+              : 'other'
     const expanded = element.getAttribute?.('aria-expanded') === 'true'
     const disabled =
       typeof controlDisabled === 'function' ? controlDisabled(element) : Boolean(element.disabled)
-    const invalid = typeof controlInvalid === 'function' ? controlInvalid(element) : false
-    // An open combobox is mid-selection, not a committed valid value.
-    const observedValues =
-      expanded && !isDirectValueControl(element) ? [] : controlValueCandidates(element, labels)
+    const invalid =
+      typeof controlInvalid === 'function'
+        ? controlInvalid(element)
+        : Boolean(
+            element.getAttribute?.('aria-invalid') === 'true' ||
+            element.getAttribute?.('data-invalid') === 'true' ||
+            element.validity?.valid === false,
+          )
+    const embeddedOptionEls =
+      !direct && typeof element.querySelectorAll === 'function'
+        ? [...element.querySelectorAll('[role="option"],[role="listbox"]')].filter((el) =>
+            typeof visible === 'function' ? visible(el) : true,
+          )
+        : !direct &&
+            typeof element.querySelector === 'function' &&
+            element.querySelector('[role="option"],[role="listbox"]')
+          ? [element.querySelector('[role="option"],[role="listbox"]')]
+          : []
+    const hasEmbeddedOptions = embeddedOptionEls.length > 0
+    const ariaValueText = String(element.getAttribute?.('aria-valuetext') || '').trim()
+    const dataValue = String(element.getAttribute?.('data-value') || '').trim()
+    const hiddenTextOnly =
+      !direct &&
+      element.innerText !== undefined &&
+      String(element.innerText).trim() === '' &&
+      !ariaValueText &&
+      !dataValue &&
+      String(element.textContent || '').trim() !== ''
+    // Open comboboxes, embedded option lists, and hidden-only text are never committed values.
+    const blockedObservation = (expanded && !direct) || hasEmbeddedOptions || hiddenTextOnly
+    const observedValues = blockedObservation ? [] : controlValueCandidates(element, labels)
+
+    let placeholderOnly = false
+    let labelOnly = false
+    if (!blockedObservation && !observedValues.length) {
+      if (
+        (typeof HTMLSelectElement === 'function' && element instanceof HTMLSelectElement) ||
+        tagName === 'SELECT'
+      ) {
+        const selected = element.selectedOptions?.[0]
+        if (
+          selected &&
+          (selected.value === '' || UNSELECTED_PLACEHOLDERS.has(normalize(selected.textContent)))
+        )
+          placeholderOnly = true
+      } else if (direct) {
+        const rawInput =
+          element.value !== undefined && element.value !== null ? String(element.value).trim() : ''
+        if (rawInput && UNSELECTED_PLACEHOLDERS.has(normalize(rawInput))) placeholderOnly = true
+      } else {
+        const visibleText =
+          element.innerText !== undefined ? element.innerText : element.textContent
+        const rawSources = [ariaValueText, dataValue, visibleText].filter(
+          (v) => v !== undefined && v !== null && String(v).trim() !== '',
+        )
+        for (const source of rawSources) {
+          const classified = classifyStrippedText(source, labels)
+          if (classified.reason === 'placeholder_only') placeholderOnly = true
+          else if (classified.reason === 'label_only') labelOnly = true
+        }
+      }
+    }
+
+    const falsePositiveReason = invalid
+      ? 'invalid_control'
+      : expanded && !direct
+        ? 'still_expanded'
+        : hasEmbeddedOptions
+          ? 'embedded_options'
+          : hiddenTextOnly
+            ? 'hidden_text_only'
+            : placeholderOnly
+              ? 'placeholder_only'
+              : labelOnly
+                ? 'label_only'
+                : ''
+    const falsePositiveCode = FALSE_POSITIVE_CODES[falsePositiveReason] || 0
+    const valid = !invalid && !disabled && !blockedObservation && !falsePositiveCode
+
     return {
       found: true,
       expanded,
@@ -440,10 +570,33 @@
       invalid,
       observedValues,
       hasValue: observedValues.length > 0,
+      falsePositiveReason,
+      falsePositiveCode,
+      identity: {
+        found: true,
+        tagName,
+        role,
+        controlKind,
+        direct,
+      },
+      observed: {
+        values: observedValues,
+        hasValue: observedValues.length > 0,
+        expanded,
+        hasEmbeddedOptions,
+        hiddenTextOnly,
+      },
+      validity: {
+        disabled,
+        invalid,
+        valid,
+        falsePositiveReason,
+        falsePositiveCode,
+      },
       matches: (expected) =>
         Boolean(
           !invalid &&
-          !(expanded && !isDirectValueControl(element)) &&
+          !blockedObservation &&
           observedValues.some((candidate) => valueMatches(candidate, expected)),
         ),
     }
@@ -627,7 +780,11 @@
     return findField(labels, selector, options)
   }
 
-  async function fillText(labels, value, { humanTyping = false, blurAfter = true } = {}) {
+  async function fillText(
+    labels,
+    value,
+    { humanTyping = false, blurAfter = true, skipIfMatched = false } = {},
+  ) {
     if (value === undefined || value === null || value === '') return false
     const element = await waitField(labels, TEXT_FIELD_CONTROLS)
     if (!element) {
@@ -635,6 +792,7 @@
       return false
     }
     if (controlDisabled(element) || element.readOnly) return false
+    if (skipIfMatched && observeControl(element, labels).matches(value)) return true
     element.scrollIntoView?.({ block: 'center', behavior: 'auto' })
     await sleep(180)
     const isInputOrTextarea =
@@ -727,6 +885,7 @@
     const controlledRoots = controlledIds
       .map((id) => document.getElementById(id))
       .filter((el) => el && visible(el))
+    if (!controlledRoots.length && trigger.getAttribute?.('aria-expanded') === 'false') return []
     const roots = controlledRoots.length
       ? controlledRoots
       : [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(visible)
@@ -777,12 +936,16 @@
     return ''
   }
 
+  const transmissionPlaceholderSuffix =
+    /^(?:selecione|selecionar|selecione uma opcao|escolher|escolha|escolha uma opcao|select|select an option|select option|choose|selecciona|seleccionar|elegir|nenhum|none)$/
+
   function transmissionLabel(value) {
     const text = normalize(value).replace(/(?: obrigatorio| required| opcional| optional)$/, '')
+    const rest = text.replace(transmissionLabelPrefix, '').trim()
     return (
       text === 'transmissiontype' ||
       (transmissionLabelPrefix.test(text) &&
-        (!text.replace(transmissionLabelPrefix, '') || Boolean(transmissionKind(text))))
+        (!rest || transmissionPlaceholderSuffix.test(rest) || Boolean(transmissionKind(text))))
     )
   }
 
@@ -801,7 +964,24 @@
         control.getAttribute('aria-label'),
         control.getAttribute('name'),
         ...(control.labels ? [...control.labels].map((label) => label.textContent) : []),
-        ...(control.tagName === 'LABEL' ? [control.innerText || control.textContent] : []),
+        ...(control.tagName === 'LABEL'
+          ? [
+              control.innerText || control.textContent,
+              String(control.innerText || control.textContent || '')
+                .split(/\r?\n/)
+                .map((line) => line.trim())
+                .find(Boolean) || '',
+              ...(typeof control.querySelectorAll === 'function'
+                ? [...control.querySelectorAll('span,div')]
+                    .filter(
+                      (el) =>
+                        visible(el) &&
+                        !el.closest?.('[role="option"],[role="listbox"],[aria-hidden="true"]'),
+                    )
+                    .map((el) => el.innerText || el.textContent)
+                : []),
+            ]
+          : []),
         ...transmissionLabelReferences(control),
       ].some(transmissionLabel),
     )
@@ -1017,8 +1197,36 @@
       })
       if (resolved.status === 'ambiguous') break
       if (resolved.matches.length) {
-        const tryCandidates = resolved.matches.slice(0, 2)
-        for (const candidateOption of tryCandidates) {
+        const maxTry =
+          resolved.status === 'duplicate_identical' ? Math.min(2, resolved.matches.length) : 1
+        let activeTrigger = trigger
+        for (let candIdx = 0; candIdx < maxTry; candIdx++) {
+          let candidateOption = resolved.matches[candIdx]
+          if (candIdx > 0) {
+            activeTrigger =
+              (strictTransmission
+                ? findTransmissionControl()
+                : findField(labels, transmissionSelector)) || trigger
+            const needsReopen =
+              activeTrigger.getAttribute?.('aria-expanded') !== 'true' ||
+              !candidateOption?.isConnected ||
+              !visible(candidateOption)
+            if (needsReopen) {
+              if (typeof firePointerClick === 'function') firePointerClick(activeTrigger)
+              else activeTrigger.click()
+              await sleep(360)
+            }
+            const refreshedOptions = strictTransmission
+              ? transmissionOptions(activeTrigger)
+              : optionCandidates(activeTrigger)
+            const refreshedResolved = resolveDropdownOption(refreshedOptions, wanted, {
+              strictTransmission,
+              rawValue: value,
+            })
+            if (refreshedResolved.status === 'ambiguous') break
+            candidateOption = refreshedResolved.matches[candIdx] || refreshedResolved.matches[0]
+            if (!candidateOption) break
+          }
           const targetNode = optionClickTarget(candidateOption)
           targetNode.scrollIntoView?.({ block: 'nearest', behavior: 'auto' })
           firePointerClick(targetNode)
@@ -1029,25 +1237,31 @@
               onDuplicate?.({ duplicateOptionCount: resolved.duplicateCount, matched: 1 })
             return true
           }
-          const closedAfterSelect = trigger.getAttribute?.('aria-expanded') !== 'true'
+          const currentTrigger =
+            (strictTransmission
+              ? findTransmissionControl()
+              : findField(labels, transmissionSelector)) || activeTrigger
+          const closedAfterSelect = currentTrigger.getAttribute?.('aria-expanded') !== 'true'
           if (
             !strictTransmission &&
             closedAfterSelect &&
             optionIsSelected(candidateOption) &&
-            controlMatchesValue(findField(labels, transmissionSelector) || trigger, value, labels)
+            controlMatchesValue(currentTrigger, value, labels)
           ) {
             if (resolved.status === 'duplicate_identical' && !duplicateReported)
               onDuplicate?.({ duplicateOptionCount: resolved.duplicateCount, matched: 1 })
             return true
           }
-          if (strictTransmission && closedAfterSelect) break
+          if (strictTransmission && closedAfterSelect && resolved.status !== 'duplicate_identical')
+            break
           if (resolved.status !== 'duplicate_identical') break
         }
         if (resolved.status === 'duplicate_identical' && !duplicateReported) {
           duplicateReported = true
           onDuplicate?.({ duplicateOptionCount: resolved.duplicateCount, matched: 0 })
         }
-        if (strictTransmission && trigger.getAttribute('aria-expanded') !== 'true') break
+        if (resolved.status === 'duplicate_identical') break
+        if (trigger.getAttribute?.('aria-expanded') !== 'true') break
       }
       if (!strictTransmission && attempt > 0 && attempt % 2 === 0) {
         const moved = scrollOpenList(trigger)
@@ -1094,7 +1308,11 @@
     return false
   }
 
-  async function selectOrFill(labels, value, { humanTyping = false, onDuplicate = null } = {}) {
+  async function selectOrFill(
+    labels,
+    value,
+    { humanTyping = false, skipIfMatched = false, onDuplicate = null } = {},
+  ) {
     if (value === undefined || value === null || value === '') return false
     const control = await waitField(labels, ALL_FIELD_CONTROLS)
     if (!control) {
@@ -1102,6 +1320,7 @@
       return false
     }
     if (controlDisabled(control)) return false
+    if (skipIfMatched && observeControl(control, labels).matches(value)) return true
     const isInputLike =
       (typeof HTMLInputElement === 'function' && control instanceof HTMLInputElement) ||
       (typeof HTMLTextAreaElement === 'function' && control instanceof HTMLTextAreaElement) ||
@@ -1118,7 +1337,7 @@
 
     // Pure dropdown/select (e.g. <select> or <label role="combobox"> or <div role="combobox">): never try fillText first.
     if (isSelectLike && (!isInputLike || control.readOnly)) {
-      return selectCustom(labels, value, { onDuplicate })
+      return selectCustom(labels, value, { skipIfMatched, onDuplicate })
     }
 
     // Editable <input> (plain text OR editable combobox/autocomplete): fill directly first
@@ -1126,7 +1345,7 @@
     const previousLists = [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(
       visible,
     )
-    const filled = await fillText(labels, value, { humanTyping, blurAfter: false })
+    const filled = await fillText(labels, value, { humanTyping, blurAfter: false, skipIfMatched })
     if (filled) {
       const findSuggestion = () => {
         const current = findField(labels, ALL_FIELD_CONTROLS)
@@ -2517,6 +2736,24 @@
     return bestScore >= 300 ? best : null
   }
 
+  function inspectPhotoUploadState(expectedCount = 0) {
+    const input = photoInput()
+    const selectedFileCount = Math.min(20, Math.max(0, Number(input?.files?.length) || 0))
+    const rawAccepted = photoCount()
+    const acceptedPhotoCount = rawAccepted === null ? null : Math.min(20, Math.max(0, rawAccepted))
+    const expected = Math.min(20, Math.max(0, Number(expectedCount) || 0))
+    const verified = Boolean(
+      expected > 0 && acceptedPhotoCount !== null && acceptedPhotoCount === expected,
+    )
+    return {
+      inputFound: Boolean(input),
+      selectedFileCount,
+      acceptedPhotoCount,
+      expectedCount: expected,
+      verified,
+    }
+  }
+
   function fileFromBase64(dataBase64, name, mimeType) {
     const binary = atob(dataBase64)
     const bytes = new Uint8Array(binary.length)
@@ -3843,16 +4080,36 @@
       return locationSelected && recheckLocation()
     }
 
+    const FIELD_DIAGNOSTIC_CODES = {
+      vehicleType: 1,
+      year: 2,
+      make: 3,
+      model: 4,
+      mileage: 5,
+      price: 6,
+      transmission: 7,
+      fuelType: 8,
+      bodyType: 9,
+      condition: 10,
+      exteriorColor: 11,
+      interiorColor: 12,
+      description: 13,
+      location: 14,
+      photos: 15,
+    }
+
     const verifyStandardField = (labels, expected, selector) => {
       const control = findField(labels, selector)
-      if (!control) return { ok: false, notFound: true }
+      if (!control) return { ok: false, notFound: true, falsePositiveCode: 0 }
+      const obs = observeControl(control, labels)
       const ok = Boolean(
-        expected !== undefined &&
-        expected !== null &&
-        expected !== '' &&
-        observeControl(control, labels).matches(expected),
+        expected !== undefined && expected !== null && expected !== '' && obs.matches(expected),
       )
-      return { ok, notFound: false }
+      return {
+        ok,
+        notFound: false,
+        falsePositiveCode: ok ? 0 : obs.falsePositiveCode || 0,
+      }
     }
 
     const vehicleTypeLabels = fieldLabels('vehicleType', ['tipo de veiculo', 'vehicle type'])
@@ -3955,7 +4212,11 @@
       {
         key: 'make',
         label: 'Fabricante',
-        run: () => selectOrFill(makeLabels, vehicle.make, { onDuplicate: traceDuplicateOption }),
+        run: () =>
+          selectOrFill(makeLabels, vehicle.make, {
+            skipIfMatched: true,
+            onDuplicate: traceDuplicateOption,
+          }),
         verify: () => verifyStandardField(makeLabels, vehicle.make, ALL_FIELD_CONTROLS),
         critical: true,
       },
@@ -3965,6 +4226,7 @@
         run: () =>
           selectOrFill(modelLabels, vehicle.model, {
             humanTyping: Boolean(selectorConfig.fields?.model?.humanTyping),
+            skipIfMatched: true,
             onDuplicate: traceDuplicateOption,
           }),
         verify: () => verifyStandardField(modelLabels, vehicle.model, ALL_FIELD_CONTROLS),
@@ -3973,14 +4235,14 @@
       {
         key: 'mileage',
         label: 'Quilometragem',
-        run: () => fillText(mileageLabels, vehicle.km, { humanTyping: true }),
+        run: () => fillText(mileageLabels, vehicle.km, { humanTyping: true, skipIfMatched: true }),
         verify: () => verifyStandardField(mileageLabels, vehicle.km, TEXT_FIELD_CONTROLS),
         critical: true,
       },
       {
         key: 'price',
         label: 'Preço',
-        run: () => fillText(priceLabels, vehicle.price, { humanTyping: true }),
+        run: () => fillText(priceLabels, vehicle.price, { humanTyping: true, skipIfMatched: true }),
         verify: () => verifyStandardField(priceLabels, vehicle.price, TEXT_FIELD_CONTROLS),
         critical: true,
       },
@@ -3993,7 +4255,12 @@
           const control = findTransmissionControl()
           const expected = transmissionKind(vehicle.transmission)
           const ok = Boolean(control && expected && transmissionObservation(control) === expected)
-          return { ok, notFound: !control }
+          const obs = !ok && control ? observeControl(control, transmissionLabels) : null
+          return {
+            ok,
+            notFound: !control,
+            falsePositiveCode: ok ? 0 : obs?.falsePositiveCode || 0,
+          }
         },
         critical: true,
       },
@@ -4001,7 +4268,10 @@
         key: 'fuelType',
         label: 'Combustível',
         run: () =>
-          selectCustom(fuelTypeLabels, vehicle.fuelType, { onDuplicate: traceDuplicateOption }),
+          selectCustom(fuelTypeLabels, vehicle.fuelType, {
+            skipIfMatched: true,
+            onDuplicate: traceDuplicateOption,
+          }),
         verify: () => verifyStandardField(fuelTypeLabels, vehicle.fuelType, transmissionSelector),
         critical: true,
       },
@@ -4009,7 +4279,10 @@
         key: 'bodyType',
         label: 'Carroceria',
         run: () =>
-          selectCustom(bodyTypeLabels, vehicle.bodyType, { onDuplicate: traceDuplicateOption }),
+          selectCustom(bodyTypeLabels, vehicle.bodyType, {
+            skipIfMatched: true,
+            onDuplicate: traceDuplicateOption,
+          }),
         verify: () => verifyStandardField(bodyTypeLabels, vehicle.bodyType, transmissionSelector),
         critical: true,
       },
@@ -4017,7 +4290,10 @@
         key: 'condition',
         label: 'Condição do veículo',
         run: () =>
-          selectCustom(conditionLabels, vehicle.condition, { onDuplicate: traceDuplicateOption }),
+          selectCustom(conditionLabels, vehicle.condition, {
+            skipIfMatched: true,
+            onDuplicate: traceDuplicateOption,
+          }),
         verify: () => verifyStandardField(conditionLabels, vehicle.condition, transmissionSelector),
         critical: true,
       },
@@ -4026,6 +4302,7 @@
         label: 'Cor externa',
         run: () =>
           selectCustom(exteriorColorLabels, vehicle.exteriorColor, {
+            skipIfMatched: true,
             onDuplicate: traceDuplicateOption,
           }),
         verify: () =>
@@ -4037,6 +4314,7 @@
         label: 'Cor interna',
         run: () =>
           selectCustom(interiorColorLabels, vehicle.interiorColor, {
+            skipIfMatched: true,
             onDuplicate: traceDuplicateOption,
           }),
         verify: () =>
@@ -4046,7 +4324,7 @@
       {
         key: 'description',
         label: 'Descrição',
-        run: () => fillText(descriptionLabels, vehicle.description),
+        run: () => fillText(descriptionLabels, vehicle.description, { skipIfMatched: true }),
         verify: () =>
           verifyStandardField(descriptionLabels, vehicle.description, TEXT_FIELD_CONTROLS),
         critical: true,
@@ -4060,7 +4338,11 @@
         },
         verify: () => {
           const state = inspectCurrentLocation()
-          return { ok: state.ok, notFound: !state.controlFound }
+          return {
+            ok: state.ok,
+            notFound: !state.controlFound,
+            falsePositiveCode: !state.ok && state.invalid ? 6 : 0,
+          }
         },
         critical: true,
       },
@@ -4084,13 +4366,38 @@
       expected: fieldSteps.length,
     })
 
+    const reportedFalsePositives = new Set()
     const revalidateAllFields = () => {
       for (const field of fieldSteps) {
         if (!field.verify) continue
         const check = field.verify()
         resultMap.set(field.label, [field.label, check.ok, check.notFound])
+        if (!check.ok && check.falsePositiveCode > 0) {
+          const fieldCode = FIELD_DIAGNOSTIC_CODES[field.key] || 0
+          const fpKey = `${fieldCode}:${check.falsePositiveCode}`
+          if (fieldCode > 0 && !reportedFalsePositives.has(fpKey)) {
+            reportedFalsePositives.add(fpKey)
+            trace('field_false_positive_detected', {
+              fieldCode,
+              falsePositiveCode: check.falsePositiveCode,
+            })
+          }
+        }
       }
       return fieldSteps.filter((field) => resultMap.get(field.label)?.[1]).length
+    }
+
+    const handleDependentFieldCascade = async (fieldKey) => {
+      if (fieldKey === 'vehicleType') {
+        await waitForVehicleDetailsForm()
+        revalidateAllFields()
+      } else if (fieldKey === 'year') {
+        await waitDependentFieldReady(makeLabels, ALL_FIELD_CONTROLS)
+        revalidateAllFields()
+      } else if (fieldKey === 'make') {
+        await waitDependentFieldReady(modelLabels, ALL_FIELD_CONTROLS)
+        revalidateAllFields()
+      }
     }
 
     const initialConfirmedCount = revalidateAllFields()
@@ -4100,17 +4407,19 @@
       formInvalidCount: formValidationIssues(),
     })
 
-    // Bounded automatic recovery for transient hydration/dependency/autocomplete failures.
+    // Bounded automatic recovery in dependency order: when Tipo de veículo, Ano or Fabricante
+    // changes, immediately re-hydrate and revalidate downstream dependent fields in the same pass.
     for (let round = 1; round <= MAX_FIELD_RECOVERY_ROUNDS; round++) {
       if (hasHumanChallenge()) break
-      const missingCritical = fieldSteps.filter(
+      const hasMissingCritical = fieldSteps.some(
         (field) => field.critical && !resultMap.get(field.label)?.[1],
       )
-      if (!missingCritical.length) break
+      if (!hasMissingCritical) break
       await sleep(550)
       let attemptedAny = false
-      for (const field of missingCritical) {
+      for (const field of fieldSteps) {
         if (hasHumanChallenge()) break
+        if (!field.critical || resultMap.get(field.label)?.[1]) continue
         if (field.key === 'location') {
           if (
             locationAttempts < MAX_LOCATION_ATTEMPTS &&
@@ -4126,11 +4435,7 @@
         attemptedAny = true
         const retried = await step(field.label, field.run)
         resultMap.set(field.label, retried)
-        if (field.key === 'vehicleType' && retried[1]) await waitForVehicleDetailsForm()
-        else if (field.key === 'year' && retried[1])
-          await waitDependentFieldReady(makeLabels, ALL_FIELD_CONTROLS)
-        else if (field.key === 'make' && retried[1])
-          await waitDependentFieldReady(modelLabels, ALL_FIELD_CONTROLS)
+        if (retried[1]) await handleDependentFieldCascade(field.key)
       }
       if (!attemptedAny) break
       const revalidatedCount = revalidateAllFields()
@@ -4144,7 +4449,11 @@
 
     trace('photos_started', { expected: expectedImageCount })
     let imageCount = await uploadImages(vehicle.images, trace)
-    resultMap.set('Fotos', ['Fotos', expectedImageCount > 0 && imageCount === expectedImageCount])
+    const initialPhotoState = inspectPhotoUploadState(expectedImageCount)
+    resultMap.set('Fotos', [
+      'Fotos',
+      expectedImageCount > 0 && imageCount === expectedImageCount && initialPhotoState.verified,
+    ])
     // Revalidate live DOM after photo upload in case Facebook re-rendered controls.
     revalidateAllFields()
 
@@ -4169,20 +4478,47 @@
         }
       }
       revalidateAllFields()
-      const failed = fieldSteps.filter((field) => !resultMap.get(field.label)?.[1])
-      const candidates = failed.length ? failed : fieldSteps.filter((field) => field.critical)
-      for (const field of candidates) {
-        if (field.key === 'location' || hasHumanChallenge()) continue
+      const hadFailures = fieldSteps.some((field) => !resultMap.get(field.label)?.[1])
+      for (const field of fieldSteps) {
+        if (hasHumanChallenge()) break
+        const currentlyOk = Boolean(resultMap.get(field.label)?.[1])
+        if (hadFailures && currentlyOk) continue
+        if (!hadFailures && !field.critical) continue
+        if (field.key === 'location') {
+          if (
+            !currentlyOk &&
+            locationAttempts < MAX_LOCATION_ATTEMPTS &&
+            lastLocationFailure.code !== 6 &&
+            lastLocationFailure.code !== 3
+          ) {
+            const recovered = await attemptLocationSelection({ isRecovery: true })
+            resultMap.set('Localização', [
+              'Localização',
+              recovered,
+              !findLocationInput(locationLabels),
+            ])
+          }
+          continue
+        }
         const retried = await step(field.label, field.run)
-        if (retried[1]) resultMap.set(field.label, retried)
+        if (retried[1]) {
+          resultMap.set(field.label, retried)
+          await handleDependentFieldCascade(field.key)
+        }
       }
       revalidateAllFields()
-      if (imageCount < expectedImageCount && attempt === 0) {
-        trace('photos_retry', { count: imageCount, expected: expectedImageCount })
+      const currentPhotos = inspectPhotoUploadState(expectedImageCount)
+      if ((imageCount < expectedImageCount || !currentPhotos.verified) && attempt === 0) {
+        trace('photos_retry', {
+          count: currentPhotos.acceptedPhotoCount ?? imageCount,
+          expected: expectedImageCount,
+          selectedCount: currentPhotos.selectedFileCount,
+        })
         imageCount = await uploadImages(vehicle.images, trace)
+        const afterRetryPhotos = inspectPhotoUploadState(expectedImageCount)
         resultMap.set('Fotos', [
           'Fotos',
-          expectedImageCount > 0 && imageCount === expectedImageCount,
+          expectedImageCount > 0 && imageCount === expectedImageCount && afterRetryPhotos.verified,
         ])
       }
     }
@@ -4199,7 +4535,29 @@
       const criticalMissing = fieldSteps.filter(
         (field) => field.critical && !resultMap.get(field.label)?.[1],
       )
-      const photosOk = expectedImageCount > 0 && imageCount === expectedImageCount
+      const photoState =
+        typeof inspectPhotoUploadState === 'function'
+          ? inspectPhotoUploadState(expectedImageCount)
+          : {
+              selectedFileCount: 0,
+              acceptedPhotoCount: imageCount,
+              verified: expectedImageCount > 0 && imageCount === expectedImageCount,
+            }
+      const liveAccepted =
+        photoState.acceptedPhotoCount !== null ? photoState.acceptedPhotoCount : imageCount
+      // Strictly separate selected files in <input type="file"> from photos actually accepted by Facebook.
+      const photosOk =
+        expectedImageCount > 0 && imageCount === expectedImageCount && photoState.verified
+      if (!photosOk && photoState.selectedFileCount > 0 && liveAccepted < expectedImageCount) {
+        const fpKey = `${FIELD_DIAGNOSTIC_CODES.photos}:5`
+        if (!reportedFalsePositives.has(fpKey)) {
+          reportedFalsePositives.add(fpKey)
+          trace('field_false_positive_detected', {
+            fieldCode: FIELD_DIAGNOSTIC_CODES.photos,
+            falsePositiveCode: 5,
+          })
+        }
+      }
       resultMap.set('Fotos', ['Fotos', photosOk])
       if (!criticalMissing.length && photosOk) return true
       const criticalTotal = fieldSteps.filter((field) => field.critical).length + 1
@@ -4207,6 +4565,7 @@
       trace('field_preflight_blocked', {
         count: criticalConfirmed,
         expected: criticalTotal,
+        selectedCount: photoState.selectedFileCount,
         formInvalidCount: formValidationIssues(),
       })
       if (

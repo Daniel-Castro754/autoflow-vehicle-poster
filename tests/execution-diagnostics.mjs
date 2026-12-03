@@ -172,7 +172,19 @@ assert.deepEqual(
       code: 'field_preflight_blocked',
       count: 11,
       expected: 12,
+      selectedCount: 2,
       formInvalidCount: 0,
+    },
+    {
+      code: 'field_false_positive_detected',
+      fieldCode: 3,
+      falsePositiveCode: 1,
+      rawField: 'strip-me',
+    },
+    {
+      code: 'field_false_positive_detected',
+      fieldCode: 16,
+      falsePositiveCode: 7,
     },
     {
       code: 'photo_accept_timeout',
@@ -255,7 +267,16 @@ assert.deepEqual(
       code: 'field_preflight_blocked',
       count: 11,
       expected: 12,
+      selectedCount: 2,
       formInvalidCount: 0,
+    },
+    {
+      code: 'field_false_positive_detected',
+      fieldCode: 3,
+      falsePositiveCode: 1,
+    },
+    {
+      code: 'field_false_positive_detected',
     },
     {
       code: 'photo_accept_timeout',
