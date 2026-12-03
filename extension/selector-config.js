@@ -29,7 +29,7 @@
       control: 'text',
       labels: {
         'pt-BR': ['fabricante', 'marca'],
-        'en-US': ['make', 'manufacturer'],
+        'en-US': ['make', 'manufacturer', 'brand'],
         'es-ES': ['marca', 'fabricante'],
       },
     },
@@ -44,7 +44,15 @@
       control: 'text',
       humanTyping: true,
       labels: {
-        'pt-BR': ['quilometragem', 'odômetro', 'odometro'],
+        'pt-BR': [
+          'quilometragem',
+          'quilometragem do veículo',
+          'quilometragem do veiculo',
+          'quilômetros',
+          'quilometros',
+          'odômetro',
+          'odometro',
+        ],
         'en-US': ['mileage', 'odometer'],
         'es-ES': ['kilometraje', 'odómetro', 'odometro'],
       },
@@ -180,7 +188,7 @@
   }
 
   globalThis.AUTOFLOW_SELECTOR_CONFIG = Object.freeze({
-    version: '2026.12.1',
+    version: '2026.12.2',
     fallbackLocale: 'pt-BR',
     supportedLocales: ['pt-BR', 'en-US', 'es-ES'],
     aliases: {

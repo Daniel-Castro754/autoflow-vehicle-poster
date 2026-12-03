@@ -2,7 +2,11 @@
 // image bytes, arbitrary external text or page content in these diagnostics.
 const executionCodes = new Set([
   'form_started',
+  'form_hydrated',
   'fields_checked',
+  'fields_revalidated',
+  'field_recovery_attempted',
+  'location_recovery_attempted',
   'photos_started',
   'photos_empty',
   'photo_identity_unverified',
@@ -76,6 +80,7 @@ export function sanitizeExecutionDiagnostics(value: unknown) {
         locationMatchMode: 3,
         locationProofState: 2,
         locationInvalid: 1,
+        locationFailureCode: 8,
         stageCode: 3,
         urlMatched: 1,
         headingMatched: 1,

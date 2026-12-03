@@ -50,7 +50,7 @@
   // mudança de layout do Facebook em vez de um problema pontual de dados do veículo.
   let lastFieldNotFound = false
   const normalize = (value) =>
-    String(value || '')
+    String(value ?? '')
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
@@ -79,34 +79,107 @@
     const box = elementRect(element)
     return box.width > 0 && box.height > 0
   }
-  const attributeText = (element) => {
-    const labelledBy = String(element.getAttribute?.('aria-labelledby') || '')
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((id) => document.getElementById(id)?.textContent || '')
-    const ownLabel = element.id
-      ? document.querySelector(`label[for="${CSS.escape(element.id)}"]`)?.textContent
-      : ''
-    return normalize(
+  const ALL_FIELD_CONTROLS =
+    'input:not([type="file"]):not([type="hidden"]),textarea,[contenteditable="true"],[role="textbox"],select,[role="combobox"],[aria-haspopup="listbox"]'
+  const TEXT_FIELD_CONTROLS =
+    'input:not([type="file"]):not([type="hidden"]),textarea,[contenteditable="true"],[role="textbox"]'
+  const CHROME_EXCLUSION_SELECTOR =
+    '[role="banner"],[role="navigation"],#autoflow-notice,#autoflow-start-error'
+
+  const stripLabelSuffix = (value) =>
+    normalize(value)
+      .replace(/(?: obrigatorio| required| opcional| optional)+$/, '')
+      .trim()
+
+  const isChromeElement = (element) => Boolean(element?.closest?.(CHROME_EXCLUSION_SELECTOR))
+
+  const isGlobalSearchControl = (element) => {
+    if (!element) return false
+    const raw = normalize(
       [
         element.getAttribute?.('aria-label'),
         element.getAttribute?.('placeholder'),
         element.getAttribute?.('name'),
-        element.getAttribute?.('data-testid'),
-        ownLabel,
-        ...labelledBy,
       ]
         .filter(Boolean)
         .join(' '),
     )
+    return /\b(?:pesquisar no facebook|search facebook|buscar en facebook|pesquisar no marketplace|search marketplace)\b/.test(
+      raw,
+    )
   }
+
+  function cleanLabelElementText(labelEl) {
+    if (!labelEl) return ''
+    if (!labelEl.childNodes || !labelEl.childNodes.length) return String(labelEl.textContent || '')
+    const parts = []
+    const walk = (node) => {
+      if (!node) return
+      if (node.nodeType === 3) {
+        const chunk = String(node.textContent || '').trim()
+        if (chunk) parts.push(chunk)
+        return
+      }
+      if (node.nodeType !== 1) return
+      const tag = String(node.tagName || '').toUpperCase()
+      if (['INPUT', 'SELECT', 'OPTION', 'TEXTAREA', 'SCRIPT', 'STYLE', 'SVG'].includes(tag)) return
+      const role = node.getAttribute?.('role')
+      if (role === 'option' || role === 'listbox' || node.getAttribute?.('aria-hidden') === 'true')
+        return
+      for (const child of node.childNodes || []) walk(child)
+    }
+    walk(labelEl)
+    return parts.length ? parts.join(' ') : String(labelEl.textContent || '')
+  }
+
+  function elementOwnLabelTexts(element) {
+    if (!element) return []
+    const labelledBy = String(element.getAttribute?.('aria-labelledby') || '')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => cleanLabelElementText(document.getElementById?.(id)))
+    let ownForLabel = ''
+    if (element.id && typeof document.querySelector === 'function') {
+      const escapedId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(element.id)
+          : String(element.id).replace(/"/g, '\\"')
+      ownForLabel = cleanLabelElementText(document.querySelector(`label[for="${escapedId}"]`))
+    }
+    const associatedLabels = []
+    const addSafeLabel = (labelNode) => {
+      if (!labelNode || associatedLabels.includes(labelNode)) return
+      if (
+        typeof labelNode.querySelectorAll === 'function' &&
+        labelNode.querySelectorAll(ALL_FIELD_CONTROLS).length > 1
+      )
+        return
+      associatedLabels.push(labelNode)
+    }
+    if (element.labels) {
+      for (const lbl of element.labels) addSafeLabel(lbl)
+    }
+    const closestLabel = element.closest?.('label')
+    if (closestLabel) addSafeLabel(closestLabel)
+    return [
+      element.getAttribute?.('aria-label'),
+      element.getAttribute?.('placeholder'),
+      element.getAttribute?.('name'),
+      element.getAttribute?.('data-testid'),
+      ownForLabel,
+      ...labelledBy,
+      ...associatedLabels.map(cleanLabelElementText),
+    ].filter(Boolean)
+  }
+
   const exactOrPrefix = (text, key) =>
     text === key || text.startsWith(key + ' ') || text.endsWith(' ' + key)
   const fuzzyMatch = (text, value) => {
     const a = normalize(text),
       b = normalize(value)
     if (!a || !b) return false
-    if (a === b || a.includes(b) || b.includes(a)) return true
+    if (a === b || a.includes(b)) return true
+    if (b.includes(a) && a.length >= 4 && a.length / b.length >= 0.6) return true
     const tokens = b.split(' ').filter((token) => token.length > 2)
     return tokens.length > 0 && tokens.every((token) => a.includes(token))
   }
@@ -126,100 +199,205 @@
     return aliases[key] || [String(value)]
   }
 
-  function setNative(input, value) {
+  function controlDisabled(element) {
+    return Boolean(
+      !element ||
+      element.disabled ||
+      element.getAttribute?.('aria-disabled') === 'true' ||
+      element.getAttribute?.('data-disabled') === 'true' ||
+      element.closest?.('[aria-disabled="true"],[inert]'),
+    )
+  }
+
+  function controlInvalid(element) {
+    if (!element) return true
+    if (element.validity?.valid === false) return true
+    try {
+      if (typeof element.matches === 'function' && element.matches(':invalid')) return true
+    } catch {
+      /* mock DOM sem :invalid */
+    }
+    if (
+      element.getAttribute?.('aria-invalid') === 'true' ||
+      element.getAttribute?.('data-invalid') === 'true' ||
+      element.closest?.('[aria-invalid="true"],[data-invalid="true"]')
+    )
+      return true
+    return false
+  }
+
+  function resetReactValueTracker(input, previousValue, nextValue) {
+    if (!input?._valueTracker || typeof input._valueTracker.setValue !== 'function') return
+    input._valueTracker.setValue(
+      previousValue !== nextValue
+        ? String(previousValue ?? '')
+        : nextValue === ''
+          ? '__reset__'
+          : '',
+    )
+  }
+
+  function dispatchReactInput(input, value, inputType = 'insertText') {
+    if (typeof InputEvent === 'function') {
+      input.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          cancelable: false,
+          inputType,
+          data: inputType === 'deleteContentBackward' ? null : String(value),
+        }),
+      )
+      return
+    }
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+
+  function setNative(input, value, { blurAfter = true } = {}) {
     const proto =
-      input instanceof HTMLTextAreaElement
+      typeof HTMLTextAreaElement === 'function' && input instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype
         : HTMLInputElement.prototype
     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
-    setter?.call(input, String(value))
-    input.focus()
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', bubbles: true }))
-    input.dispatchEvent(new Event('input', { bubbles: true }))
+    const next = String(value)
+    const prev = String(input.value ?? '')
+    input.focus?.()
+    resetReactValueTracker(input, prev, next)
+    if (setter) setter.call(input, next)
+    else input.value = next
+    if (typeof KeyboardEvent === 'function')
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', bubbles: true }))
+    dispatchReactInput(input, next, next ? 'insertText' : 'deleteContentBackward')
     input.dispatchEvent(new Event('change', { bubbles: true }))
-    input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Unidentified', bubbles: true }))
-    input.dispatchEvent(new Event('blur', { bubbles: true }))
+    if (typeof KeyboardEvent === 'function')
+      input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Unidentified', bubbles: true }))
+    if (blurAfter) {
+      if (typeof input.blur === 'function') input.blur()
+      else input.dispatchEvent(new Event('blur', { bubbles: true }))
+    }
   }
 
-  async function typeLikeHuman(input, value) {
+  async function typeLikeHuman(input, value, { blurAfter = true } = {}) {
+    if (!input || input.disabled || input.readOnly) return false
     const proto =
-      input instanceof HTMLTextAreaElement
+      typeof HTMLTextAreaElement === 'function' && input instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype
         : HTMLInputElement.prototype
     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
     if (!setter) return false
-    input.focus()
+    const text = String(value)
+    input.focus?.()
+    resetReactValueTracker(input, String(input.value ?? ''), '')
     setter.call(input, '')
-    input.dispatchEvent(new Event('input', { bubbles: true }))
+    dispatchReactInput(input, '', 'deleteContentBackward')
     let current = ''
-    for (const character of String(value)) {
-      input.dispatchEvent(
-        new KeyboardEvent('keydown', { key: character, bubbles: true, cancelable: true }),
-      )
+    for (const character of text) {
+      if (typeof KeyboardEvent === 'function')
+        input.dispatchEvent(
+          new KeyboardEvent('keydown', { key: character, bubbles: true, cancelable: true }),
+        )
+      const prev = String(input.value ?? '')
       current += character
+      resetReactValueTracker(input, prev, current)
       setter.call(input, current)
-      input.dispatchEvent(
-        new InputEvent('input', {
-          bubbles: true,
-          inputType: 'insertText',
-          data: character,
-        }),
-      )
-      input.dispatchEvent(new KeyboardEvent('keyup', { key: character, bubbles: true }))
+      dispatchReactInput(input, character, 'insertText')
+      if (typeof KeyboardEvent === 'function')
+        input.dispatchEvent(new KeyboardEvent('keyup', { key: character, bubbles: true }))
       await randomDelay(18, 58)
     }
     input.dispatchEvent(new Event('change', { bubbles: true }))
-    input.blur()
+    if (blurAfter) {
+      if (typeof input.blur === 'function') input.blur()
+      else input.dispatchEvent(new Event('blur', { bubbles: true }))
+    }
     return true
+  }
+
+  function isNumericExpectation(normalizedValue) {
+    const stripped = normalizedValue.replace(/\b(?:r|rs|brl|km|mi)\b/g, '').trim()
+    return Boolean(stripped) && /^[0-9\s]+$/.test(stripped)
   }
 
   function valueMatches(actual, expected) {
     const current = normalize(actual),
       wanted = normalize(expected)
     if (!current || !wanted) return false
-    const currentDigits = current.replace(/\D/g, ''),
-      wantedDigits = wanted.replace(/\D/g, '')
-    if (wantedDigits.length >= 3 && currentDigits) return currentDigits === wantedDigits
+    if (isNumericExpectation(wanted)) {
+      const currentDigits = current.replace(/\D/g, ''),
+        wantedDigits = wanted.replace(/\D/g, '')
+      if (wantedDigits.length > 0 && currentDigits.length > 0) return currentDigits === wantedDigits
+    }
     return valuesFor(expected).some((candidate) => fuzzyMatch(current, candidate))
   }
 
-  function fieldValue(element) {
-    if (element instanceof HTMLSelectElement)
-      return element.selectedOptions[0]?.textContent || element.value
-    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)
-      return element.value
+  function controlValueCandidates(element) {
+    if (!element) return []
+    if (typeof HTMLSelectElement === 'function' && element instanceof HTMLSelectElement)
+      return [element.selectedOptions?.[0]?.textContent, element.value].filter(
+        (v) => v !== undefined && v !== null && v !== '',
+      )
+    if (
+      (typeof HTMLInputElement === 'function' && element instanceof HTMLInputElement) ||
+      (typeof HTMLTextAreaElement === 'function' && element instanceof HTMLTextAreaElement)
+    )
+      return [element.value]
+    if (element?.tagName === 'INPUT' || element?.tagName === 'TEXTAREA') return [element.value]
+    if (element?.tagName === 'SELECT')
+      return [element.selectedOptions?.[0]?.textContent, element.value].filter(
+        (v) => v !== undefined && v !== null && v !== '',
+      )
     return [
-      element.getAttribute?.('aria-valuetext'),
-      element.getAttribute?.('data-value'),
-      element.innerText,
-      element.textContent,
+      ...new Set(
+        [
+          element.getAttribute?.('aria-valuetext'),
+          element.getAttribute?.('data-value'),
+          element.innerText,
+          element.textContent,
+        ].filter((v) => v !== undefined && v !== null && String(v).trim() !== ''),
+      ),
     ]
-      .filter(Boolean)
-      .join(' ')
+  }
+
+  function controlMatchesValue(element, expected) {
+    return controlValueCandidates(element).some((candidate) => valueMatches(candidate, expected))
   }
 
   async function confirmField(labels, value, selector) {
     return Boolean(
       await waitForDom(() => {
         const current = findField(labels, selector)
-        return current && valueMatches(fieldValue(current), value)
+        return current && !controlInvalid(current) && controlMatchesValue(current, value)
       }, 2200),
     )
   }
 
   function rootScope() {
-    return (
-      [...document.querySelectorAll('[role="main"],form')].find(
-        (element) => visible(element) && element.querySelector('input,textarea,[role="combobox"]'),
-      ) || document.body
+    const mainsAndForms = [...document.querySelectorAll('[role="main"],form')].filter(visible)
+    const populated = mainsAndForms.find((element) =>
+      [...element.querySelectorAll(ALL_FIELD_CONTROLS)].some(
+        (control) => !isChromeElement(control) && !isGlobalSearchControl(control),
+      ),
     )
+    if (populated) return populated
+    const main = mainsAndForms.find((element) => element.getAttribute?.('role') === 'main')
+    return main || document.body
   }
+
   function labelNodes(labels) {
-    const keys = labels.map(normalize)
+    const keys = labels.map(normalize).filter(Boolean)
     return [...rootScope().querySelectorAll('label,span,div')]
       .filter((element) => {
         if (!visible(element)) return false
-        const text = normalize(element.textContent)
+        if (
+          isChromeElement(element) ||
+          element.closest?.('[role="option"],[role="listbox"],[aria-hidden="true"]')
+        )
+          return false
+        if (
+          typeof element.querySelectorAll === 'function' &&
+          element.querySelectorAll(ALL_FIELD_CONTROLS).length > 1
+        )
+          return false
+        const text = stripLabelSuffix(cleanLabelElementText(element))
         if (!text || text.length > 80) return false
         return keys.some((key) => exactOrPrefix(text, key))
       })
@@ -228,28 +406,103 @@
 
   function commonAncestorBonus(label, control) {
     let node = label
-    for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
-      if (node.contains(control)) return 300 - depth * 35
+    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+      if (node.contains(control)) return 320 - depth * 30
     }
     return 0
   }
 
+  function controlHasOwnExplicitLabel(control) {
+    const own = elementOwnLabelTexts(control)
+      .map(stripLabelSuffix)
+      .filter((text) => text && text.length <= 80)
+    return own.length > 0
+  }
+
+  function matchScoreForTexts(texts, keys) {
+    let best = 0
+    for (const raw of texts) {
+      const cleaned = stripLabelSuffix(raw)
+      if (!cleaned || cleaned.length > 100) continue
+      for (const key of keys) {
+        if (cleaned === key) best = Math.max(best, 3)
+        else if (exactOrPrefix(cleaned, key)) best = Math.max(best, 2)
+        else if (cleaned.includes(key)) best = Math.max(best, 1)
+      }
+    }
+    return best
+  }
+
   function findField(labels, selector, { allowHidden = false } = {}) {
-    const keys = labels.map(normalize)
-    const controls = [...rootScope().querySelectorAll(selector)].filter(
-      (element) => allowHidden || visible(element),
+    const root = rootScope()
+    const keys = labels.map(normalize).filter(Boolean)
+    const controls = [...root.querySelectorAll(selector)].filter(
+      (element) =>
+        (allowHidden || visible(element)) &&
+        !isChromeElement(element) &&
+        !isGlobalSearchControl(element),
     )
-    const direct = controls.find((element) =>
-      keys.some((key) => attributeText(element).includes(key)),
+    if (!controls.length) return null
+
+    // Tier 1: Direct own attributes, label[for], aria-labelledby, or enclosing single-control <label>.
+    let directBest = null
+    let directScore = 0
+    for (const control of controls) {
+      const score = matchScoreForTexts(elementOwnLabelTexts(control), keys)
+      if (score > directScore) {
+        directBest = control
+        directScore = score
+      }
+    }
+    if (directBest && directScore >= 2) return directBest
+
+    // Tier 2: Compact single-control wrapper (up to depth 8, matching Facebook Comet field cards).
+    const allRootControls = [...root.querySelectorAll(ALL_FIELD_CONTROLS)].filter(
+      (element) =>
+        (allowHidden || visible(element)) &&
+        !isChromeElement(element) &&
+        !isGlobalSearchControl(element),
     )
-    if (direct) return direct
+    let wrapperBest = null
+    let wrapperScore = 0
+    for (const control of controls) {
+      let node = control.parentElement
+      for (let depth = 0; node && node !== root && depth < 8; depth++, node = node.parentElement) {
+        const contained = allRootControls.filter((item) => node.contains(item))
+        if (contained.length !== 1) break
+        const wrapperLabels = [...node.querySelectorAll('label,span,div')].filter(
+          (label) =>
+            (allowHidden || visible(label)) &&
+            !label.closest?.('[role="option"],[role="listbox"],[aria-hidden="true"]') &&
+            !isChromeElement(label),
+        )
+        const textScore = matchScoreForTexts(
+          wrapperLabels.map((label) => cleanLabelElementText(label)),
+          keys,
+        )
+        if (textScore >= 2) {
+          const total = textScore * 100 - depth * 6
+          if (total > wrapperScore) {
+            wrapperBest = control
+            wrapperScore = total
+          }
+          break
+        }
+      }
+    }
+    if (wrapperBest) return wrapperBest
+    if (directBest) return directBest
+
+    // Tier 3: Safe geometric fallback ONLY for unlabeled controls (never hijack another labeled field).
     const labelsFound = labelNodes(labels)
+    if (!labelsFound.length) return null
     let best = null,
       bestScore = -Infinity
     for (const control of controls) {
-      const controlBox = control.getBoundingClientRect()
+      if (controlHasOwnExplicitLabel(control)) continue
+      const controlBox = elementRect(control)
       for (const label of labelsFound) {
-        const labelBox = label.getBoundingClientRect()
+        const labelBox = elementRect(label)
         const ancestor = commonAncestorBonus(label, control)
         const horizontalGap = Math.max(
           0,
@@ -260,80 +513,75 @@
           controlBox.top - labelBox.bottom,
           labelBox.top - controlBox.bottom,
         )
+        if (verticalGap >= 90) continue
+        if (!ancestor && verticalGap >= 48) continue
         const sameColumn = horizontalGap < Math.max(35, controlBox.width * 0.4)
-        const score = ancestor + (sameColumn ? 180 : 0) - horizontalGap * 1.5 - verticalGap * 2
-        if (verticalGap < 150 && score > bestScore) {
+        const score = ancestor + (sameColumn ? 160 : 0) - horizontalGap * 1.5 - verticalGap * 2.5
+        if (score > bestScore) {
           best = control
           bestScore = score
         }
       }
     }
-    return bestScore > 40 ? best : null
+    return bestScore > 60 ? best : null
   }
 
   async function waitField(labels, selector, options, attempts = 24) {
     for (let attempt = 0; attempt < attempts; attempt++) {
       const field = findField(labels, selector, options)
-      if (field) return field
+      if (field && !controlDisabled(field)) return field
       await sleep(250)
     }
-    return null
+    return findField(labels, selector, options)
   }
 
-  async function fillText(labels, value, { humanTyping = false } = {}) {
+  async function fillText(labels, value, { humanTyping = false, blurAfter = true } = {}) {
     if (value === undefined || value === null || value === '') return false
-    const element = await waitField(
-      labels,
-      'input:not([type="file"]),textarea,[contenteditable="true"],[role="textbox"]',
-    )
+    const element = await waitField(labels, TEXT_FIELD_CONTROLS)
     if (!element) {
       lastFieldNotFound = true
       return false
     }
-    element.scrollIntoView({ block: 'center', behavior: 'auto' })
+    if (controlDisabled(element) || element.readOnly) return false
+    element.scrollIntoView?.({ block: 'center', behavior: 'auto' })
     await sleep(180)
-    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+    const isInputOrTextarea =
+      (typeof HTMLInputElement === 'function' && element instanceof HTMLInputElement) ||
+      (typeof HTMLTextAreaElement === 'function' && element instanceof HTMLTextAreaElement) ||
+      element.tagName === 'INPUT' ||
+      element.tagName === 'TEXTAREA'
+    const rawValue =
+      (element.type === 'number' || element.getAttribute?.('type') === 'number') &&
+      isNumericExpectation(normalize(value))
+        ? String(value).replace(/\D/g, '')
+        : String(value)
+    if (isInputOrTextarea) {
       if (humanTyping) {
-        await typeLikeHuman(element, value)
-        if (
-          await confirmField(
-            labels,
-            value,
-            'input:not([type="file"]),textarea,[contenteditable="true"],[role="textbox"]',
-          )
-        )
-          return true
+        await typeLikeHuman(element, rawValue, { blurAfter })
+        if (await confirmField(labels, value, TEXT_FIELD_CONTROLS)) return true
       }
-      setNative(element, value)
-      if (
-        await confirmField(
-          labels,
-          value,
-          'input:not([type="file"]),textarea,[contenteditable="true"],[role="textbox"]',
-        )
-      )
-        return true
-      element.focus()
+      setNative(element, rawValue, { blurAfter })
+      if (await confirmField(labels, value, TEXT_FIELD_CONTROLS)) return true
+      element.focus?.()
       element.select?.()
-      document.execCommand('insertText', false, String(value))
-      element.dispatchEvent(
-        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: String(value) }),
-      )
+      if (typeof document.execCommand === 'function')
+        document.execCommand('insertText', false, rawValue)
+      dispatchReactInput(element, rawValue, 'insertText')
       element.dispatchEvent(new Event('change', { bubbles: true }))
-      element.blur()
+      if (blurAfter) element.blur?.()
     } else {
-      element.focus()
-      document.execCommand('selectAll', false)
-      document.execCommand('insertText', false, String(value))
+      element.focus?.()
+      if (typeof document.execCommand === 'function') {
+        document.execCommand('selectAll', false)
+        document.execCommand('insertText', false, rawValue)
+      } else {
+        element.textContent = rawValue
+      }
       element.dispatchEvent(new Event('input', { bubbles: true }))
       element.dispatchEvent(new Event('change', { bubbles: true }))
-      element.dispatchEvent(new Event('blur', { bubbles: true }))
+      if (blurAfter) element.dispatchEvent(new Event('blur', { bubbles: true }))
     }
-    return confirmField(
-      labels,
-      value,
-      'input:not([type="file"]),textarea,[contenteditable="true"],[role="textbox"]',
-    )
+    return confirmField(labels, value, TEXT_FIELD_CONTROLS)
   }
 
   function optionCandidates(trigger) {
@@ -513,11 +761,18 @@
       lastFieldNotFound = true
       return false
     }
+    if (controlDisabled(trigger)) return false
     const wanted = valuesFor(value)
     const verify = strictTransmission ? confirmTransmission : confirmField
     if (strictTransmission && transmissionConfirmed(trigger, value)) return true
-    if (trigger instanceof HTMLSelectElement) {
-      const option = [...trigger.options].find((item) =>
+    const isNativeSelect =
+      (typeof HTMLSelectElement === 'function' && trigger instanceof HTMLSelectElement) ||
+      trigger.tagName === 'SELECT'
+    if (isNativeSelect) {
+      const optionList = trigger.options
+        ? [...trigger.options]
+        : [...(trigger.querySelectorAll?.('option') || [])]
+      const option = optionList.find((item) =>
         strictTransmission
           ? Boolean(
               transmissionKind(value) &&
@@ -527,20 +782,19 @@
       )
       if (!option) return false
       trigger.value = option.value
+      if (Array.isArray(trigger.selectedOptions)) trigger.selectedOptions = [option]
       trigger.dispatchEvent(new Event('input', { bubbles: true }))
       trigger.dispatchEvent(new Event('change', { bubbles: true }))
       trigger.dispatchEvent(new Event('blur', { bubbles: true }))
-      return verify(
-        labels,
-        value,
-        'select,[role="combobox"],[aria-haspopup="listbox"],input[aria-autocomplete]',
-      )
+      return verify(labels, value, transmissionSelector)
     }
-    trigger.scrollIntoView({ block: 'center', behavior: 'auto' })
+    trigger.scrollIntoView?.({ block: 'center', behavior: 'auto' })
     await sleep(180)
-    trigger.click()
+    if (typeof firePointerClick === 'function') firePointerClick(trigger)
+    else trigger.click()
     await sleep(420)
-    for (let attempt = 0; attempt < 36; attempt++) {
+    let stalledScrolls = 0
+    for (let attempt = 0; attempt < 48; attempt++) {
       const options = strictTransmission ? transmissionOptions(trigger) : optionCandidates(trigger)
       const exact = options.find((option) =>
         strictTransmission
@@ -548,82 +802,161 @@
               transmissionKind(value) &&
               transmissionKind(option.innerText) === transmissionKind(value),
             )
-          : wanted.some((candidate) => normalize(option.textContent) === normalize(candidate)),
+          : wanted.some(
+              (candidate) =>
+                normalize(option.innerText || option.textContent) === normalize(candidate),
+            ),
       )
       const match =
         exact ||
         (!strictTransmission
           ? options.find((option) =>
-              wanted.some((candidate) => fuzzyMatch(option.textContent, candidate)),
+              wanted.some((candidate) =>
+                fuzzyMatch(option.innerText || option.textContent, candidate),
+              ),
             )
           : null)
       if (match) {
-        match.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+        match.scrollIntoView?.({ block: 'nearest', behavior: 'auto' })
         firePointerClick(match)
         await sleep(420)
-        if (
-          await verify(
-            labels,
-            value,
-            'select,[role="combobox"],[aria-haspopup="listbox"],input[aria-autocomplete]',
-          )
-        )
-          return true
+        if (await verify(labels, value, transmissionSelector)) return true
         const checked =
           match.getAttribute('aria-selected') === 'true' ||
           match.getAttribute('aria-checked') === 'true'
         if (checked && !strictTransmission) return true
         if (strictTransmission && trigger.getAttribute('aria-expanded') !== 'true') break
       }
-      if (!strictTransmission && attempt > 0 && attempt % 3 === 0) scrollOpenList(trigger)
+      if (!strictTransmission && attempt > 0 && attempt % 2 === 0) {
+        const moved = scrollOpenList(trigger)
+        if (options.length > 0 && !moved) {
+          stalledScrolls++
+          if (stalledScrolls >= 3) break
+        } else {
+          stalledScrolls = 0
+        }
+      }
       await sleep(140)
     }
-    trigger.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }),
-    )
-    if (!strictTransmission && trigger instanceof HTMLInputElement) {
-      trigger.focus()
-      setNative(trigger, wanted[0])
+    if (typeof KeyboardEvent === 'function')
+      trigger.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }),
+      )
+    const isInputTrigger =
+      (typeof HTMLInputElement === 'function' && trigger instanceof HTMLInputElement) ||
+      trigger.tagName === 'INPUT'
+    if (!strictTransmission && isInputTrigger && !trigger.readOnly) {
+      setNative(trigger, wanted[0], { blurAfter: false })
       await sleep(500)
-      trigger.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', bubbles: true }),
-      )
-      trigger.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }),
-      )
-      trigger.dispatchEvent(
-        new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }),
-      )
-      if (
-        await verify(
-          labels,
-          value,
-          'select,[role="combobox"],[aria-haspopup="listbox"],input[aria-autocomplete]',
+      const filteredOptions = optionCandidates(trigger)
+      const filteredMatch =
+        filteredOptions.find((option) =>
+          wanted.some(
+            (candidate) =>
+              normalize(option.innerText || option.textContent) === normalize(candidate),
+          ),
+        ) ||
+        filteredOptions.find((option) =>
+          wanted.some((candidate) => fuzzyMatch(option.innerText || option.textContent, candidate)),
         )
-      )
-        return true
+      if (filteredMatch) {
+        firePointerClick(filteredMatch)
+        await sleep(320)
+      } else if (typeof KeyboardEvent === 'function') {
+        trigger.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', bubbles: true }),
+        )
+        trigger.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }),
+        )
+        trigger.dispatchEvent(
+          new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }),
+        )
+      }
+      if (await verify(labels, value, transmissionSelector)) return true
     }
     return false
   }
 
   async function selectOrFill(labels, value, { humanTyping = false } = {}) {
-    if (await selectCustom(labels, value)) return true
-    const filled = await fillText(labels, value, { humanTyping })
-    if (!filled) return false
-    await sleep(500)
-    const suggestions = [...document.querySelectorAll('[role="option"]')].filter(visible)
-    const match = suggestions.find((option) =>
-      valuesFor(value).some((candidate) => fuzzyMatch(option.textContent, candidate)),
-    )
-    if (match) {
-      firePointerClick(match)
-      await sleep(320)
+    if (value === undefined || value === null || value === '') return false
+    const control = await waitField(labels, ALL_FIELD_CONTROLS)
+    if (!control) {
+      lastFieldNotFound = true
+      return false
     }
-    return confirmField(
-      labels,
-      value,
-      'input:not([type="file"]),textarea,[contenteditable="true"],[role="textbox"],[role="combobox"]',
+    if (controlDisabled(control)) return false
+    const isInputLike =
+      (typeof HTMLInputElement === 'function' && control instanceof HTMLInputElement) ||
+      (typeof HTMLTextAreaElement === 'function' && control instanceof HTMLTextAreaElement) ||
+      control.tagName === 'INPUT' ||
+      control.tagName === 'TEXTAREA' ||
+      control.getAttribute?.('contenteditable') === 'true' ||
+      control.getAttribute?.('role') === 'textbox'
+    const isSelectLike =
+      (typeof HTMLSelectElement === 'function' && control instanceof HTMLSelectElement) ||
+      control.tagName === 'SELECT' ||
+      control.getAttribute?.('role') === 'combobox' ||
+      control.getAttribute?.('aria-haspopup') === 'listbox' ||
+      Boolean(control.getAttribute?.('aria-autocomplete'))
+
+    // Pure dropdown/select (e.g. <select> or <div role="combobox">): never try fillText first.
+    if (isSelectLike && (!isInputLike || control.readOnly)) {
+      return selectCustom(labels, value)
+    }
+
+    // Editable <input> (plain text OR editable combobox/autocomplete): fill directly first
+    // so we never hijack a neighboring combobox (like Ano or Localização) or waste 6s timing out.
+    const previousLists = [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(
+      visible,
     )
+    const filled = await fillText(labels, value, { humanTyping, blurAfter: false })
+    if (filled) {
+      const findSuggestion = () => {
+        const current = findField(labels, ALL_FIELD_CONTROLS)
+        const controlledId =
+          current?.getAttribute?.('aria-controls') || current?.getAttribute?.('aria-owns')
+        const controlled = controlledId ? document.getElementById?.(controlledId) : null
+        const roots =
+          controlled && visible(controlled)
+            ? [controlled]
+            : [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(
+                (el) => visible(el) && !previousLists.includes(el),
+              )
+        const suggestions = roots
+          .flatMap((root) => [...root.querySelectorAll('[role="option"],[role="menuitemradio"]')])
+          .filter(visible)
+        return (
+          suggestions.find((option) =>
+            valuesFor(value).some(
+              (candidate) =>
+                normalize(option.innerText || option.textContent) === normalize(candidate),
+            ),
+          ) ||
+          suggestions.find((option) =>
+            valuesFor(value).some((candidate) =>
+              fuzzyMatch(option.innerText || option.textContent, candidate),
+            ),
+          ) ||
+          null
+        )
+      }
+      const match = await waitForDom(findSuggestion, isSelectLike ? 1200 : 350)
+      if (match) {
+        firePointerClick(match)
+        await sleep(320)
+      } else {
+        const current = findField(labels, ALL_FIELD_CONTROLS)
+        current?.blur?.()
+        await sleep(120)
+      }
+      if (await confirmField(labels, value, ALL_FIELD_CONTROLS)) return true
+    }
+
+    if (isSelectLike) {
+      return selectCustom(labels, value)
+    }
+    return false
   }
 
   // Geographic autocomplete requires a selected city/state, not just typed text.
@@ -682,6 +1015,7 @@
       .replace(/\b\d{5}-?\d{3}\b/g, ' ')
       .replace(/^\s*(?:localiza[cç][aã]o|location|ubicaci[oó]n)\s*:?\s*/i, '')
     return normalize(raw)
+      .replace(/\b(?:municipio|cidade|city|town)\s+(?:de|em|of|in)\s+/g, '')
       .replace(/\b(?:estado de|state of)\s+/g, '')
       .replace(
         /(?: (?:brasil|brazil|br|cidade|city|municipio|town|raio de \d+ km|\d+ km|\d+ mi))+$/g,
@@ -773,26 +1107,41 @@
     const root = rootScope()
     const keys = labels.map(normalize)
     const exact = (value) =>
-      keys.includes(normalize(value).replace(/ (?:obrigatorio|required)$/, ''))
+      keys.includes(normalize(value).replace(/ (?:obrigatorio|required|opcional|optional)$/, ''))
     const inputs = [
       ...root.querySelectorAll('input:not([type="file"]):not([type="hidden"])'),
-    ].filter(visible)
-    const direct = inputs.filter((input) =>
-      [
+    ].filter(
+      (input) =>
+        visible(input) &&
+        !input.closest?.(
+          '[role="banner"],[role="navigation"],#autoflow-notice,#autoflow-start-error',
+        ),
+    )
+    const direct = inputs.filter((input) => {
+      const closestLabel = input.closest?.('label')
+      const enclosingLabelText =
+        closestLabel &&
+        (!closestLabel.querySelectorAll ||
+          closestLabel.querySelectorAll('input:not([type="file"]):not([type="hidden"])').length <=
+            1)
+          ? closestLabel.textContent
+          : ''
+      return [
         input.getAttribute('aria-label'),
         input.getAttribute('placeholder'),
         input.getAttribute('name'),
         ...(input.labels ? [...input.labels].map((label) => label.textContent) : []),
+        enclosingLabelText,
         ...String(input.getAttribute('aria-labelledby') || '')
           .split(/\s+/)
           .filter(Boolean)
           .map((id) => document.getElementById(id)?.textContent),
-      ].some(exact),
-    )
+      ].some(exact)
+    })
     if (direct.length) return direct.length === 1 ? direct[0] : null
     const wrapped = inputs.filter((input) => {
       let node = input.parentElement
-      for (let depth = 0; node && node !== root && depth < 6; depth++, node = node.parentElement) {
+      for (let depth = 0; node && node !== root && depth < 8; depth++, node = node.parentElement) {
         if (inputs.filter((item) => node.contains(item)).length !== 1) break
         if (
           [...node.querySelectorAll('label,span,div')].some(
@@ -809,27 +1158,103 @@
     return wrapped.length === 1 ? wrapped[0] : null
   }
 
+  const LOCATION_INVALID_PATTERN =
+    /(?:insira|digite|selecione|informe|escolha) uma localizacao valida|localizacao invalida|selecione uma localizacao na lista|insira uma cidade valida|enter a valid location|select a valid location|invalid location|please enter a valid location|introduce una ubicacion valida|selecciona una ubicacion valida|ubicacion no valida/
+
   function locationInvalid(input) {
-    if (!input || input.validity?.valid === false || input.closest('[aria-invalid="true"]'))
+    if (!input || input.validity?.valid === false) return true
+    try {
+      if (typeof input.matches === 'function' && input.matches(':invalid')) return true
+    } catch {
+      /* mock DOM sem :invalid */
+    }
+    if (
+      input.getAttribute?.('aria-invalid') === 'true' ||
+      input.getAttribute?.('data-invalid') === 'true' ||
+      input.closest?.('[aria-invalid="true"],[data-invalid="true"]')
+    )
       return true
-    const message = normalize(rootScope().innerText)
-    return /(?:insira|digite|selecione) uma localizacao valida|enter a valid location|select a valid location|introduce una ubicacion valida|selecciona una ubicacion valida/.test(
-      message,
+    const linkedIds = [
+      ...String(input.getAttribute?.('aria-errormessage') || '').split(/\s+/),
+      ...String(input.getAttribute?.('aria-describedby') || '').split(/\s+/),
+    ].filter(Boolean)
+    for (const id of linkedIds) {
+      const node = document.getElementById?.(id)
+      if (!node || !visible(node)) continue
+      const linkedText = normalize(node.innerText || node.textContent)
+      if (!linkedText) continue
+      if (node.getAttribute?.('role') === 'alert' || LOCATION_INVALID_PATTERN.test(linkedText))
+        return true
+    }
+    const root = rootScope()
+    if (input.parentElement && typeof input.parentElement.querySelectorAll === 'function') {
+      let node = input.parentElement
+      for (let depth = 0; node && node !== root && depth < 6; depth++, node = node.parentElement) {
+        const containedInputs = [
+          ...(node.querySelectorAll?.('input:not([type="file"]):not([type="hidden"])') || []),
+        ].filter(visible)
+        if (containedInputs.length !== 1) break
+        const wrapperAlerts = [...(node.querySelectorAll?.('[role="alert"]') || [])].filter(
+          (el) => visible(el) && !el.closest?.('#autoflow-notice,#autoflow-start-error'),
+        )
+        if (wrapperAlerts.some((el) => normalize(el.innerText || el.textContent).length > 0))
+          return true
+        if (LOCATION_INVALID_PATTERN.test(normalize(node.innerText || node.textContent)))
+          return true
+      }
+    }
+    const message = normalize(root?.innerText || '')
+    if (LOCATION_INVALID_PATTERN.test(message)) return true
+    const pageAlerts = [...(document.querySelectorAll?.('[role="alert"]') || [])].filter(
+      (el) => visible(el) && !el.closest?.('#autoflow-notice,#autoflow-start-error'),
+    )
+    return pageAlerts.some((el) =>
+      LOCATION_INVALID_PATTERN.test(normalize(el.innerText || el.textContent)),
     )
   }
 
   function locationList(input, previous) {
-    const id = input.getAttribute('aria-controls') || input.getAttribute('aria-owns')
-    if (id) {
-      const controlled = document.getElementById(id)
-      return controlled && visible(controlled) ? controlled : null
+    const comboWrapper = input.closest?.('[role="combobox"]')
+    const controlledId =
+      input.getAttribute?.('aria-controls') ||
+      input.getAttribute?.('aria-owns') ||
+      comboWrapper?.getAttribute?.('aria-controls') ||
+      comboWrapper?.getAttribute?.('aria-owns')
+    if (controlledId) {
+      const controlled = document.getElementById?.(controlledId)
+      if (controlled && visible(controlled)) {
+        const hasVisibleOptions = [
+          ...(controlled.querySelectorAll?.('[role="option"]') || []),
+        ].some(visible)
+        if (hasVisibleOptions) return controlled
+        const otherPortals = [...(document.querySelectorAll?.('[role="listbox"]') || [])].filter(
+          (el) =>
+            el !== controlled &&
+            visible(el) &&
+            !previous.includes(el) &&
+            [...(el.querySelectorAll?.('[role="option"]') || [])].some(visible),
+        )
+        if (otherPortals.length === 1) return otherPortals[0]
+        return controlled
+      }
     }
-    if (document.activeElement !== input && input.getAttribute('aria-expanded') !== 'true')
-      return null
-    const lists = [...document.querySelectorAll('[role="listbox"]')].filter(visible)
-    return lists.length === 1 &&
-      (input.getAttribute('aria-expanded') === 'true' || !previous.includes(lists[0]))
-      ? lists[0]
+    const expanded =
+      input.getAttribute?.('aria-expanded') === 'true' ||
+      comboWrapper?.getAttribute?.('aria-expanded') === 'true'
+    const focused = typeof document !== 'undefined' && document.activeElement === input
+    if (!focused && !expanded) return null
+    const allLists = [
+      ...(document.querySelectorAll?.('[role="listbox"],[role="menu"]') || []),
+    ].filter(visible)
+    const freshWithOptions = allLists.filter(
+      (el) =>
+        !previous.includes(el) &&
+        [...(el.querySelectorAll?.('[role="option"]') || [])].some(visible),
+    )
+    if (freshWithOptions.length === 1) return freshWithOptions[0]
+    const listboxes = allLists.filter((el) => el.getAttribute?.('role') !== 'menu')
+    return listboxes.length === 1 && (expanded || !previous.includes(listboxes[0]))
+      ? listboxes[0]
       : null
   }
 
@@ -839,9 +1264,14 @@
       return { ok: false, controlFound: 0, invalid: 0, matchMode: 0, proofState: 0 }
     }
     const invalid = locationInvalid(input)
-    const visibleLists = [...document.querySelectorAll('[role="listbox"]')].filter(visible)
+    const visibleLists = [...(document.querySelectorAll?.('[role="listbox"]') || [])].filter(
+      visible,
+    )
+    const comboWrapper = input.closest?.('[role="combobox"]')
     const listOpen =
-      input.getAttribute('aria-expanded') === 'true' || Boolean(locationList(input, visibleLists))
+      input.getAttribute?.('aria-expanded') === 'true' ||
+      comboWrapper?.getAttribute?.('aria-expanded') === 'true' ||
+      Boolean(locationList(input, visibleLists))
     const proofValid = locationProofValid(input, target, selection)
     const proofState = proofValid ? (selection.source === 'option_selected' ? 2 : 1) : 0
     const rawMatchMode = locationDisplayedMatchMode(input, target, selection)
@@ -863,21 +1293,65 @@
     return inspectLocationState(labels, target, selected).ok
   }
 
-  async function selectLocation(labels, target, proofSink = null) {
+  function locationQueryCandidates(target, initialInputValue = '') {
+    if (!target) return []
+    const cityOnly = target.query
+    const cityCode = `${target.query}, ${target.code.toUpperCase()}`
+    const stateTitle = target.state
+      .split(' ')
+      .map((word) => (word.length > 2 ? word[0].toUpperCase() + word.slice(1) : word))
+      .join(' ')
+    const cityState = `${target.query}, ${stateTitle}`
+    const ordered =
+      normalize(initialInputValue) === normalize(target.query)
+        ? [cityCode, cityOnly, cityState]
+        : [cityOnly, cityState, cityCode]
+    return [...new Set(ordered)]
+  }
+
+  async function selectLocation(labels, target, proofSink = null, options = {}) {
     clearLocationProof(proofSink)
-    if (!target) return false
+    const {
+      allowPrepopulated = true,
+      clearFirst = false,
+      typeCharByChar = false,
+      queryOverride = '',
+      failureSink = null,
+    } = options || {}
+    const recordFailure = (code, reason) => {
+      if (failureSink && typeof failureSink === 'object') {
+        failureSink.code = code
+        failureSink.reason = reason
+      }
+    }
+    recordFailure(0, '')
+    if (!target) {
+      recordFailure(1, 'invalid_target')
+      return false
+    }
     const input = await waitForDom(() => findLocationInput(labels), 6000)
     if (!input) {
       lastFieldNotFound = true
+      recordFailure(1, 'not_found')
       return false
     }
-    if (hasHumanChallenge() || input.disabled || input.readOnly) return false
-    const previous = [...document.querySelectorAll('[role="listbox"]')].filter(visible)
-    // Preserve a valid pre-populated location already bound by Facebook ONLY when
-    // reliable city+state evidence is present (never city-name coincidence alone).
+    if (hasHumanChallenge()) {
+      recordFailure(3, 'challenge')
+      return false
+    }
+    if (input.disabled || input.readOnly) {
+      recordFailure(2, 'disabled_or_readonly')
+      return false
+    }
+    const previous = [
+      ...(document.querySelectorAll?.('[role="listbox"],[role="menu"]') || []),
+    ].filter(visible)
+    // Preserve a valid pre-populated location already bound by Facebook ONLY on the
+    // untouched first pass when reliable city+state evidence is present and no error is shown.
     if (
+      allowPrepopulated !== false &&
       !locationInvalid(input) &&
-      input.getAttribute('aria-expanded') !== 'true' &&
+      input.getAttribute?.('aria-expanded') !== 'true' &&
       !locationList(input, previous) &&
       locationInputMatches(input, target)
     ) {
@@ -893,32 +1367,106 @@
       return true
     }
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
-    if (!setter) return false
-    input.scrollIntoView({ block: 'center', behavior: 'auto' })
-    input.focus()
+    if (!setter) {
+      recordFailure(2, 'no_setter')
+      return false
+    }
+    input.scrollIntoView?.({ block: 'center', behavior: 'auto' })
+    input.focus?.()
+    if (clearFirst) {
+      if (input._valueTracker && typeof input._valueTracker.setValue === 'function')
+        input._valueTracker.setValue(String(input.value || '') || '__reset__')
+      setter.call(input, '')
+      if (typeof InputEvent === 'function') {
+        input.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            cancelable: false,
+            inputType: 'deleteContentBackward',
+            data: null,
+          }),
+        )
+      } else {
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      await sleep(180)
+    }
     const queryText =
-      normalize(input.value) === normalize(target.query)
+      queryOverride ||
+      (normalize(input.value) === normalize(target.query)
         ? target.query + ', ' + target.code.toUpperCase()
-        : target.query
-    if (input._valueTracker && typeof input._valueTracker.setValue === 'function')
-      input._valueTracker.setValue('')
-    setter.call(input, queryText)
-    input.dispatchEvent(new Event('input', { bubbles: true }))
+        : target.query)
+    if (typeCharByChar) {
+      let typed = ''
+      for (const ch of queryText) {
+        if (hasHumanChallenge()) {
+          recordFailure(3, 'challenge')
+          return false
+        }
+        const prevVal = String(input.value || '')
+        typed += ch
+        if (input._valueTracker && typeof input._valueTracker.setValue === 'function')
+          input._valueTracker.setValue(prevVal !== typed ? prevVal : '')
+        if (typeof KeyboardEvent === 'function')
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true }))
+        setter.call(input, typed)
+        if (typeof InputEvent === 'function') {
+          input.dispatchEvent(
+            new InputEvent('input', {
+              bubbles: true,
+              cancelable: false,
+              inputType: 'insertText',
+              data: ch,
+            }),
+          )
+        } else {
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        }
+        if (typeof KeyboardEvent === 'function')
+          input.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true }))
+        await sleep(35)
+      }
+    } else {
+      if (input._valueTracker && typeof input._valueTracker.setValue === 'function')
+        input._valueTracker.setValue('')
+      setter.call(input, queryText)
+      if (typeof KeyboardEvent === 'function')
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', bubbles: true }))
+      if (typeof InputEvent === 'function') {
+        input.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            cancelable: false,
+            inputType: 'insertText',
+            data: queryText,
+          }),
+        )
+      } else {
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      if (typeof KeyboardEvent === 'function')
+        input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Unidentified', bubbles: true }))
+    }
+
+    let sawListbox = false
+    let sawAmbiguous = false
     const matching = () => {
       const current = findLocationInput(labels)
       const list = current && locationList(current, previous)
-      return list
-        ? [...list.querySelectorAll('[role="option"]')].filter(
-            (option) =>
-              visible(option) &&
-              option.getAttribute('aria-disabled') !== 'true' &&
-              locationOptionMatches(option.innerText, target),
-          )
-        : []
+      if (!list) return []
+      sawListbox = true
+      const matches = [...list.querySelectorAll('[role="option"]')].filter(
+        (option) =>
+          visible(option) &&
+          option.getAttribute('aria-disabled') !== 'true' &&
+          locationOptionMatches(option.innerText || option.textContent, target),
+      )
+      if (matches.length > 1) sawAmbiguous = true
+      return matches
     }
     // Suggestions can arrive in batches or be replaced as the UI settles.
     // Wait for one stable exact city/state option; never select an ambiguous
-    // match or write the location a second time in this execution.
+    // match or write the location a second time inside a single selection call.
     let candidate = null
     let stableSince = 0
     const stable = await waitForDom(() => {
@@ -931,10 +1479,26 @@
       }
       return current && Date.now() - stableSince >= 350 ? current : null
     }, 8000)
-    if (!stable || hasHumanChallenge()) return false
+    if (!stable || hasHumanChallenge()) {
+      if (hasHumanChallenge()) recordFailure(3, 'challenge')
+      else if (sawAmbiguous) recordFailure(6, 'ambiguous_options')
+      else if (!sawListbox) recordFailure(4, 'listbox_missing')
+      else recordFailure(5, 'no_matching_option')
+      return false
+    }
     const matches = matching()
-    if (matches.length !== 1 || matches[0] !== stable) return false
-    if (!locationOptionMatches(stable.innerText, target)) return false
+    if (matches.length !== 1 || matches[0] !== stable) {
+      recordFailure(
+        matches.length > 1 ? 6 : 5,
+        matches.length > 1 ? 'ambiguous_options' : 'no_matching_option',
+      )
+      return false
+    }
+    const stableText = stable.innerText || stable.textContent
+    if (!locationOptionMatches(stableText, target)) {
+      recordFailure(5, 'no_matching_option')
+      return false
+    }
     const proof = {
       verified: true,
       source: 'option_selected',
@@ -942,17 +1506,21 @@
       code: target.code,
       state: target.state,
       input: findLocationInput(labels) || input,
-      selectedOptionText: normalize(stable.innerText),
+      selectedOptionText: normalize(stableText),
     }
-    if (typeof stable.dispatchEvent === 'function' && typeof MouseEvent === 'function') {
-      stable.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
-      stable.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }))
+    if (typeof firePointerClick === 'function') {
+      firePointerClick(stable)
+    } else {
+      if (typeof stable.dispatchEvent === 'function' && typeof MouseEvent === 'function') {
+        stable.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        stable.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }))
+      }
+      stable.click()
     }
-    stable.click()
     // Allow the selection acknowledgement to arrive after a delayed render.
     // Facebook may display only the city name ("Criciúma") after committing a
     // proven city+state option ("Criciúma, Santa Catarina"). Observe only:
-    // a timeout must not trigger another click or text write.
+    // a timeout must not trigger another click or text write inside this call.
     const confirmSelected = () => {
       if (hasHumanChallenge()) return false
       const current = findLocationInput(labels)
@@ -960,9 +1528,32 @@
         proof.input = current
       return locationConfirmed(labels, target, proof)
     }
-    if (!(await waitForDom(confirmSelected, 6000))) return false
+    if (!(await waitForDom(confirmSelected, 6000))) {
+      const current = findLocationInput(labels)
+      if (hasHumanChallenge()) recordFailure(3, 'challenge')
+      else if (current && locationInvalid(current)) recordFailure(8, 'native_validation_rejected')
+      else recordFailure(7, 'unconfirmed_after_click')
+      return false
+    }
+    // Trigger blur validation before declaring confirmation so native errors like
+    // "Insira uma localização válida" surface immediately if Facebook rejected the value.
+    const currentBeforeBlur = findLocationInput(labels)
+    if (
+      currentBeforeBlur &&
+      typeof document !== 'undefined' &&
+      document.activeElement === currentBeforeBlur &&
+      typeof currentBeforeBlur.blur === 'function'
+    ) {
+      currentBeforeBlur.blur()
+    }
     await sleep(350)
-    if (!confirmSelected()) return false
+    if (!confirmSelected()) {
+      const current = findLocationInput(labels)
+      if (hasHumanChallenge()) recordFailure(3, 'challenge')
+      else if (current && locationInvalid(current)) recordFailure(8, 'native_validation_rejected')
+      else recordFailure(7, 'unconfirmed_after_click')
+      return false
+    }
     storeLocationProof(proofSink, proof)
     return true
   }
@@ -1349,12 +1940,18 @@
         attributeFilter: [
           'aria-disabled',
           'aria-checked',
+          'aria-expanded',
+          'aria-invalid',
+          'aria-selected',
+          'aria-controls',
+          'aria-activedescendant',
           'data-disabled',
           'disabled',
           'href',
           'tabindex',
           'hidden',
           'aria-hidden',
+          'value',
         ],
       })
       const poll = setInterval(check, 350)
@@ -1392,9 +1989,42 @@
         reason: 'Entre na sua conta do Facebook nesta aba.',
         failureCode: 'facebook_auth_required',
       }
-    const form = document.querySelector(
-      'input[type="file"], [role="combobox"], textarea, [contenteditable="true"]',
-    )
+    let form = null
+    if (typeof document.querySelectorAll === 'function') {
+      const formControlSelector =
+        'input[type="file"], select, [role="combobox"], textarea, [contenteditable="true"]'
+      const isControlVisible = (el) => (typeof visible === 'function' ? visible(el) : Boolean(el))
+      const isValidMarketplaceControl = (el) => {
+        if (!el) return false
+        if (
+          el.closest?.(
+            '[role="banner"],[role="navigation"],[role="complementary"],#autoflow-notice,#autoflow-start-error,[aria-hidden="true"],[hidden],[inert]',
+          )
+        )
+          return false
+        if (typeof isGlobalSearchControl === 'function' && isGlobalSearchControl(el)) return false
+        return el.tagName === 'INPUT' && el.getAttribute?.('type') === 'file'
+          ? true
+          : isControlVisible(el)
+      }
+      const scopes = [...document.querySelectorAll('[role="main"],form')].filter(isControlVisible)
+      for (const scope of scopes) {
+        const matched = [...scope.querySelectorAll(formControlSelector)].find(
+          isValidMarketplaceControl,
+        )
+        if (matched) {
+          form = matched
+          break
+        }
+      }
+      if (!form && !scopes.length) {
+        form = [...document.querySelectorAll(formControlSelector)].find(isValidMarketplaceControl)
+      }
+    } else {
+      form = document.querySelector(
+        'input[type="file"], [role="combobox"], textarea, [contenteditable="true"]',
+      )
+    }
     return form
       ? { ready: true }
       : {
@@ -1589,8 +2219,19 @@
       'vehicle for sale',
       'vehiculo en venta',
     ])
+    const detailsScope = typeof rootScope === 'function' ? rootScope() : document.body
     const hasDetailsControls = Boolean(
-      document.querySelector?.('input[type="file"],[role="combobox"],textarea'),
+      detailsScope &&
+      [
+        ...(detailsScope.querySelectorAll?.(
+          'input[type="file"],select,[role="combobox"],textarea',
+        ) || []),
+      ].some(
+        (el) =>
+          !isChromeElement(el) &&
+          !isGlobalSearchControl(el) &&
+          (el.getAttribute?.('type') === 'file' || visible(el)),
+      ),
     )
     if (advanceBtn.stateCode > 0 || (isCreateVehiclePath && hasDetailsControls)) {
       return {
@@ -2224,141 +2865,282 @@
         diagnostics.push({ code, elapsedMs: Date.now() - started, ...details })
     }
     trace('form_started')
+    if (
+      String(location?.pathname || '').replace(/\/+$/, '') === '/marketplace/create/vehicle' &&
+      marketplaceStage() === 'unknown'
+    ) {
+      await waitForDom(() => hasHumanChallenge() || marketplaceStage() !== 'unknown', 8000)
+    }
     trace('stage_checked', stageDiagnosticFields(inspectMarketplaceStage()))
     const locationLabels = fieldLabels('location', ['localizacao', 'location'])
     const targetLocation = locationTarget(vehicle.location)
-    let locationAttempted = false
+    const MAX_LOCATION_ATTEMPTS = 3
+    const MAX_FIELD_RECOVERY_ROUNDS = 2
+    let locationAttempts = 0
     let locationSelected = false
     const locationProof = {}
+    const lastLocationFailure = { code: 0, reason: '' }
+    const triedLocationQueries = []
     const inspectCurrentLocation = () =>
       inspectLocationState(locationLabels, targetLocation, locationSelected ? locationProof : false)
     const recheckLocation = () => inspectCurrentLocation().ok
+
+    const attemptLocationSelection = async ({ isRecovery = false } = {}) => {
+      if (hasHumanChallenge()) {
+        lastLocationFailure.code = 3
+        lastLocationFailure.reason = 'challenge'
+        return false
+      }
+      if (locationAttempts >= MAX_LOCATION_ATTEMPTS) return recheckLocation()
+      if (isRecovery && lastLocationFailure.code === 6) return false
+      const currentInput = findLocationInput(locationLabels)
+      const initialValue = currentInput?.value || ''
+      const candidates = locationQueryCandidates(targetLocation, initialValue)
+      let queryOverride = ''
+      if (isRecovery) {
+        if (currentInput && typeof KeyboardEvent === 'function') {
+          currentInput.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }),
+          )
+        }
+        await sleep(450)
+        queryOverride =
+          candidates.find((candidate) => !triedLocationQueries.includes(normalize(candidate))) ||
+          targetLocation?.query ||
+          ''
+      } else {
+        const plannedQuery =
+          normalize(initialValue) === normalize(targetLocation?.query)
+            ? `${targetLocation.query}, ${targetLocation.code.toUpperCase()}`
+            : targetLocation?.query || ''
+        if (plannedQuery && !triedLocationQueries.includes(normalize(plannedQuery))) {
+          triedLocationQueries.push(normalize(plannedQuery))
+        }
+      }
+      if (queryOverride && !triedLocationQueries.includes(normalize(queryOverride))) {
+        triedLocationQueries.push(normalize(queryOverride))
+      }
+      locationAttempts++
+      const failureSink = { code: 0, reason: '' }
+      locationSelected = await selectLocation(locationLabels, targetLocation, locationProof, {
+        allowPrepopulated: !isRecovery,
+        clearFirst: isRecovery,
+        typeCharByChar: isRecovery,
+        queryOverride: isRecovery ? queryOverride : '',
+        failureSink,
+      })
+      lastLocationFailure.code = failureSink.code
+      lastLocationFailure.reason = failureSink.reason
+      if (isRecovery) {
+        const state = inspectCurrentLocation()
+        trace('location_recovery_attempted', {
+          index: Math.max(1, locationAttempts - 1),
+          matched: locationSelected && state.ok ? 1 : 0,
+          locationMatchMode: state.matchMode,
+          locationProofState: state.proofState,
+          locationInvalid: state.invalid,
+          locationFailureCode: state.ok ? 0 : state.invalid ? 8 : failureSink.code || 0,
+        })
+      }
+      return locationSelected && recheckLocation()
+    }
+
+    const verifyStandardField = (labels, expected, selector) => {
+      const control = findField(labels, selector)
+      if (!control) return { ok: false, notFound: true }
+      const ok = Boolean(
+        expected !== undefined &&
+        expected !== null &&
+        expected !== '' &&
+        !controlInvalid(control) &&
+        controlMatchesValue(control, expected),
+      )
+      return { ok, notFound: false }
+    }
+
+    const vehicleTypeLabels = fieldLabels('vehicleType', ['tipo de veiculo', 'vehicle type'])
+    const yearLabels = fieldLabels('year', ['ano', 'year'])
+    const makeLabels = fieldLabels('make', ['fabricante', 'marca', 'make'])
+    const modelLabels = fieldLabels('model', ['modelo', 'model'])
+    const mileageLabels = fieldLabels('mileage', ['quilometragem', 'mileage', 'odometro'])
+    const priceLabels = fieldLabels('price', ['preco', 'price'])
+    const transmissionLabels = fieldLabels('transmission', [
+      'cambio',
+      'transmissao',
+      'transmission',
+    ])
+    const fuelTypeLabels = fieldLabels('fuelType', ['combustivel', 'fuel'])
+    const bodyTypeLabels = fieldLabels('bodyType', [
+      'estilo da carroceria',
+      'carroceria',
+      'body style',
+      'body type',
+    ])
+    const conditionLabels = fieldLabels('condition', [
+      'condicao do veiculo',
+      'vehicle condition',
+      'condicao',
+    ])
+    const exteriorColorLabels = fieldLabels('exteriorColor', ['cor externa', 'exterior color'])
+    const interiorColorLabels = fieldLabels('interiorColor', ['cor interna', 'interior color'])
+    const descriptionLabels = fieldLabels('description', ['descricao', 'description'])
+
+    const waitForVehicleDetailsForm = async () => {
+      const coreProbes = [
+        () => findField(yearLabels, transmissionSelector),
+        () => findField(makeLabels, ALL_FIELD_CONTROLS),
+        () => findField(modelLabels, ALL_FIELD_CONTROLS),
+        () => findField(mileageLabels, TEXT_FIELD_CONTROLS),
+        () => findField(priceLabels, TEXT_FIELD_CONTROLS),
+        () => findLocationInput(locationLabels),
+      ]
+      const countMounted = () =>
+        coreProbes.filter((probe) => {
+          const el = probe()
+          return Boolean(el && !controlDisabled(el))
+        }).length
+      const hydrated = await waitForDom(() => hasHumanChallenge() || countMounted() >= 2, 6000)
+      if (hydrated && !hasHumanChallenge()) await sleep(280)
+      const mountedCount = countMounted()
+      trace('form_hydrated', {
+        count: mountedCount,
+        expected: coreProbes.length,
+        matched: mountedCount >= 2 ? 1 : 0,
+      })
+      return mountedCount
+    }
+
+    const waitDependentFieldReady = async (labels, selector) => {
+      await waitForDom(() => {
+        if (hasHumanChallenge()) return true
+        const el = findField(labels, selector)
+        return Boolean(el && !controlDisabled(el))
+      }, 2500)
+    }
+
+    // Dependency order: Tipo de veículo -> async hydration -> Ano -> Fabricante -> Modelo ->
+    // Quilometragem -> demais detalhes -> Localização (preenchida após estabilização dos campos
+    // dependentes para evitar reset de re-renderização).
     const fieldSteps = [
       {
         key: 'vehicleType',
         label: 'Tipo de veículo',
-        run: () =>
-          selectCustom(
-            fieldLabels('vehicleType', ['tipo de veiculo', 'vehicle type']),
+        run: () => selectCustom(vehicleTypeLabels, vehicle.vehicleType || 'Carro/picape'),
+        verify: () =>
+          verifyStandardField(
+            vehicleTypeLabels,
             vehicle.vehicleType || 'Carro/picape',
+            transmissionSelector,
           ),
-        critical: true,
-      },
-      {
-        key: 'location',
-        label: 'Localização',
-        run: async () => {
-          if (locationAttempted) return recheckLocation()
-          locationAttempted = true
-          locationSelected = await selectLocation(locationLabels, targetLocation, locationProof)
-          return locationSelected
-        },
         critical: true,
       },
       {
         key: 'year',
         label: 'Ano',
-        run: () => selectCustom(fieldLabels('year', ['ano', 'year']), String(vehicle.year)),
+        run: () => selectCustom(yearLabels, String(vehicle.year)),
+        verify: () => verifyStandardField(yearLabels, String(vehicle.year), transmissionSelector),
         critical: true,
       },
       {
         key: 'make',
         label: 'Fabricante',
-        run: () => selectOrFill(fieldLabels('make', ['fabricante', 'marca', 'make']), vehicle.make),
+        run: () => selectOrFill(makeLabels, vehicle.make),
+        verify: () => verifyStandardField(makeLabels, vehicle.make, ALL_FIELD_CONTROLS),
         critical: true,
       },
       {
         key: 'model',
         label: 'Modelo',
         run: () =>
-          selectOrFill(fieldLabels('model', ['modelo', 'model']), vehicle.model, {
+          selectOrFill(modelLabels, vehicle.model, {
             humanTyping: Boolean(selectorConfig.fields?.model?.humanTyping),
           }),
+        verify: () => verifyStandardField(modelLabels, vehicle.model, ALL_FIELD_CONTROLS),
         critical: true,
       },
       {
         key: 'mileage',
         label: 'Quilometragem',
-        run: () =>
-          fillText(fieldLabels('mileage', ['quilometragem', 'mileage', 'odometro']), vehicle.km, {
-            humanTyping: true,
-          }),
+        run: () => fillText(mileageLabels, vehicle.km, { humanTyping: true }),
+        verify: () => verifyStandardField(mileageLabels, vehicle.km, TEXT_FIELD_CONTROLS),
         critical: true,
       },
       {
         key: 'price',
         label: 'Preço',
-        run: () =>
-          fillText(fieldLabels('price', ['preco', 'price']), vehicle.price, { humanTyping: true }),
+        run: () => fillText(priceLabels, vehicle.price, { humanTyping: true }),
+        verify: () => verifyStandardField(priceLabels, vehicle.price, TEXT_FIELD_CONTROLS),
         critical: true,
       },
       {
         key: 'transmission',
         label: 'Câmbio',
         run: () =>
-          selectCustom(
-            fieldLabels('transmission', ['cambio', 'transmissao', 'transmission']),
-            vehicle.transmission,
-            { strictTransmission: true },
-          ),
+          selectCustom(transmissionLabels, vehicle.transmission, { strictTransmission: true }),
+        verify: () => {
+          const control = findTransmissionControl()
+          const expected = transmissionKind(vehicle.transmission)
+          const ok = Boolean(control && expected && transmissionObservation(control) === expected)
+          return { ok, notFound: !control }
+        },
         critical: true,
       },
       {
         key: 'fuelType',
         label: 'Combustível',
-        run: () => selectCustom(fieldLabels('fuelType', ['combustivel', 'fuel']), vehicle.fuelType),
+        run: () => selectCustom(fuelTypeLabels, vehicle.fuelType),
+        verify: () => verifyStandardField(fuelTypeLabels, vehicle.fuelType, transmissionSelector),
         critical: true,
       },
       {
         key: 'bodyType',
         label: 'Carroceria',
-        run: () =>
-          selectCustom(
-            fieldLabels('bodyType', [
-              'estilo da carroceria',
-              'carroceria',
-              'body style',
-              'body type',
-            ]),
-            vehicle.bodyType,
-          ),
+        run: () => selectCustom(bodyTypeLabels, vehicle.bodyType),
+        verify: () => verifyStandardField(bodyTypeLabels, vehicle.bodyType, transmissionSelector),
         critical: true,
       },
       {
         key: 'condition',
         label: 'Condição do veículo',
-        run: () =>
-          selectCustom(
-            fieldLabels('condition', ['condicao do veiculo', 'vehicle condition', 'condicao']),
-            vehicle.condition,
-          ),
+        run: () => selectCustom(conditionLabels, vehicle.condition),
+        verify: () => verifyStandardField(conditionLabels, vehicle.condition, transmissionSelector),
         critical: true,
       },
       {
         key: 'exteriorColor',
         label: 'Cor externa',
-        run: () =>
-          selectCustom(
-            fieldLabels('exteriorColor', ['cor externa', 'exterior color']),
-            vehicle.exteriorColor,
-          ),
+        run: () => selectCustom(exteriorColorLabels, vehicle.exteriorColor),
+        verify: () =>
+          verifyStandardField(exteriorColorLabels, vehicle.exteriorColor, transmissionSelector),
         critical: false,
       },
       {
         key: 'interiorColor',
         label: 'Cor interna',
-        run: () =>
-          selectCustom(
-            fieldLabels('interiorColor', ['cor interna', 'interior color']),
-            vehicle.interiorColor,
-          ),
+        run: () => selectCustom(interiorColorLabels, vehicle.interiorColor),
+        verify: () =>
+          verifyStandardField(interiorColorLabels, vehicle.interiorColor, transmissionSelector),
         critical: false,
       },
       {
         key: 'description',
         label: 'Descrição',
-        run: () =>
-          fillText(fieldLabels('description', ['descricao', 'description']), vehicle.description),
+        run: () => fillText(descriptionLabels, vehicle.description),
+        verify: () =>
+          verifyStandardField(descriptionLabels, vehicle.description, TEXT_FIELD_CONTROLS),
+        critical: true,
+      },
+      {
+        key: 'location',
+        label: 'Localização',
+        run: async () => {
+          if (locationAttempts > 0) return recheckLocation()
+          return attemptLocationSelection({ isRecovery: false })
+        },
+        verify: () => {
+          const state = inspectCurrentLocation()
+          return { ok: state.ok, notFound: !state.controlFound }
+        },
         critical: true,
       },
     ]
@@ -2366,26 +3148,114 @@
       ? Math.min(vehicle.images.length, 20)
       : 0
     const resultMap = new Map()
-    for (const field of fieldSteps) resultMap.set(field.label, await step(field.label, field.run))
+    for (const field of fieldSteps) {
+      if (hasHumanChallenge()) break
+      const res = await step(field.label, field.run)
+      resultMap.set(field.label, res)
+      if (field.key === 'vehicleType' && res[1]) await waitForVehicleDetailsForm()
+      else if (field.key === 'year' && res[1])
+        await waitDependentFieldReady(makeLabels, ALL_FIELD_CONTROLS)
+      else if (field.key === 'make' && res[1])
+        await waitDependentFieldReady(modelLabels, ALL_FIELD_CONTROLS)
+    }
     trace('fields_checked', {
       count: [...resultMap.values()].filter((item) => item[1]).length,
       expected: fieldSteps.length,
     })
+
+    const revalidateAllFields = () => {
+      for (const field of fieldSteps) {
+        if (!field.verify) continue
+        const check = field.verify()
+        resultMap.set(field.label, [field.label, check.ok, check.notFound])
+      }
+      return fieldSteps.filter((field) => resultMap.get(field.label)?.[1]).length
+    }
+
+    const initialConfirmedCount = revalidateAllFields()
+    trace('fields_revalidated', {
+      count: initialConfirmedCount,
+      expected: fieldSteps.length,
+      formInvalidCount: formValidationIssues(),
+    })
+
+    // Bounded automatic recovery for transient hydration/dependency/autocomplete failures.
+    for (let round = 1; round <= MAX_FIELD_RECOVERY_ROUNDS; round++) {
+      if (hasHumanChallenge()) break
+      const missingCritical = fieldSteps.filter(
+        (field) => field.critical && !resultMap.get(field.label)?.[1],
+      )
+      if (!missingCritical.length) break
+      await sleep(550)
+      let attemptedAny = false
+      for (const field of missingCritical) {
+        if (hasHumanChallenge()) break
+        if (field.key === 'location') {
+          if (
+            locationAttempts < MAX_LOCATION_ATTEMPTS &&
+            lastLocationFailure.code !== 6 &&
+            lastLocationFailure.code !== 3
+          ) {
+            attemptedAny = true
+            const locOk = await attemptLocationSelection({ isRecovery: true })
+            resultMap.set('Localização', ['Localização', locOk, !findLocationInput(locationLabels)])
+          }
+          continue
+        }
+        attemptedAny = true
+        const retried = await step(field.label, field.run)
+        resultMap.set(field.label, retried)
+        if (field.key === 'vehicleType' && retried[1]) await waitForVehicleDetailsForm()
+        else if (field.key === 'year' && retried[1])
+          await waitDependentFieldReady(makeLabels, ALL_FIELD_CONTROLS)
+        else if (field.key === 'make' && retried[1])
+          await waitDependentFieldReady(modelLabels, ALL_FIELD_CONTROLS)
+      }
+      if (!attemptedAny) break
+      const revalidatedCount = revalidateAllFields()
+      trace('field_recovery_attempted', {
+        index: round,
+        count: revalidatedCount,
+        expected: fieldSteps.length,
+        formInvalidCount: formValidationIssues(),
+      })
+    }
+
     trace('photos_started', { expected: expectedImageCount })
     let imageCount = await uploadImages(vehicle.images, trace)
     resultMap.set('Fotos', ['Fotos', expectedImageCount > 0 && imageCount === expectedImageCount])
+    // Revalidate live DOM after photo upload in case Facebook re-rendered controls.
+    revalidateAllFields()
+
     const repairFields = async (attempt) => {
+      if (hasHumanChallenge()) return false
       if (!recheckLocation()) {
-        resultMap.set('Localização', ['Localização', false, !findLocationInput(locationLabels)])
-        return false
+        if (
+          locationAttempts < MAX_LOCATION_ATTEMPTS &&
+          lastLocationFailure.code !== 6 &&
+          lastLocationFailure.code !== 3
+        ) {
+          const recovered = await attemptLocationSelection({ isRecovery: true })
+          resultMap.set('Localização', [
+            'Localização',
+            recovered,
+            !findLocationInput(locationLabels),
+          ])
+        }
+        if (!recheckLocation()) {
+          resultMap.set('Localização', ['Localização', false, !findLocationInput(locationLabels)])
+          return false
+        }
       }
+      revalidateAllFields()
       const failed = fieldSteps.filter((field) => !resultMap.get(field.label)?.[1])
       const candidates = failed.length ? failed : fieldSteps.filter((field) => field.critical)
       for (const field of candidates) {
-        if (field.key === 'location') continue
+        if (field.key === 'location' || hasHumanChallenge()) continue
         const retried = await step(field.label, field.run)
         if (retried[1]) resultMap.set(field.label, retried)
       }
+      revalidateAllFields()
       if (imageCount < expectedImageCount && attempt === 0) {
         trace('photos_retry', { count: imageCount, expected: expectedImageCount })
         imageCount = await uploadImages(vehicle.images, trace)
@@ -2410,12 +3280,22 @@
         locationMatchMode: state.matchMode,
         locationProofState: state.proofState,
         locationInvalid: state.invalid,
+        locationFailureCode: state.ok ? 0 : state.invalid ? 8 : lastLocationFailure.code || 0,
       })
       return state.ok
     }
+    if (
+      !recheckLocation() &&
+      !hasHumanChallenge() &&
+      locationAttempts < MAX_LOCATION_ATTEMPTS &&
+      lastLocationFailure.code !== 6 &&
+      lastLocationFailure.code !== 3
+    ) {
+      await attemptLocationSelection({ isRecovery: true })
+    }
     if (!verifyLocation())
       flowIssues.push(
-        'Localização não confirmada. Selecione a cidade e o estado na lista do Facebook. O campo não será reescrito nesta execução.',
+        'Localização não confirmada após as tentativas de seleção e validação nativa do Facebook. O avanço foi bloqueado por segurança.',
       )
     if (automation.autoAdvance) {
       const recheckTransmission = async () => {

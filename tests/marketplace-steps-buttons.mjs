@@ -61,12 +61,33 @@ class FakeInputElement {
   set value(v) {
     this._value = String(v ?? '')
   }
+  get files() {
+    return this._files ?? []
+  }
+  set files(v) {
+    this._files = v
+  }
 }
-class FakeSelectElement {}
-class FakeTextAreaElement {}
+class FakeSelectElement {
+  constructor(attrs = {}, options = {}) {
+    return Object.setPrototypeOf(
+      new FakeElement('select', attrs, options),
+      FakeSelectElement.prototype,
+    )
+  }
+}
+class FakeTextAreaElement {
+  get value() {
+    return this._value ?? ''
+  }
+  set value(v) {
+    this._value = String(v ?? '')
+  }
+}
 
 class FakeElement {
   constructor(tag, attrs = {}, options = {}) {
+    this.nodeType = 1
     this.tagName = String(tag || 'DIV').toUpperCase()
     this.attrs = new Map(Object.entries(attrs).map(([k, v]) => [k.toLowerCase(), String(v)]))
     this.children = []
@@ -81,7 +102,10 @@ class FakeElement {
     this.disabled = Boolean(options.disabled)
     this.readOnly = Boolean(options.readOnly)
     this.checked = Boolean(options.checked)
+    this.multiple = Boolean(options.multiple)
     this._value = String(options.value ?? '')
+    this._files = []
+    this.selectedOptions = options.selectedOptions || []
     this.validity = options.validity || { valid: true }
     this.scrollTop = 0
     this.scrollHeight = options.scrollHeight ?? 0
@@ -90,8 +114,33 @@ class FakeElement {
     this.events = []
     this.onClick = options.onClick || null
     this.onInput = options.onInput || null
+    this.onChange = options.onChange || null
+    this.onBlur = options.onBlur || null
+    this.onFocus = options.onFocus || null
     this.labels = options.labels || []
     this._id = this.attrs.get('id') || ''
+    this._doc = options.doc || null
+  }
+  get childNodes() {
+    return this.children
+  }
+  get isConnected() {
+    if (this.tagName === 'BODY') return true
+    let parent = this.parentElement
+    while (parent) {
+      if (parent.tagName === 'BODY') return true
+      parent = parent.parentElement
+    }
+    return false
+  }
+  get options() {
+    return this.children.filter((c) => c.tagName === 'OPTION')
+  }
+  get files() {
+    return this._files
+  }
+  set files(v) {
+    this._files = v
   }
   get value() {
     return this._value
@@ -112,6 +161,10 @@ class FakeElement {
       this.children.push(node)
     }
     return this
+  }
+  appendChild(node) {
+    this.append(node)
+    return node
   }
   remove() {
     if (!this.parentElement) return
@@ -185,11 +238,22 @@ class FakeElement {
   querySelector(selector) {
     return this.querySelectorAll(selector)[0] || null
   }
-  focus() {}
+  focus() {
+    if (this._doc) this._doc.activeElement = this
+    this.events.push('focus')
+    this.onFocus?.(this)
+  }
+  blur() {
+    if (this._doc && this._doc.activeElement === this) this._doc.activeElement = null
+    this.events.push('blur')
+    this.onBlur?.(this)
+  }
   scrollIntoView() {}
   dispatchEvent(ev) {
     this.events.push(ev?.type || 'event')
     if (ev?.type === 'input') this.onInput?.(this, ev)
+    if (ev?.type === 'change') this.onChange?.(this, ev)
+    if (ev?.type === 'blur') this.onBlur?.(this, ev)
   }
   click() {
     this.clicks++
@@ -203,6 +267,7 @@ class FakeCheckboxInput extends FakeElement {
   }
 }
 Object.setPrototypeOf(FakeCheckboxInput.prototype, FakeElement.prototype)
+Object.setPrototypeOf(FakeSelectElement.prototype, FakeElement.prototype)
 
 function matchSimpleSelector(el, raw) {
   let sel = raw.trim()
@@ -274,6 +339,21 @@ function createContentHarness(initialUrl = 'https://www.facebook.com/marketplace
     URL,
     Date: { now: () => clock },
     Event,
+    InputEvent: class InputEvent {
+      constructor(type, init = {}) {
+        this.type = type
+        Object.assign(this, init)
+      }
+    },
+    DataTransfer: class DataTransfer {
+      constructor() {
+        this.files = []
+        this.items = { add: (file) => this.files.push(file) }
+      }
+    },
+    File,
+    Uint8Array,
+    atob,
     MouseEvent: class MouseEvent {
       constructor(type, init = {}) {
         this.type = type
@@ -315,6 +395,14 @@ function createContentHarness(initialUrl = 'https://www.facebook.com/marketplace
         onMessage: { addListener: () => {} },
         sendMessage: (msg, cb) => {
           runtimeMessages.push(msg)
+          if (msg?.type === 'AUTOFLOW_FETCH_IMAGE') {
+            cb?.({
+              ok: true,
+              dataBase64: Buffer.from('fake-jpeg').toString('base64'),
+              mimeType: 'image/jpeg',
+            })
+            return
+          }
           cb?.({ ok: true })
         },
       },
@@ -350,14 +438,19 @@ function createContentHarness(initialUrl = 'https://www.facebook.com/marketplace
     actionButton,
     inspectActionButton,
     controlEnabled,
+    marketplaceSessionStatus,
     marketplaceStage,
     inspectMarketplaceStage,
     advanceToGroups,
     formValidationIssues,
+    findField,
+    selectOrFill,
+    fill,
     locationTarget,
     locationMatches,
     locationOptionMatches,
     locationCityOnlyMatches,
+    locationInvalid,
     inspectLocationState,
     locationConfirmed,
     selectLocation,
@@ -1431,5 +1524,755 @@ function buildStage2Dom(
   assert.match(h.location.href, /\/marketplace\/item\/777888999\/$/)
   console.log(
     '✓ Cenário 10: Regressão de produção (Criciúma - SC -> Criciúma, Santa Catarina -> exibição Criciúma -> Etapa 2 -> Postar).',
+  )
+}
+
+// Helper to build a realistic full Facebook Marketplace Stage 1 vehicle form for full fill() E2E tests.
+function buildRealisticVehicleStage1(
+  h,
+  {
+    asyncHydrationAfterVehicleType = false,
+    makeEnabledAfterYear = false,
+    modelMountedAfterMake = false,
+    resetMileageOnce = false,
+    locationBehavior = 'reject_city_uf_then_recover_portal', // 'reject_city_uf_then_recover_portal' | 'persistent_invalid' | 'ambiguous'
+    onAdvanceToStage2 = null,
+  } = {},
+) {
+  h.body.children = []
+  let photoCounter = 0
+  let mileageResetDone = false
+  let yearSelectClicks = 0
+  let locationSearchCount = 0
+  const locationQueriesSeen = []
+
+  // Global Facebook top banner with global search combobox (must NEVER trigger ready or be hijacked!).
+  const banner = new FakeElement(
+    'div',
+    { role: 'banner' },
+    { rect: { left: 0, top: 0, width: 1280, height: 52 } },
+  )
+  const globalSearch = new FakeElement(
+    'input',
+    {
+      role: 'combobox',
+      'aria-label': 'Pesquisar no Facebook',
+      placeholder: 'Pesquisar no Facebook',
+    },
+    { rect: { left: 80, top: 8, width: 240, height: 34 }, doc: h.document },
+  )
+  banner.append(globalSearch)
+
+  const main = new FakeElement(
+    'main',
+    { role: 'main' },
+    { rect: { left: 0, top: 56, width: 380, height: 840 } },
+  )
+  const heading = new FakeElement(
+    'h1',
+    {},
+    { text: 'Veículo à venda', rect: { left: 16, top: 72, width: 320, height: 30 } },
+  )
+  const photoCounterLabel = new FakeElement(
+    'div',
+    {},
+    { text: 'Fotos · 0/20', rect: { left: 16, top: 106, width: 220, height: 22 } },
+  )
+  const photoWrap = new FakeElement(
+    'label',
+    {},
+    { text: 'Upload de fotos', rect: { left: 16, top: 130, width: 260, height: 34 } },
+  )
+  const fileInput = new FakeElement(
+    'input',
+    { type: 'file', accept: 'image/*' },
+    {
+      multiple: true,
+      rect: { left: 16, top: 132, width: 200, height: 28 },
+      onChange: () => {
+        photoCounter++
+        photoCounterLabel.textContent = `Fotos · ${photoCounter}/20`
+      },
+    },
+  )
+  photoWrap.append(fileInput)
+
+  const form = new FakeElement(
+    'form',
+    { id: 'vehicle-form' },
+    { rect: { left: 16, top: 170, width: 340, height: 640 } },
+  )
+
+  const makeSelect = (id, labelText, optionsList, top, onSelectChange = null) => {
+    const group = new FakeElement('div', {}, { rect: { left: 16, top, width: 320, height: 46 } })
+    const lbl = new FakeElement(
+      'label',
+      { for: id },
+      { text: labelText, rect: { left: 16, top, width: 320, height: 18 } },
+    )
+    const sel = new FakeSelectElement(
+      { id, 'aria-label': labelText },
+      {
+        rect: { left: 16, top: top + 18, width: 320, height: 26 },
+        doc: h.document,
+        onClick: () => {
+          if (id === 'field-year') yearSelectClicks++
+        },
+        onChange: (self) => {
+          const matched = self.options.find((opt) => opt.value === self.value)
+          self.selectedOptions = matched ? [matched] : []
+          onSelectChange?.(self)
+        },
+      },
+    )
+    sel.append(new FakeElement('option', { value: '' }, { text: 'Selecione', value: '' }))
+    for (const [val, txt] of optionsList) {
+      sel.append(new FakeElement('option', { value: val }, { text: txt, value: val }))
+    }
+    group.append(lbl, sel)
+    return { group, sel }
+  }
+
+  // Comet-style <label><span>Label</span><div><input /></div></label> with NO aria-label on <input>!
+  const makeCometInput = (
+    labelText,
+    top,
+    { tag = 'input', disabled = false, onBlur = null } = {},
+  ) => {
+    const labelWrap = new FakeElement(
+      'label',
+      {},
+      { rect: { left: 16, top, width: 320, height: 46 } },
+    )
+    const span = new FakeElement(
+      'span',
+      {},
+      { text: labelText, rect: { left: 16, top, width: 320, height: 16 } },
+    )
+    const innerDiv = new FakeElement(
+      'div',
+      {},
+      { rect: { left: 16, top: top + 16, width: 320, height: 28 } },
+    )
+    const input = new FakeElement(tag, tag === 'input' ? { type: 'text' } : {}, {
+      disabled,
+      rect: { left: 16, top: top + 16, width: 320, height: 28 },
+      doc: h.document,
+      onBlur,
+    })
+    innerDiv.append(input)
+    labelWrap.append(span, innerDiv)
+    return { wrap: labelWrap, input }
+  }
+
+  const controls = {}
+  let detailsMounted = false
+  let modelMounted = false
+
+  // Floating portal listbox attached to document.body (NO aria-controls on location input!).
+  const portalListbox = new FakeElement(
+    'div',
+    { id: 'fb-location-portal', role: 'listbox', hidden: '' },
+    { display: 'none', rect: { left: 16, top: 680, width: 320, height: 96 } },
+  )
+
+  const locErrorEl = new FakeElement(
+    'div',
+    { id: 'loc-error', role: 'alert', hidden: '' },
+    {
+      display: 'none',
+      text: 'Insira uma localização válida',
+      rect: { left: 16, top: 642, width: 320, height: 20 },
+    },
+  )
+
+  let locationEntityBound = false
+  const showLocError = () => {
+    locErrorEl.removeAttribute('hidden')
+    locErrorEl.style.display = 'block'
+    controls.locationInput?.setAttribute('aria-invalid', 'true')
+    controls.locationInput?.setAttribute('aria-errormessage', 'loc-error')
+  }
+  const clearLocError = () => {
+    locErrorEl.setAttribute('hidden', '')
+    locErrorEl.style.display = 'none'
+    controls.locationInput?.removeAttribute('aria-invalid')
+    controls.locationInput?.removeAttribute('aria-errormessage')
+  }
+
+  const mountModelField = () => {
+    if (modelMounted) return
+    modelMounted = true
+    const model = makeCometInput('Modelo', 312)
+    controls.modelInput = model.input
+    controls.modelSlot.append(model.wrap)
+  }
+
+  const mountVehicleDetails = () => {
+    if (detailsMounted) return
+    detailsMounted = true
+
+    const year = makeSelect(
+      'field-year',
+      'Ano',
+      [
+        ['2023', '2023'],
+        ['2024', '2024'],
+      ],
+      220,
+      () => {
+        if (makeEnabledAfterYear && controls.makeInput) {
+          const changedAt = h.getClock()
+          h.onTick((now) => {
+            if (now >= changedAt + 300) controls.makeInput.disabled = false
+          })
+        }
+      },
+    )
+    controls.yearSelect = year.sel
+
+    const make = makeCometInput('Fabricante', 266, {
+      disabled: makeEnabledAfterYear,
+      onBlur: () => {
+        if (modelMountedAfterMake && controls.makeInput.value) {
+          const filledAt = h.getClock()
+          h.onTick((now) => {
+            if (now >= filledAt + 250) mountModelField()
+          })
+        }
+      },
+    })
+    controls.makeInput = make.input
+
+    const modelSlot = new FakeElement(
+      'div',
+      {},
+      { rect: { left: 16, top: 312, width: 320, height: 46 } },
+    )
+    controls.modelSlot = modelSlot
+    if (!modelMountedAfterMake) mountModelField()
+
+    const mileage = makeCometInput('Quilometragem', 358)
+    controls.mileageInput = mileage.input
+
+    const price = makeCometInput('Preço', 404, {
+      onBlur: () => {
+        // Simulate a transient React re-render wiping Quilometragem right after Preço is filled!
+        if (resetMileageOnce && !mileageResetDone && controls.mileageInput) {
+          mileageResetDone = true
+          controls.mileageInput.value = ''
+        }
+      },
+    })
+    controls.priceInput = price.input
+
+    const transmission = makeSelect(
+      'field-transmission',
+      'Câmbio',
+      [
+        ['automatic', 'Automático'],
+        ['manual', 'Manual'],
+      ],
+      450,
+    )
+    controls.transmissionSelect = transmission.sel
+
+    const fuel = makeSelect(
+      'field-fuel',
+      'Combustível',
+      [
+        ['flex', 'Flex'],
+        ['gasoline', 'Gasolina'],
+      ],
+      496,
+    )
+    const body = makeSelect(
+      'field-body',
+      'Estilo da carroceria',
+      [
+        ['suv', 'SUV'],
+        ['sedan', 'Sedã'],
+      ],
+      542,
+    )
+    const condition = makeSelect(
+      'field-condition',
+      'Condição do veículo',
+      [
+        ['excellent', 'Excelente'],
+        ['good', 'Bom'],
+      ],
+      588,
+    )
+    const extColor = makeSelect(
+      'field-ext-color',
+      'Cor externa',
+      [
+        ['silver', 'Prateado'],
+        ['black', 'Preto'],
+      ],
+      634,
+    )
+    const intColor = makeSelect(
+      'field-int-color',
+      'Cor interna',
+      [
+        ['black', 'Preto'],
+        ['gray', 'Cinza'],
+      ],
+      680,
+    )
+    const desc = makeCometInput('Descrição', 726, { tag: 'textarea' })
+    controls.descInput = desc.input
+
+    // Location wrapper with pre-populated "Criciúma" (exact production initial state!).
+    const locWrap = new FakeElement(
+      'div',
+      {},
+      { rect: { left: 16, top: 600, width: 320, height: 64 } },
+    )
+    const locLabel = new FakeElement(
+      'label',
+      {},
+      { rect: { left: 16, top: 600, width: 320, height: 42 } },
+    )
+    locLabel.append(
+      new FakeElement(
+        'span',
+        {},
+        { text: 'Localização', rect: { left: 16, top: 600, width: 320, height: 16 } },
+      ),
+    )
+    const locInput = new FakeElement(
+      'input',
+      { type: 'text', role: 'combobox', 'aria-expanded': 'false' },
+      {
+        value: 'Criciúma',
+        rect: { left: 16, top: 616, width: 320, height: 26 },
+        doc: h.document,
+        onInput: (el) => {
+          const val = String(el.value || '').trim()
+          locationEntityBound = false
+          if (!val) {
+            portalListbox.setAttribute('hidden', '')
+            portalListbox.style.display = 'none'
+            portalListbox.children = []
+            el.setAttribute('aria-expanded', 'false')
+            return
+          }
+          // Count full query submissions (not intermediate char-by-char prefixes)
+          if (val === 'Criciúma, SC' || val === 'Criciúma' || val === 'Criciúma, Santa Catarina') {
+            locationSearchCount++
+            locationQueriesSeen.push(val)
+          }
+          if (locationBehavior === 'persistent_invalid') {
+            // Facebook ALWAYS rejects location with "Insira uma localização válida" (no usable suggestions).
+            portalListbox.setAttribute('hidden', '')
+            portalListbox.style.display = 'none'
+            portalListbox.children = []
+            el.setAttribute('aria-expanded', 'false')
+            showLocError()
+            return
+          }
+          if (locationBehavior === 'ambiguous') {
+            el.setAttribute('aria-expanded', 'true')
+            portalListbox.removeAttribute('hidden')
+            portalListbox.style.display = 'block'
+            portalListbox.children = [
+              new FakeElement(
+                'div',
+                { role: 'option' },
+                {
+                  text: 'Criciúma, Santa Catarina',
+                  rect: { left: 16, top: 682, width: 320, height: 30 },
+                },
+              ),
+              new FakeElement(
+                'div',
+                { role: 'option' },
+                {
+                  text: 'Criciúma, Santa Catarina, Brasil',
+                  rect: { left: 16, top: 714, width: 320, height: 30 },
+                },
+              ),
+            ]
+            return
+          }
+          // Production bug reproduction:
+          // Typing "Criciúma, SC" fails to open suggestions and leaves Facebook rejecting it with "Insira uma localização válida"!
+          if (val === 'Criciúma, SC') {
+            portalListbox.setAttribute('hidden', '')
+            portalListbox.style.display = 'none'
+            portalListbox.children = []
+            el.setAttribute('aria-expanded', 'false')
+            showLocError()
+            return
+          }
+          // Clearing and typing "Criciúma" (or "Criciúma, Santa Catarina") opens Facebook's floating portal listbox!
+          if (val === 'Criciúma' || val === 'Criciúma, Santa Catarina') {
+            el.setAttribute('aria-expanded', 'true')
+            portalListbox.removeAttribute('hidden')
+            portalListbox.style.display = 'block'
+            portalListbox.children = [
+              new FakeElement(
+                'div',
+                { role: 'option' },
+                {
+                  text: 'Criciúma, Santa Catarina',
+                  rect: { left: 16, top: 682, width: 320, height: 30 },
+                  onClick: () => {
+                    locationEntityBound = true
+                    el.value = 'Criciúma'
+                    el.setAttribute('aria-expanded', 'false')
+                    portalListbox.setAttribute('hidden', '')
+                    portalListbox.style.display = 'none'
+                    clearLocError()
+                    controls.advanceBtn.setAttribute('aria-disabled', 'false')
+                    controls.advanceBtn.setAttribute('tabindex', '0')
+                  },
+                },
+              ),
+              new FakeElement(
+                'div',
+                { role: 'option' },
+                {
+                  text: 'Criciúma, Paraná',
+                  rect: { left: 16, top: 714, width: 320, height: 30 },
+                },
+              ),
+            ]
+          }
+        },
+        onBlur: () => {
+          if (!locationEntityBound) showLocError()
+        },
+      },
+    )
+    locLabel.append(locInput)
+    locWrap.append(locLabel, locErrorEl)
+    controls.locationInput = locInput
+
+    form.append(
+      year.group,
+      make.wrap,
+      modelSlot,
+      mileage.wrap,
+      price.wrap,
+      transmission.group,
+      fuel.group,
+      body.group,
+      condition.group,
+      extColor.group,
+      intColor.group,
+      desc.wrap,
+      locWrap,
+    )
+  }
+
+  const vehicleType = makeSelect(
+    'field-vehicle-type',
+    'Tipo de veículo',
+    [
+      ['car', 'Carro/picape'],
+      ['moto', 'Motocicleta'],
+    ],
+    172,
+    () => {
+      if (asyncHydrationAfterVehicleType) {
+        const pickedAt = h.getClock()
+        h.onTick((now) => {
+          if (now >= pickedAt + 700) mountVehicleDetails()
+        })
+      }
+    },
+  )
+  controls.vehicleTypeSelect = vehicleType.sel
+  form.append(vehicleType.group)
+
+  const footer = new FakeElement(
+    'div',
+    { id: 'stage1-footer' },
+    { rect: { left: 16, top: 780, width: 320, height: 48 } },
+  )
+  const advanceBtn = new FakeElement(
+    'div',
+    {
+      id: 'btn-advance',
+      role: 'button',
+      'aria-label': 'Avançar',
+      'aria-disabled': 'true',
+      tabindex: '-1',
+    },
+    {
+      text: 'Avançar',
+      rect: { left: 20, top: 786, width: 310, height: 38 },
+      onClick: () => {
+        if (advanceBtn.getAttribute('aria-disabled') === 'true') return
+        onAdvanceToStage2?.()
+      },
+    },
+  )
+  controls.advanceBtn = advanceBtn
+  footer.append(advanceBtn)
+  main.append(heading, photoCounterLabel, photoWrap, form, footer)
+  h.body.append(banner, main, portalListbox)
+
+  if (!asyncHydrationAfterVehicleType) mountVehicleDetails()
+
+  return {
+    banner,
+    main,
+    form,
+    controls,
+    getYearSelectClicks: () => yearSelectClicks,
+    getLocationSearchCount: () => locationSearchCount,
+    getLocationQueriesSeen: () => [...locationQueriesSeen],
+  }
+}
+
+const sampleVehicleTask = (jobId) => ({
+  jobId,
+  document: '/marketplace/create/vehicle',
+  documentId: `doc-${jobId}`,
+  vehicle: {
+    vehicleType: 'Carro/picape',
+    year: 2024,
+    make: 'Toyota',
+    model: 'Corolla XEi 2.0',
+    km: 45000,
+    price: 129900,
+    transmission: 'Automático',
+    fuelType: 'Flex',
+    bodyType: 'Sedã',
+    condition: 'Excelente',
+    exteriorColor: 'Prateado',
+    interiorColor: 'Preto',
+    description: 'Veículo revisado com procedência.',
+    location: 'Criciúma - SC',
+    images: [{ url: 'http://127.0.0.1:3333/photo-1.jpg', name: 'foto-1.jpg' }],
+  },
+  automation: {
+    autoAdvance: true,
+    fillGroups: true,
+    targetGroups: ['Grupo Veículos 1', 'Grupo Veículos 2'],
+    autoPublish: true,
+  },
+})
+
+// ---------------------------------------------------------------------------
+// Test 11: Regressão produção — "Criciúma, SC" rejeitado com "Insira uma localização válida"
+// -> recuperação automática limitada limpa campo, digita "Criciúma", seleciona no portal -> publica em Full
+// ---------------------------------------------------------------------------
+{
+  const h = createContentHarness('https://www.facebook.com/marketplace/create/vehicle')
+  let stage2 = null
+  const env = buildRealisticVehicleStage1(h, {
+    locationBehavior: 'reject_city_uf_then_recover_portal',
+    onAdvanceToStage2: () => {
+      stage2 = buildStage2Dom(h.body, h.document, h.location, {
+        groupCount: 3,
+        onPublish: () => {
+          h.location.setUrl('https://www.facebook.com/marketplace/item/888999111/')
+        },
+      })
+    },
+  })
+
+  const task = sampleVehicleTask(501)
+  await h.api.fill(task)
+
+  const resultMsg = h.runtimeMessages.find((m) => m.type === 'AUTOFLOW_FILL_RESULT')
+  assert.ok(resultMsg, 'fill() must report AUTOFLOW_FILL_RESULT')
+  const report = resultMsg.report
+  assert.equal(report.filledCount, 15, 'All 14 fields + Fotos must be confirmed after recovery')
+  assert.equal(report.totalCount, 15)
+  assert.deepEqual([...report.missing], [])
+  assert.equal(report.advanced, true)
+  assert.equal(report.published, true)
+  assert.equal(env.controls.advanceBtn.clicks, 1)
+  assert.equal(stage2.publishBtn.clicks, 1)
+  assert.ok(
+    env.getLocationQueriesSeen().includes('Criciúma, SC') &&
+      env.getLocationQueriesSeen().includes('Criciúma'),
+    'Must attempt recovery with alternate query after Criciúma, SC rejection',
+  )
+  assert.ok(
+    report.diagnostics.some(
+      (d) =>
+        d.code === 'location_recovery_attempted' &&
+        d.index === 1 &&
+        d.matched === 1 &&
+        d.locationMatchMode === 2 &&
+        d.locationProofState === 2 &&
+        d.locationInvalid === 0,
+    ),
+    'Diagnostics must record bounded location recovery evidence',
+  )
+  console.log(
+    '✓ Cenário 11: Regressão "Criciúma, SC" rejeitado ("Insira uma localização válida") recuperado via portal e publicado em modo Full.',
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Test 12: Bloqueio de segurança estrito — "Insira uma localização válida" persistente e ambiguidade
+// ---------------------------------------------------------------------------
+{
+  // 12A: Persistent native validation rejection must NEVER accept "Criciúma, SC", respect retry cap, and block Avançar/Postar.
+  const hInvalid = createContentHarness('https://www.facebook.com/marketplace/create/vehicle')
+  const envInvalid = buildRealisticVehicleStage1(hInvalid, {
+    locationBehavior: 'persistent_invalid',
+  })
+  const taskInvalid = sampleVehicleTask(502)
+  await hInvalid.api.fill(taskInvalid)
+
+  const invalidMsg = hInvalid.runtimeMessages.find((m) => m.type === 'AUTOFLOW_FILL_RESULT')
+  assert.ok(invalidMsg)
+  assert.equal(invalidMsg.report.advanced, false)
+  assert.equal(invalidMsg.report.published, false)
+  assert.equal(invalidMsg.report.publishAttempted, false)
+  assert.ok(invalidMsg.report.missing.includes('Localização'))
+  assert.equal(
+    envInvalid.controls.advanceBtn.clicks,
+    0,
+    'Avançar must NEVER be clicked when location is invalid',
+  )
+  assert.ok(
+    new Set(envInvalid.getLocationQueriesSeen()).size <= 3,
+    `Bounded distinct location queries exceeded: ${envInvalid.getLocationQueriesSeen().join(' | ')}`,
+  )
+  const recoveryEvents = invalidMsg.report.diagnostics.filter(
+    (d) => d.code === 'location_recovery_attempted',
+  )
+  assert.equal(recoveryEvents.length, 2, 'Must run at most 2 bounded recovery attempts (3 total)')
+  assert.ok(
+    invalidMsg.report.diagnostics.some(
+      (d) =>
+        d.code === 'location_checked' &&
+        d.matched === 0 &&
+        d.locationInvalid === 1 &&
+        d.locationFailureCode === 8,
+    ),
+    'Diagnostics must report native_validation_rejected (code 8) and locationInvalid=1',
+  )
+
+  // 12B: Ambiguous duplicate city+state options MUST NOT retry and MUST block Avançar.
+  const hAmb = createContentHarness('https://www.facebook.com/marketplace/create/vehicle')
+  const envAmb = buildRealisticVehicleStage1(hAmb, {
+    locationBehavior: 'ambiguous',
+  })
+  const taskAmb = sampleVehicleTask(503)
+  await hAmb.api.fill(taskAmb)
+
+  const ambMsg = hAmb.runtimeMessages.find((m) => m.type === 'AUTOFLOW_FILL_RESULT')
+  assert.ok(ambMsg)
+  assert.equal(ambMsg.report.advanced, false)
+  assert.equal(ambMsg.report.published, false)
+  assert.equal(envAmb.controls.advanceBtn.clicks, 0)
+  assert.equal(
+    ambMsg.report.diagnostics.filter((d) => d.code === 'location_recovery_attempted').length,
+    0,
+    'Ambiguous duplicate location options must NEVER trigger recovery retries',
+  )
+  assert.ok(
+    ambMsg.report.diagnostics.some(
+      (d) => d.code === 'location_checked' && d.matched === 0 && d.locationFailureCode === 6,
+    ),
+  )
+  console.log(
+    '✓ Cenário 12: Bloqueio estrito para "Insira uma localização válida" persistente (com limite de tentativas) e ambiguidade.',
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Test 13: Regressão produção — Banner global + carregamento assíncrono + dependências Ano/Fabricante/Modelo
+// + reset transitório de Quilometragem + <label> Comet sem aria-label (sem sequestrar combobox vizinho)
+// ---------------------------------------------------------------------------
+{
+  const h = createContentHarness('https://www.facebook.com/marketplace/create/vehicle')
+
+  // 13A: Page shell has ONLY Facebook's global banner search combobox before Marketplace form loads.
+  h.body.children = []
+  const bannerOnly = new FakeElement(
+    'div',
+    { role: 'banner' },
+    { rect: { left: 0, top: 0, width: 1280, height: 52 } },
+  )
+  bannerOnly.append(
+    new FakeElement(
+      'input',
+      { role: 'combobox', 'aria-label': 'Pesquisar no Facebook' },
+      { rect: { left: 80, top: 8, width: 240, height: 34 } },
+    ),
+  )
+  h.body.append(bannerOnly)
+  assert.equal(
+    h.api.marketplaceSessionStatus().ready,
+    false,
+    'Global Facebook search combobox in banner must NOT mark Marketplace vehicle form ready',
+  )
+  assert.equal(
+    h.api.marketplaceStage(),
+    'unknown',
+    'Stage must stay unknown while only banner search combobox exists',
+  )
+
+  // 13B: Realistic async form hydration + field dependencies + transient Quilometragem wipe.
+  let stage2 = null
+  const env = buildRealisticVehicleStage1(h, {
+    asyncHydrationAfterVehicleType: true,
+    makeEnabledAfterYear: true,
+    modelMountedAfterMake: true,
+    resetMileageOnce: true,
+    locationBehavior: 'reject_city_uf_then_recover_portal',
+    onAdvanceToStage2: () => {
+      stage2 = buildStage2Dom(h.body, h.document, h.location, {
+        groupCount: 2,
+        onPublish: () => {
+          h.location.setUrl('https://www.facebook.com/marketplace/item/999000222/')
+        },
+      })
+    },
+  })
+  assert.equal(h.api.marketplaceSessionStatus().ready, true)
+  assert.equal(h.api.marketplaceStage(), 'details')
+
+  const task = sampleVehicleTask(504)
+  await h.api.fill(task)
+
+  const msg = h.runtimeMessages.find((m) => m.type === 'AUTOFLOW_FILL_RESULT')
+  assert.ok(msg)
+  const report = msg.report
+  assert.equal(
+    report.filledCount,
+    15,
+    'All 15 items (Fabricante, Modelo, Quilometragem, Localização, Fotos) must be confirmed',
+  )
+  assert.deepEqual([...report.missing], [])
+  assert.equal(env.controls.makeInput.value, 'Toyota')
+  assert.equal(env.controls.modelInput.value, 'Corolla XEi 2.0')
+  assert.equal(env.controls.mileageInput.value, '45000')
+  assert.equal(env.controls.locationInput.value, 'Criciúma')
+  assert.equal(
+    env.getYearSelectClicks(),
+    0,
+    'selectOrFill on Fabricante/Modelo must NEVER hijack the adjacent Ano combobox',
+  )
+  assert.ok(
+    report.diagnostics.some((d) => d.code === 'form_hydrated' && d.matched === 1),
+    'Must record form_hydrated evidence after Tipo de veículo',
+  )
+  assert.ok(
+    report.diagnostics.some((d) => d.code === 'fields_revalidated'),
+    'Must record real DOM revalidation evidence',
+  )
+  assert.ok(
+    report.diagnostics.some((d) => d.code === 'field_recovery_attempted' && d.count === 14),
+    'Must record bounded automatic recovery restoring transiently wiped Quilometragem',
+  )
+  assert.equal(report.advanced, true)
+  assert.equal(report.published, true)
+  assert.equal(stage2.publishBtn.clicks, 1)
+  console.log(
+    '✓ Cenário 13: Regressão carregamento assíncrono, dependências (Tipo -> Ano -> Fabricante -> Modelo), recuperação de Quilometragem e isolamento do banner.',
   )
 }
