@@ -36,3 +36,5 @@ Todos os componentes de interface devem reutilizar os primitivos canônicos de [
   - Preferir dicas curtas sob demanda via `HelpTip` em vez de parágrafos corridos permanentes sobre formulários.
 - **Paleta de comandos (`CommandPalette`, introduzida no PR B):**
   - Acionada por `Ctrl+K` / `⌘K` ou pelo botão discreto na barra superior; permite saltar entre as 8 páginas, abrir subáreas (`Campanhas`, `Equipe e contas`) e alternar tema/sidebar pelo teclado.
+- **Sistema de temas (`ThemeProvider`, `useTheme`, `ThemeSelector`, introduzidos no PR D):**
+  - Catálogo centralizado em [`src/ui/themes.ts`](../src/ui/themes.ts), contexto global em [`src/ui/theme-provider.tsx`](../src/ui/theme-provider.tsx) e seletor categorizado em [`src/ui/ThemeSelector.tsx`](../src/ui/ThemeSelector.tsx) dentro de `Configurações → Aparência`, com miniaturas ao vivo, swatches, badge `Ativo`, aplicação instantânea e botão `Restaurar padrão`. Todo novo componente deve consumir exclusivamente tokens `--af-*` para compatibilidade automática com os 10 temas.

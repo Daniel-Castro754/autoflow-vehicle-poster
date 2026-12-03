@@ -45,6 +45,7 @@ import {
 } from './api-client'
 import { formatSyncClock } from './ui/format'
 import { CommandPalette } from './ui/CommandPalette'
+import { useTheme } from './ui/theme-context'
 import {
   NAV_GROUPS,
   canAccessPage,
@@ -224,9 +225,7 @@ export default function App() {
   const [toast, setToast] = useState<{ message: string; tone: ToastTone } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
   const [organizationName, setOrganizationName] = useState('AutoPrime Veículos')
-  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
-    localStorage.getItem('autoflow_theme') === 'dark' ? 'dark' : 'light',
-  )
+  const { themeId, mode: theme, setMode: changeTheme, setThemeId, resetTheme } = useTheme()
   const [notificationsOpen, setNotificationsOpen] = useState(false)
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
@@ -562,11 +561,6 @@ export default function App() {
       controller.abort()
     }
   }, [token, clearSession, markApiHealth, markApiHealthy, notify])
-
-  function changeTheme(next: 'light' | 'dark') {
-    setTheme(next)
-    localStorage.setItem('autoflow_theme', next)
-  }
 
   function toggleSidebarCollapsed() {
     setSidebarCollapsed((prev) => {
@@ -1211,6 +1205,9 @@ export default function App() {
             onSaved={loadOrganizationName}
             theme={theme}
             onThemeChange={changeTheme}
+            activeThemeId={themeId}
+            onSelectTheme={setThemeId}
+            onResetTheme={resetTheme}
             requestedArea={settingsAreaRequest}
             onAreaChange={setActiveSettingsArea}
             teamArea={

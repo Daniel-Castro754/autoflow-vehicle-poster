@@ -681,30 +681,21 @@ td {
   min-height: 100vh;
   display: grid;
   grid-template-columns: minmax(340px, 42%) 1fr;
-  background: #fff;
+  background: var(--af-bg, #f8fafc);
 }
 .login-aside {
-  background: linear-gradient(145deg, #102c27, #174a3e);
-  color: #fff;
+  background: var(--af-sidebar-bg, #0d161d);
+  color: var(--af-sidebar-active-text, #f1f5f9);
   padding: 46px 56px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   position: relative;
   overflow: hidden;
+  border-right: 1px solid var(--af-sidebar-border, #1d2b35);
 }
 .login-aside:after {
-  content: '';
-  position: absolute;
-  width: 430px;
-  height: 430px;
-  border: 1px solid #77cbb344;
-  border-radius: 50%;
-  right: -210px;
-  bottom: -150px;
-  box-shadow:
-    0 0 0 70px #4db7950b,
-    0 0 0 140px #4db79508;
+  content: none;
 }
 .brand.light {
   padding: 0;

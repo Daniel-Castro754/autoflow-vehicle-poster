@@ -58,6 +58,8 @@ import { ListingExpiryPanel } from './ListingExpiryPanel'
 import { TelegramMonitorSettings } from './TelegramMonitorSettings'
 import { CommanderSettingsPanel } from './CommanderSettingsPanel'
 import { KpiCard, KpiGrid, StatusBadge } from './ui'
+import { ThemeSelector } from './ui/ThemeSelector'
+import { type OfficialThemeId, type ThemeId } from './ui/themes'
 
 type ApiFn = <T = Record<string, unknown>>(path: string, options?: RequestInit) => Promise<T>
 type Vehicle = {
@@ -3649,6 +3651,9 @@ export function SettingsView({
   onSaved,
   theme,
   onThemeChange,
+  activeThemeId,
+  onSelectTheme,
+  onResetTheme,
   teamArea,
   requestedArea,
   onAreaChange,
@@ -3657,6 +3662,9 @@ export function SettingsView({
   onSaved: () => void
   theme: 'light' | 'dark'
   onThemeChange: (theme: 'light' | 'dark') => void
+  activeThemeId?: ThemeId | undefined
+  onSelectTheme?: ((id: OfficialThemeId) => void) | undefined
+  onResetTheme?: (() => void) | undefined
   teamArea?: ReactNode
   requestedArea?: { area: 'general' | 'team'; nonce: number } | undefined
   onAreaChange?: ((area: 'general' | 'team') => void) | undefined
@@ -4959,7 +4967,10 @@ export function SettingsView({
             </div>
             <div className="settings-content">
               <h2>Aparência</h2>
-              <p>O tema é salvo somente neste navegador.</p>
+              <p>
+                Escolha o modo claro/escuro ou uma das 10 paletas oficiais do AutoFlow. A
+                preferência é salva apenas neste navegador.
+              </p>
               <div className="theme-options">
                 <button
                   type="button"
@@ -4992,6 +5003,13 @@ export function SettingsView({
                   <Check />
                 </button>
               </div>
+              <ThemeSelector
+                activeThemeId={
+                  activeThemeId ?? (theme === 'dark' ? 'autoflow-original' : 'autoflow-light')
+                }
+                onSelectTheme={(id) => onSelectTheme?.(id)}
+                onResetDefault={() => onResetTheme?.()}
+              />
             </div>
           </article>
           <article id="settings-security" className="settings-card security-settings">
