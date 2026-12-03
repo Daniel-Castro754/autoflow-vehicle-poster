@@ -36,12 +36,13 @@
 
 .gi-btn--primary {
   background: var(--af-primary);
-  color: #ffffff;
+  color: var(--af-primary-text);
   border: 1px solid var(--af-primary);
 }
 
 .gi-btn--primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: var(--af-primary-hover);
+  border-color: var(--af-primary-hover);
 }
 
 .gi-btn--secondary {

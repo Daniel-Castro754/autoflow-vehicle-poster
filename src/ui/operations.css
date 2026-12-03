@@ -12,15 +12,16 @@
 
 .overview-page .overview-inventory-summary {
   display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.2fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
   align-items: center;
-  gap: 14px 20px;
+  gap: 14px 24px;
   margin-bottom: 0;
-  padding: 13px 16px;
+  padding: 14px 16px;
 }
 
 .overview-page .overview-inventory-summary strong {
   font-size: clamp(20px, 1.8vw, 24px);
+  font-variant-numeric: tabular-nums;
 }
 
 .overview-page .overview-publication-progress {
@@ -31,6 +32,7 @@
 
 .overview-page .overview-publication-progress strong {
   font-size: 16px;
+  font-variant-numeric: tabular-nums;
 }
 
 .overview-dist-bar {
@@ -47,11 +49,11 @@
 }
 
 .overview-dist-seg--ready {
-  background: #2b82c9;
+  background: var(--af-info);
 }
 
 .overview-dist-seg--draft {
-  background: #91a4a8;
+  background: var(--af-muted);
 }
 
 .overview-dist-seg--att {
@@ -113,14 +115,14 @@
   margin-bottom: 0;
 }
 
-/* OverviewPriorities compactado */
+/* OverviewPriorities sem cards aninhados: linhas limpas separadas por borda sutil */
 .overview-page .overview-priorities {
   margin-bottom: 0;
-  padding: 12px 14px;
+  padding: 14px 16px;
 }
 
 .overview-page .overview-section-heading {
-  margin-bottom: 10px;
+  margin-bottom: 8px;
   align-items: center;
 }
 
@@ -131,14 +133,24 @@
 
 .overview-page .overview-priority-list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 8px;
+  grid-template-columns: 1fr;
+  gap: 0;
+  border-top: 1px solid var(--af-border);
 }
 
 .overview-page .overview-priority-item {
   grid-template-columns: 30px minmax(0, 1fr) auto;
   gap: 10px;
-  padding: 8px 10px;
+  padding: 9px 2px;
+  border: 0;
+  border-bottom: 1px solid var(--af-border);
+  border-radius: 0;
+  background: transparent;
+}
+
+.overview-page .overview-priority-item:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
 }
 
 .overview-page .overview-priority-icon {
@@ -621,6 +633,68 @@
   .overview-page .overview-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* Design System 1.0: tabelas 44px, tabular-nums e paridade dark total em Veículos/Visão geral/Publicações */
+.overview-recent-table td,
+.vehicles-page table td,
+.publications-page table td {
+  height: var(--af-table-row-h);
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-recent-thumb {
+  background: var(--af-surface-muted);
+  border: 1px solid var(--af-border);
+  color: var(--af-muted);
+}
+
+.theme-dark .overview-recent-thumb,
+.theme-dark .vehicles-page .car-thumb,
+.theme-dark .vehicles-page .vehicle-grid-card__media {
+  background: var(--af-surface-raised) !important;
+  border: 1px solid var(--af-border);
+  color: var(--af-muted);
+}
+
+.theme-dark .vehicles-page .seller > span {
+  background: var(--af-surface-raised);
+  border: 1px solid var(--af-border);
+  color: var(--af-text);
+}
+
+.theme-dark .vehicles-page .badge.pronto {
+  background: var(--af-ok-bg);
+  border: 1px solid var(--af-ok-border);
+  color: var(--af-ok-fg);
+}
+
+.theme-dark .vehicles-page .badge.pronto .dot {
+  background: var(--af-ok-fg);
+}
+
+.theme-dark .vehicles-page .badge.publicado {
+  background: var(--af-info-bg);
+  border: 1px solid var(--af-info-border);
+  color: var(--af-info-fg);
+}
+
+.theme-dark .vehicles-page .badge.atencao {
+  background: var(--af-danger-bg);
+  border: 1px solid var(--af-danger-border);
+  color: var(--af-danger-fg);
+}
+
+.theme-dark .vehicles-page .badge.rascunho,
+.theme-dark .vehicles-page .badge.vendido {
+  background: var(--af-neutral-bg);
+  border: 1px solid var(--af-neutral-border);
+  color: var(--af-neutral-fg);
+}
+
+.theme-dark .vehicles-page .vehicle-grid-card {
+  background: var(--af-surface);
+  border-color: var(--af-border);
 }
 
 @media (max-width: 700px) {

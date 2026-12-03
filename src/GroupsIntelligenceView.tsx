@@ -542,7 +542,7 @@ export function GroupsIntelligenceView({
     <section className="content groups-intelligence-page">
       <PageHeader
         kicker="MARKETPLACE · MONITORAMENTO"
-        title="Central de Grupos"
+        title="Grupos"
         subtitle="Coleta automática de membros, histórico de crescimento, cobertura por perfil e publicações confirmadas."
         actions={
           <div className="gi-header-actions">

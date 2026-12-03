@@ -567,8 +567,8 @@ export function AiCenterView({
     <section className="content ai-center-page">
       <div className="title-row">
         <div>
-          <span className="page-kicker">OPERAÇÕES AUTÔNOMAS</span>
-          <h1>Central de IA</h1>
+          <span className="page-kicker">AUTOMAÇÃO</span>
+          <h1>Central de automação</h1>
           <p>Leitura de anúncios, piloto automático de publicações e orquestração inteligente.</p>
         </div>
         <div className="title-actions">

@@ -416,7 +416,7 @@ export function OverviewView({
         <div className="overview-publication-progress">
           <div>
             <strong>{publishedPercent}%</strong>
-            <span>do estoque publicado</span>
+            <StatusBadge tone={published > 0 ? 'ok' : 'neutral'}>do estoque publicado</StatusBadge>
           </div>
           {total > 0 ? (
             <>
@@ -473,31 +473,6 @@ export function OverviewView({
               <span style={{ width: '0%' }} />
             </div>
           )}
-        </div>
-        <div className="overview-automation-box">
-          <div className="overview-automation-box__head">
-            <span className="overview-automation-box__title">Situação da automação</span>
-            <StatusBadge
-              tone={
-                onlineProfiles === null
-                  ? 'neutral'
-                  : onlineProfiles > 0
-                    ? 'ok'
-                    : totalProfiles && totalProfiles > 0
-                      ? 'warning'
-                      : 'neutral'
-              }
-            >
-              {onlineProfiles === null
-                ? 'Consultando'
-                : `${onlineProfiles}/${totalProfiles} online`}
-            </StatusBadge>
-          </div>
-          <p>
-            {pubStats
-              ? `${pendingJobs} na fila · ${executingProfiles} em execução · ${completedJobs} concluídas`
-              : 'Acompanhamento de fila e executores em tempo real.'}
-          </p>
         </div>
       </div>
 
@@ -657,19 +632,19 @@ export function OverviewView({
               </div>
               <ExternalLink size={14} />
             </button>
-            <button type="button" onClick={() => navigate('Central de IA')}>
+            <button type="button" onClick={() => navigate('Central de automação')}>
               <Bot size={17} />
               <div>
-                <strong>Central de IA</strong>
+                <strong>Central de automação</strong>
                 <small>Piloto, descrições e diagnóstico</small>
               </div>
               <ExternalLink size={14} />
             </button>
             {canManage && (
-              <button type="button" onClick={() => navigate('Saúde e autonomia')}>
+              <button type="button" onClick={() => navigate('Saúde do sistema')}>
                 <ShieldCheck size={17} />
                 <div>
-                  <strong>Saúde e autonomia</strong>
+                  <strong>Saúde do sistema</strong>
                   <small>Políticas centrais e perfis executores</small>
                 </div>
                 <ExternalLink size={14} />
