@@ -329,23 +329,78 @@
     return valuesFor(expected).some((candidate) => fuzzyMatch(current, candidate))
   }
 
-  function controlValueCandidates(element) {
-    if (!element) return []
-    if (typeof HTMLSelectElement === 'function' && element instanceof HTMLSelectElement)
-      return [element.selectedOptions?.[0]?.textContent, element.value].filter(
-        (v) => v !== undefined && v !== null && v !== '',
-      )
+  const UNSELECTED_PLACEHOLDERS = new Set([
+    'selecione',
+    'selecionar',
+    'selecione uma opcao',
+    'escolher',
+    'select',
+    'select an option',
+    'choose',
+    'selecciona',
+    'seleccionar',
+    'elegir',
+    'nenhum',
+    'none',
+  ])
+
+  function stripControlLabelPrefix(rawValue, labels = []) {
+    let text = normalize(rawValue).replace(/(?: obrigatorio| required| opcional| optional)+$/, '')
+    if (!text) return ''
+    const keys = [...new Set((labels || []).map(normalize).filter(Boolean))].sort(
+      (a, b) => b.length - a.length,
+    )
+    let stripped = true
+    while (stripped && text) {
+      stripped = false
+      for (const key of keys) {
+        if (text === key) return ''
+        if (text.startsWith(key + ' ')) {
+          text = text.slice(key.length + 1).trim()
+          stripped = true
+          break
+        }
+      }
+    }
+    text = text.replace(/(?: obrigatorio| required| opcional| optional)+$/, '').trim()
+    if (!text || UNSELECTED_PLACEHOLDERS.has(text)) return ''
+    return text
+  }
+
+  function isDirectValueControl(element) {
+    if (!element) return false
     if (
       (typeof HTMLInputElement === 'function' && element instanceof HTMLInputElement) ||
-      (typeof HTMLTextAreaElement === 'function' && element instanceof HTMLTextAreaElement)
+      (typeof HTMLTextAreaElement === 'function' && element instanceof HTMLTextAreaElement) ||
+      (typeof HTMLSelectElement === 'function' && element instanceof HTMLSelectElement)
     )
-      return [element.value]
-    if (element?.tagName === 'INPUT' || element?.tagName === 'TEXTAREA') return [element.value]
-    if (element?.tagName === 'SELECT')
-      return [element.selectedOptions?.[0]?.textContent, element.value].filter(
-        (v) => v !== undefined && v !== null && v !== '',
-      )
-    return [
+      return true
+    return ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName)
+  }
+
+  function controlValueCandidates(element, labels = []) {
+    if (!element) return []
+    if (
+      (typeof HTMLSelectElement === 'function' && element instanceof HTMLSelectElement) ||
+      element?.tagName === 'SELECT'
+    ) {
+      const selected = element.selectedOptions?.[0]
+      if (selected && selected.value === '') return []
+      return [selected?.textContent, element.value]
+        .filter((v) => v !== undefined && v !== null && String(v).trim() !== '')
+        .filter((v) => !UNSELECTED_PLACEHOLDERS.has(normalize(v)))
+    }
+    if (
+      (typeof HTMLInputElement === 'function' && element instanceof HTMLInputElement) ||
+      (typeof HTMLTextAreaElement === 'function' && element instanceof HTMLTextAreaElement) ||
+      element?.tagName === 'INPUT' ||
+      element?.tagName === 'TEXTAREA'
+    ) {
+      return element.value !== undefined && element.value !== null && String(element.value) !== ''
+        ? [element.value]
+        : []
+    }
+    const raw = [
       ...new Set(
         [
           element.getAttribute?.('aria-valuetext'),
@@ -355,17 +410,54 @@
         ].filter((v) => v !== undefined && v !== null && String(v).trim() !== ''),
       ),
     ]
+    if (!labels || !labels.length) return raw
+    return [...new Set(raw.map((item) => stripControlLabelPrefix(item, labels)).filter(Boolean))]
   }
 
-  function controlMatchesValue(element, expected) {
-    return controlValueCandidates(element).some((candidate) => valueMatches(candidate, expected))
+  function observeControl(element, labels = []) {
+    if (!element) {
+      return {
+        found: false,
+        expanded: false,
+        disabled: false,
+        invalid: true,
+        observedValues: [],
+        hasValue: false,
+        matches: () => false,
+      }
+    }
+    const expanded = element.getAttribute?.('aria-expanded') === 'true'
+    const disabled =
+      typeof controlDisabled === 'function' ? controlDisabled(element) : Boolean(element.disabled)
+    const invalid = typeof controlInvalid === 'function' ? controlInvalid(element) : false
+    // An open combobox is mid-selection, not a committed valid value.
+    const observedValues =
+      expanded && !isDirectValueControl(element) ? [] : controlValueCandidates(element, labels)
+    return {
+      found: true,
+      expanded,
+      disabled,
+      invalid,
+      observedValues,
+      hasValue: observedValues.length > 0,
+      matches: (expected) =>
+        Boolean(
+          !invalid &&
+          !(expanded && !isDirectValueControl(element)) &&
+          observedValues.some((candidate) => valueMatches(candidate, expected)),
+        ),
+    }
+  }
+
+  function controlMatchesValue(element, expected, labels = []) {
+    return observeControl(element, labels).matches(expected)
   }
 
   async function confirmField(labels, value, selector) {
     return Boolean(
       await waitForDom(() => {
         const current = findField(labels, selector)
-        return current && !controlInvalid(current) && controlMatchesValue(current, value)
+        return current && controlMatchesValue(current, value, labels)
       }, 2200),
     )
   }
@@ -584,21 +676,69 @@
     return confirmField(labels, value, TEXT_FIELD_CONTROLS)
   }
 
+  function dedupeTopLevelOptions(root, selector) {
+    if (!root || typeof root.querySelectorAll !== 'function') return []
+    const all = [...root.querySelectorAll(selector)].filter(visible)
+    const set = new Set(all)
+    return all.filter((el) => {
+      let cur = el.parentElement
+      while (cur && cur !== root) {
+        if (set.has(cur)) return false
+        cur = cur.parentElement
+      }
+      return true
+    })
+  }
+
+  function optionClickTarget(optionEl) {
+    if (!optionEl || typeof optionEl.querySelectorAll !== 'function') return optionEl
+    const nested = [...optionEl.querySelectorAll('[role="option"]')].filter(visible)
+    return nested.length ? nested[nested.length - 1] : optionEl
+  }
+
+  function optionIsSelected(optionEl) {
+    if (!optionEl) return false
+    const check = (el) =>
+      el?.getAttribute?.('aria-selected') === 'true' ||
+      el?.getAttribute?.('aria-checked') === 'true'
+    if (check(optionEl)) return true
+    const inner = optionClickTarget(optionEl)
+    if (inner && inner !== optionEl && check(inner)) return true
+    const parentOpt = optionEl.parentElement?.closest?.('[role="option"]')
+    return Boolean(parentOpt && check(parentOpt))
+  }
+
+  function listboxIsBusy(list) {
+    if (!list) return false
+    if (list.getAttribute?.('aria-busy') === 'true') return true
+    return [...(list.querySelectorAll?.('[role="progressbar"],[aria-busy="true"]') || [])].some(
+      (el) =>
+        visible(el) &&
+        (el.getAttribute?.('role') === 'progressbar' || el.getAttribute?.('aria-busy') === 'true'),
+    )
+  }
+
   function optionCandidates(trigger) {
-    const controlledId =
-      trigger.getAttribute?.('aria-controls') || trigger.getAttribute?.('aria-owns')
-    const controlled = controlledId ? document.getElementById(controlledId) : null
-    const roots =
-      controlled && visible(controlled)
-        ? [controlled]
-        : [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(visible)
-    const roleOptions = roots
-      .flatMap((root) => [
-        ...root.querySelectorAll('[role="option"],[role="menuitemradio"],[role="menuitem"]'),
-      ])
-      .filter(visible)
+    const controlledIds = String(
+      trigger.getAttribute?.('aria-controls') || trigger.getAttribute?.('aria-owns') || '',
+    )
+      .split(/\s+/)
+      .filter(Boolean)
+    const controlledRoots = controlledIds
+      .map((id) => document.getElementById(id))
+      .filter((el) => el && visible(el))
+    const roots = controlledRoots.length
+      ? controlledRoots
+      : [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(visible)
+    if (roots.some(listboxIsBusy)) return []
+    const roleOptions = roots.flatMap((root) =>
+      dedupeTopLevelOptions(root, '[role="option"],[role="menuitemradio"],[role="menuitem"]'),
+    )
     if (roleOptions.length) return roleOptions
-    return [...document.querySelectorAll('[role="option"],[role="menuitemradio"]')].filter(visible)
+    return dedupeTopLevelOptions(
+      document.body || document,
+      '[role="option"],[role="menuitemradio"]',
+    )
   }
 
   function scrollOpenList(trigger) {
@@ -661,6 +801,7 @@
         control.getAttribute('aria-label'),
         control.getAttribute('name'),
         ...(control.labels ? [...control.labels].map((label) => label.textContent) : []),
+        ...(control.tagName === 'LABEL' ? [control.innerText || control.textContent] : []),
         ...transmissionLabelReferences(control),
       ].some(transmissionLabel),
     )
@@ -739,20 +880,91 @@
   }
 
   function transmissionOptions(trigger) {
-    const id = trigger.getAttribute('aria-controls') || trigger.getAttribute('aria-owns')
-    const controlled = id && document.getElementById(id)
-    const roots = controlled
-      ? [controlled].filter(visible)
+    const ids = String(
+      trigger.getAttribute('aria-controls') || trigger.getAttribute('aria-owns') || '',
+    )
+      .split(/\s+/)
+      .filter(Boolean)
+    const controlled = ids
+      .map((id) => document.getElementById(id))
+      .filter((el) => el && visible(el))
+    const roots = controlled.length
+      ? controlled
       : trigger.getAttribute('aria-expanded') === 'true'
         ? [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(visible)
         : []
-    if (roots.length !== 1) return []
-    return [
-      ...roots[0].querySelectorAll('[role="option"],[role="menuitemradio"],[role="menuitem"]'),
-    ].filter(visible)
+    if (roots.length !== 1 || listboxIsBusy(roots[0])) return []
+    return dedupeTopLevelOptions(
+      roots[0],
+      '[role="option"],[role="menuitemradio"],[role="menuitem"]',
+    )
   }
 
-  async function selectCustom(labels, value, { strictTransmission = false } = {}) {
+  function resolveDropdownOption(
+    options,
+    wanted,
+    { strictTransmission = false, rawValue = '' } = {},
+  ) {
+    const enabled = options.filter((opt) => opt.getAttribute?.('aria-disabled') !== 'true')
+    const optionText = (opt) => opt.innerText || opt.textContent || ''
+    const exactMatches = enabled.filter((option) =>
+      strictTransmission
+        ? Boolean(
+            transmissionKind(rawValue) &&
+            transmissionKind(optionText(option)) === transmissionKind(rawValue),
+          )
+        : wanted.some((candidate) => normalize(optionText(option)) === normalize(candidate)),
+    )
+    if (exactMatches.length === 1) {
+      return { status: 'matched', matches: exactMatches, duplicateCount: 0 }
+    }
+    if (exactMatches.length > 1) {
+      const distinctLabels = new Set(exactMatches.map((opt) => normalize(optionText(opt))))
+      if (distinctLabels.size === 1) {
+        // Platform-identical duplicate options (e.g. Facebook PT-BR listing "Gasolina" twice):
+        // prefer any option already marked aria-selected="true", otherwise try deterministically.
+        const sorted = [...exactMatches].sort(
+          (a, b) => Number(optionIsSelected(b)) - Number(optionIsSelected(a)),
+        )
+        return {
+          status: 'duplicate_identical',
+          matches: sorted,
+          duplicateCount: exactMatches.length,
+        }
+      }
+      return { status: 'ambiguous', matches: [], duplicateCount: exactMatches.length }
+    }
+    if (strictTransmission) {
+      return { status: 'none', matches: [], duplicateCount: 0 }
+    }
+    const fuzzyMatches = enabled.filter((option) =>
+      wanted.some((candidate) => fuzzyMatch(optionText(option), candidate)),
+    )
+    if (fuzzyMatches.length === 1) {
+      return { status: 'matched', matches: fuzzyMatches, duplicateCount: 0 }
+    }
+    if (fuzzyMatches.length > 1) {
+      const distinctLabels = new Set(fuzzyMatches.map((opt) => normalize(optionText(opt))))
+      if (distinctLabels.size === 1) {
+        const sorted = [...fuzzyMatches].sort(
+          (a, b) => Number(optionIsSelected(b)) - Number(optionIsSelected(a)),
+        )
+        return {
+          status: 'duplicate_identical',
+          matches: sorted,
+          duplicateCount: fuzzyMatches.length,
+        }
+      }
+      return { status: 'ambiguous', matches: [], duplicateCount: fuzzyMatches.length }
+    }
+    return { status: 'none', matches: [], duplicateCount: 0 }
+  }
+
+  async function selectCustom(
+    labels,
+    value,
+    { strictTransmission = false, skipIfMatched = false, onDuplicate = null } = {},
+  ) {
     if (value === undefined || value === null || value === '') return false
     const trigger = strictTransmission
       ? await waitTransmissionControl()
@@ -765,6 +977,8 @@
     const wanted = valuesFor(value)
     const verify = strictTransmission ? confirmTransmission : confirmField
     if (strictTransmission && transmissionConfirmed(trigger, value)) return true
+    if (skipIfMatched && !strictTransmission && observeControl(trigger, labels).matches(value))
+      return true
     const isNativeSelect =
       (typeof HTMLSelectElement === 'function' && trigger instanceof HTMLSelectElement) ||
       trigger.tagName === 'SELECT'
@@ -794,37 +1008,45 @@
     else trigger.click()
     await sleep(420)
     let stalledScrolls = 0
+    let duplicateReported = false
     for (let attempt = 0; attempt < 48; attempt++) {
       const options = strictTransmission ? transmissionOptions(trigger) : optionCandidates(trigger)
-      const exact = options.find((option) =>
-        strictTransmission
-          ? Boolean(
-              transmissionKind(value) &&
-              transmissionKind(option.innerText) === transmissionKind(value),
-            )
-          : wanted.some(
-              (candidate) =>
-                normalize(option.innerText || option.textContent) === normalize(candidate),
-            ),
-      )
-      const match =
-        exact ||
-        (!strictTransmission
-          ? options.find((option) =>
-              wanted.some((candidate) =>
-                fuzzyMatch(option.innerText || option.textContent, candidate),
-              ),
-            )
-          : null)
-      if (match) {
-        match.scrollIntoView?.({ block: 'nearest', behavior: 'auto' })
-        firePointerClick(match)
-        await sleep(420)
-        if (await verify(labels, value, transmissionSelector)) return true
-        const checked =
-          match.getAttribute('aria-selected') === 'true' ||
-          match.getAttribute('aria-checked') === 'true'
-        if (checked && !strictTransmission) return true
+      const resolved = resolveDropdownOption(options, wanted, {
+        strictTransmission,
+        rawValue: value,
+      })
+      if (resolved.status === 'ambiguous') break
+      if (resolved.matches.length) {
+        const tryCandidates = resolved.matches.slice(0, 2)
+        for (const candidateOption of tryCandidates) {
+          const targetNode = optionClickTarget(candidateOption)
+          targetNode.scrollIntoView?.({ block: 'nearest', behavior: 'auto' })
+          firePointerClick(targetNode)
+          await sleep(420)
+          const confirmed = await verify(labels, value, transmissionSelector)
+          if (confirmed) {
+            if (resolved.status === 'duplicate_identical' && !duplicateReported)
+              onDuplicate?.({ duplicateOptionCount: resolved.duplicateCount, matched: 1 })
+            return true
+          }
+          const closedAfterSelect = trigger.getAttribute?.('aria-expanded') !== 'true'
+          if (
+            !strictTransmission &&
+            closedAfterSelect &&
+            optionIsSelected(candidateOption) &&
+            controlMatchesValue(findField(labels, transmissionSelector) || trigger, value, labels)
+          ) {
+            if (resolved.status === 'duplicate_identical' && !duplicateReported)
+              onDuplicate?.({ duplicateOptionCount: resolved.duplicateCount, matched: 1 })
+            return true
+          }
+          if (strictTransmission && closedAfterSelect) break
+          if (resolved.status !== 'duplicate_identical') break
+        }
+        if (resolved.status === 'duplicate_identical' && !duplicateReported) {
+          duplicateReported = true
+          onDuplicate?.({ duplicateOptionCount: resolved.duplicateCount, matched: 0 })
+        }
         if (strictTransmission && trigger.getAttribute('aria-expanded') !== 'true') break
       }
       if (!strictTransmission && attempt > 0 && attempt % 2 === 0) {
@@ -849,20 +1071,14 @@
       setNative(trigger, wanted[0], { blurAfter: false })
       await sleep(500)
       const filteredOptions = optionCandidates(trigger)
-      const filteredMatch =
-        filteredOptions.find((option) =>
-          wanted.some(
-            (candidate) =>
-              normalize(option.innerText || option.textContent) === normalize(candidate),
-          ),
-        ) ||
-        filteredOptions.find((option) =>
-          wanted.some((candidate) => fuzzyMatch(option.innerText || option.textContent, candidate)),
-        )
-      if (filteredMatch) {
-        firePointerClick(filteredMatch)
+      const resolvedFiltered = resolveDropdownOption(filteredOptions, wanted, {
+        strictTransmission: false,
+        rawValue: value,
+      })
+      if (resolvedFiltered.matches.length) {
+        firePointerClick(optionClickTarget(resolvedFiltered.matches[0]))
         await sleep(320)
-      } else if (typeof KeyboardEvent === 'function') {
+      } else if (resolvedFiltered.status !== 'ambiguous' && typeof KeyboardEvent === 'function') {
         trigger.dispatchEvent(
           new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', bubbles: true }),
         )
@@ -878,7 +1094,7 @@
     return false
   }
 
-  async function selectOrFill(labels, value, { humanTyping = false } = {}) {
+  async function selectOrFill(labels, value, { humanTyping = false, onDuplicate = null } = {}) {
     if (value === undefined || value === null || value === '') return false
     const control = await waitField(labels, ALL_FIELD_CONTROLS)
     if (!control) {
@@ -900,9 +1116,9 @@
       control.getAttribute?.('aria-haspopup') === 'listbox' ||
       Boolean(control.getAttribute?.('aria-autocomplete'))
 
-    // Pure dropdown/select (e.g. <select> or <div role="combobox">): never try fillText first.
+    // Pure dropdown/select (e.g. <select> or <label role="combobox"> or <div role="combobox">): never try fillText first.
     if (isSelectLike && (!isInputLike || control.readOnly)) {
-      return selectCustom(labels, value)
+      return selectCustom(labels, value, { onDuplicate })
     }
 
     // Editable <input> (plain text OR editable combobox/autocomplete): fill directly first
@@ -914,32 +1130,28 @@
     if (filled) {
       const findSuggestion = () => {
         const current = findField(labels, ALL_FIELD_CONTROLS)
-        const controlledId =
-          current?.getAttribute?.('aria-controls') || current?.getAttribute?.('aria-owns')
-        const controlled = controlledId ? document.getElementById?.(controlledId) : null
-        const roots =
-          controlled && visible(controlled)
-            ? [controlled]
-            : [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(
-                (el) => visible(el) && !previousLists.includes(el),
-              )
-        const suggestions = roots
-          .flatMap((root) => [...root.querySelectorAll('[role="option"],[role="menuitemradio"]')])
-          .filter(visible)
-        return (
-          suggestions.find((option) =>
-            valuesFor(value).some(
-              (candidate) =>
-                normalize(option.innerText || option.textContent) === normalize(candidate),
-            ),
-          ) ||
-          suggestions.find((option) =>
-            valuesFor(value).some((candidate) =>
-              fuzzyMatch(option.innerText || option.textContent, candidate),
-            ),
-          ) ||
-          null
+        const controlledIds = String(
+          current?.getAttribute?.('aria-controls') || current?.getAttribute?.('aria-owns') || '',
         )
+          .split(/\s+/)
+          .filter(Boolean)
+        const controlledRoots = controlledIds
+          .map((id) => document.getElementById?.(id))
+          .filter((el) => el && visible(el))
+        const roots = controlledRoots.length
+          ? controlledRoots
+          : [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(
+              (el) => visible(el) && !previousLists.includes(el),
+            )
+        if (roots.some(listboxIsBusy)) return null
+        const suggestions = roots.flatMap((root) =>
+          dedupeTopLevelOptions(root, '[role="option"],[role="menuitemradio"]'),
+        )
+        const resolved = resolveDropdownOption(suggestions, valuesFor(value), {
+          strictTransmission: false,
+          rawValue: value,
+        })
+        return resolved.matches.length ? optionClickTarget(resolved.matches[0]) : null
       }
       const match = await waitForDom(findSuggestion, isSelectLike ? 1200 : 350)
       if (match) {
@@ -954,7 +1166,7 @@
     }
 
     if (isSelectLike) {
-      return selectCustom(labels, value)
+      return selectCustom(labels, value, { onDuplicate })
     }
     return false
   }
@@ -989,6 +1201,114 @@
     se: 'sergipe',
     to: 'tocantins',
   }
+  const DEFAULT_UNIQUE_BRAZIL_CITIES = {
+    ararangua: 'sc',
+    'balneario camboriu': 'sc',
+    'belo horizonte': 'mg',
+    blumenau: 'sc',
+    brusque: 'sc',
+    campinas: 'sp',
+    chapeco: 'sc',
+    'cocal do sul': 'sc',
+    criciuma: 'sc',
+    curitiba: 'pr',
+    florianopolis: 'sc',
+    forquilhinha: 'sc',
+    icara: 'sc',
+    imbituba: 'sc',
+    itajai: 'sc',
+    'jaragua do sul': 'sc',
+    joinville: 'sc',
+    lages: 'sc',
+    laguna: 'sc',
+    londrina: 'pr',
+    maringa: 'pr',
+    'morro da fumaca': 'sc',
+    'nova veneza': 'sc',
+    orleans: 'sc',
+    palhoca: 'sc',
+    'porto alegre': 'rs',
+    sideropolis: 'sc',
+    sombrio: 'sc',
+    tubarao: 'sc',
+    urussanga: 'sc',
+  }
+  const DEFAULT_AMBIGUOUS_BRAZIL_CITIES = [
+    'agua branca',
+    'belem',
+    'boa vista',
+    'bom jesus',
+    'bonito',
+    'campo grande',
+    'cascavel',
+    'cruzeiro',
+    'itabaiana',
+    'palmeira',
+    'santa cruz',
+    'santa maria',
+    'santa rita',
+    'santa rosa',
+    'santarem',
+    'sao jose',
+    'toledo',
+    'valenca',
+    'viana',
+    'vicosa',
+    'vitoria',
+  ]
+  const brazilStateNamesSorted = Object.entries(brazilStates).sort(
+    (a, b) => b[1].length - a[1].length,
+  )
+
+  function knownUniqueBrazilCityState(normalizedCity) {
+    if (!normalizedCity) return ''
+    const configured =
+      typeof globalThis !== 'undefined'
+        ? globalThis.AUTOFLOW_SELECTOR_CONFIG?.locationGeo?.knownUniqueBrazilCities
+        : null
+    if (configured && Object.prototype.hasOwnProperty.call(configured, normalizedCity))
+      return configured[normalizedCity]
+    return Object.prototype.hasOwnProperty.call(DEFAULT_UNIQUE_BRAZIL_CITIES, normalizedCity)
+      ? DEFAULT_UNIQUE_BRAZIL_CITIES[normalizedCity]
+      : ''
+  }
+
+  function isAmbiguousBrazilCity(normalizedCity) {
+    if (!normalizedCity) return false
+    const configured =
+      typeof globalThis !== 'undefined'
+        ? globalThis.AUTOFLOW_SELECTOR_CONFIG?.locationGeo?.ambiguousBrazilCities
+        : null
+    if (Array.isArray(configured) && configured.includes(normalizedCity)) return true
+    return DEFAULT_AMBIGUOUS_BRAZIL_CITIES.includes(normalizedCity)
+  }
+
+  function resolveAriaIds(element, attrName) {
+    if (!element || typeof document?.getElementById !== 'function') return []
+    return String(element.getAttribute?.(attrName) || '')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => document.getElementById(id))
+      .filter(Boolean)
+  }
+
+  function ariaNodeNotHidden(node) {
+    if (!node) return false
+    if (node.getAttribute?.('hidden') !== null && node.getAttribute?.('hidden') !== undefined)
+      return false
+    if (node.closest?.('[hidden],[inert]')) return false
+    if (typeof getComputedStyle === 'function') {
+      const style = getComputedStyle(node)
+      if (style && (style.display === 'none' || style.visibility === 'hidden')) return false
+    } else if (
+      node.style &&
+      (node.style.display === 'none' || node.style.visibility === 'hidden')
+    ) {
+      return false
+    }
+    return true
+  }
+
   function locationTarget(value) {
     const cleaned = String(value || '')
       .replace(/\s*[·•]\s*.*$/, '')
@@ -1018,7 +1338,7 @@
       .replace(/\b(?:municipio|cidade|city|town)\s+(?:de|em|of|in)\s+/g, '')
       .replace(/\b(?:estado de|state of)\s+/g, '')
       .replace(
-        /(?: (?:brasil|brazil|br|cidade|city|municipio|town|raio de \d+ km|\d+ km|\d+ mi))+$/g,
+        /(?: (?:brasil|brazil|br|cidade|city|municipio|town|ciudad|raio de \d+ km|\d+ km|\d+ mi))+$/g,
         '',
       )
       .trim()
@@ -1044,16 +1364,345 @@
     return cleanLocationText(value) === target.city
   }
 
+  const LOCATION_ADDRESS_PATTERN =
+    /[·•]\s*[\d.,]+\s*(?:n[uú]meros?|numbers?|enderecos?|endere[cç]os?|addresses?)\b|\b\d{1,5}(?:[.,]\d{3})?\s+n[uú]meros?\b|\b(?:rua|avenida|av\.|rodovia|estrada|travessa|alameda|largo|pra[cç]a|bairro|street|road|avenue|neighborhood|address|calle|direcci[oó]n)\b/i
+  const LOCATION_CITY_SUBTITLE_PATTERN = /^(?:cidade|city|munic[ií]pio|municipio|town|ciudad)\b/i
+
+  function extractBrazilStateFromText(rawText) {
+    const text = String(rawText || '')
+    if (!text.trim()) return ''
+    const normFull = normalize(text)
+    for (const [code, fullName] of brazilStateNamesSorted) {
+      if (new RegExp(`(?:^| )${fullName}(?: |$)`).test(normFull)) return code
+    }
+    // Only read 2-letter UF codes in explicit delimited state positions (e.g. "Criciuma, ES",
+    // "Criciúma - SC", "Criciúma, PR · 1.227 número", "Criciúma, SC, Brasil").
+    const segments = text
+      .split(/\r?\n|[·•]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    for (const segment of segments) {
+      const parts = segment
+        .split(/\s*,\s*|\s+[-–—/]\s+|\s*\/\s*/)
+        .map((p) => normalize(p))
+        .filter(Boolean)
+      for (let i = 1; i < parts.length; i++) {
+        const part = parts[i].replace(/^(?:estado de|state of)\s+/, '')
+        if (Object.prototype.hasOwnProperty.call(brazilStates, part)) return part
+      }
+    }
+    return ''
+  }
+
+  function isAddressSuggestionText(title, subtitle, rawText) {
+    const combined = [title, subtitle, rawText].filter(Boolean).join(' ')
+    if (LOCATION_ADDRESS_PATTERN.test(combined)) return true
+    const normSub = normalize(subtitle)
+    return /\b\d+\s+numero\b/.test(normSub)
+  }
+
+  function dedupeTopLevelLocationOptions(list) {
+    if (!list || typeof list.querySelectorAll !== 'function') return []
+    const all = [...list.querySelectorAll('[role="option"]')].filter(visible)
+    const set = new Set(all)
+    return all.filter((el) => {
+      let cur = el.parentElement
+      while (cur && cur !== list) {
+        if (set.has(cur)) return false
+        cur = cur.parentElement
+      }
+      return true
+    })
+  }
+
+  function extractDistinctLocationSuggestions(list) {
+    const topLevel = dedupeTopLevelLocationOptions(list)
+    return topLevel.map((container) => {
+      const nestedOpts =
+        typeof container.querySelectorAll === 'function'
+          ? [...container.querySelectorAll('[role="option"]')].filter(visible)
+          : []
+      const clickTarget = nestedOpts.length ? nestedOpts[nestedOpts.length - 1] : container
+      const leafSpans =
+        typeof clickTarget.querySelectorAll === 'function'
+          ? [...clickTarget.querySelectorAll('span')]
+              .filter(
+                (sp) =>
+                  visible(sp) &&
+                  sp.getAttribute?.('aria-hidden') !== 'true' &&
+                  ![...(sp.querySelectorAll?.('span') || [])].some(visible),
+              )
+              .map((sp) => String(sp.innerText || sp.textContent || '').trim())
+              .filter(Boolean)
+          : []
+      let title
+      let subtitle = ''
+      if (leafSpans.length >= 2) {
+        title = leafSpans[0]
+        subtitle = leafSpans.slice(1).join(' ')
+      } else if (leafSpans.length === 1) {
+        title = leafSpans[0]
+      } else {
+        const rawLines = String(
+          clickTarget.innerText ||
+            container.innerText ||
+            clickTarget.textContent ||
+            container.textContent ||
+            '',
+        )
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+        title = rawLines[0] || ''
+        subtitle = rawLines.slice(1).join(' ')
+      }
+      const rawText = [title, subtitle].filter(Boolean).join(' ')
+      const disabled =
+        container.getAttribute?.('aria-disabled') === 'true' ||
+        clickTarget.getAttribute?.('aria-disabled') === 'true'
+      return {
+        container,
+        clickTarget,
+        title,
+        subtitle,
+        rawText,
+        disabled,
+      }
+    })
+  }
+
+  function classifyLocationSuggestion(item, target, context = {}) {
+    if (!item || !target) {
+      return {
+        kind: 'other',
+        observedState: '',
+        matchesTarget: false,
+        geoKind: 0,
+        rejectReason: 'invalid',
+      }
+    }
+    if (item.disabled) {
+      return {
+        kind: 'other',
+        observedState: '',
+        matchesTarget: false,
+        geoKind: 0,
+        rejectReason: 'disabled',
+      }
+    }
+    const title = String(item.title || '').trim()
+    const subtitle = String(item.subtitle || '').trim()
+    const rawText = String(item.rawText || [title, subtitle].filter(Boolean).join(' ')).trim()
+    const observedState =
+      extractBrazilStateFromText(title) ||
+      extractBrazilStateFromText(subtitle) ||
+      extractBrazilStateFromText(rawText)
+    const isAddress = isAddressSuggestionText(title, subtitle, rawText)
+    if (isAddress) {
+      return {
+        kind: 'address',
+        observedState,
+        matchesTarget: false,
+        geoKind: 0,
+        rejectReason:
+          observedState && observedState !== target.code
+            ? 'address_wrong_state'
+            : 'address_not_city',
+      }
+    }
+    const subtitleIsCity = LOCATION_CITY_SUBTITLE_PATTERN.test(subtitle)
+    const explicitMatches =
+      locationOptionMatches(rawText, target) || locationOptionMatches(title, target)
+    const cityTitleOnly = locationCityOnlyMatches(title, target)
+    const isCityKind = Boolean(
+      subtitleIsCity || explicitMatches || (observedState && cityTitleOnly),
+    )
+    if (!isCityKind) {
+      // Distinguish wrong-state non-address cities (e.g. "Criciúma, Paraná") cleanly.
+      const cityPrefix = cleanLocationText(title.split(/[,–—/-]/)[0] || title)
+      if (observedState && observedState !== target.code && cityPrefix === target.city) {
+        return {
+          kind: 'city',
+          observedState,
+          matchesTarget: false,
+          geoKind: 0,
+          rejectReason: 'wrong_state',
+        }
+      }
+      return {
+        kind: 'other',
+        observedState,
+        matchesTarget: false,
+        geoKind: 0,
+        rejectReason: 'not_city',
+      }
+    }
+    if (observedState && observedState !== target.code) {
+      return {
+        kind: 'city',
+        observedState,
+        matchesTarget: false,
+        geoKind: 0,
+        rejectReason: 'wrong_state',
+      }
+    }
+    if (explicitMatches) {
+      return {
+        kind: 'city',
+        observedState: target.code,
+        matchesTarget: true,
+        geoKind: 1, // explicit_city_state
+        rejectReason: '',
+      }
+    }
+    // City suggestion WITHOUT visible UF (real FB DOM: title="Criciúma", subtitle="Cidade").
+    if (!cityTitleOnly) {
+      return {
+        kind: 'city',
+        observedState: '',
+        matchesTarget: false,
+        geoKind: 0,
+        rejectReason: 'city_mismatch',
+      }
+    }
+    const uniqueUf = knownUniqueBrazilCityState(target.city)
+    if (uniqueUf && uniqueUf !== target.code) {
+      return {
+        kind: 'city',
+        observedState: uniqueUf,
+        matchesTarget: false,
+        geoKind: 0,
+        rejectReason: 'wrong_state_inferred',
+      }
+    }
+    const ambiguousName = isAmbiguousBrazilCity(target.city)
+    if (context.queryCarriesState === true) {
+      return {
+        kind: 'city',
+        observedState: '',
+        matchesTarget: true,
+        geoKind: 2, // state_query_city
+        rejectReason: '',
+      }
+    }
+    if (uniqueUf === target.code && !ambiguousName) {
+      return {
+        kind: 'city',
+        observedState: '',
+        matchesTarget: true,
+        geoKind: 3, // unique_city_uf
+        rejectReason: '',
+      }
+    }
+    if (context.hasContextualGeoProof === true && !ambiguousName) {
+      return {
+        kind: 'city',
+        observedState: '',
+        matchesTarget: true,
+        geoKind: 4, // context_corroborated
+        rejectReason: '',
+      }
+    }
+    return {
+      kind: 'city',
+      observedState: '',
+      matchesTarget: false,
+      geoKind: 0,
+      rejectReason: ambiguousName ? 'ambiguous_city_without_uf' : 'unverified_uf',
+    }
+  }
+
+  function locationListBusy(list) {
+    if (!list) return false
+    if (list.getAttribute?.('aria-busy') === 'true') return true
+    return [...(list.querySelectorAll?.('[role="progressbar"],[aria-busy="true"]') || [])].some(
+      (el) =>
+        visible(el) &&
+        (el.getAttribute?.('role') === 'progressbar' || el.getAttribute?.('aria-busy') === 'true'),
+    )
+  }
+
+  function evaluateLocationSuggestions(list, target, context = {}) {
+    if (!list) {
+      return {
+        listFound: false,
+        listBusy: false,
+        distinctCount: 0,
+        cityOptionCount: 0,
+        addressOptionCount: 0,
+        items: [],
+        matched: [],
+        ambiguous: false,
+        rejectReason: 'listbox_missing',
+      }
+    }
+    if (locationListBusy(list)) {
+      return {
+        listFound: true,
+        listBusy: true,
+        distinctCount: 0,
+        cityOptionCount: 0,
+        addressOptionCount: 0,
+        items: [],
+        matched: [],
+        ambiguous: false,
+        rejectReason: 'list_busy',
+      }
+    }
+    const rawItems = extractDistinctLocationSuggestions(list)
+    const classified = rawItems.map((item) => ({
+      ...item,
+      classification: classifyLocationSuggestion(item, target, context),
+    }))
+    const cityOptionCount = classified.filter(
+      (entry) => entry.classification.kind === 'city',
+    ).length
+    const addressOptionCount = classified.filter(
+      (entry) => entry.classification.kind === 'address',
+    ).length
+    const matched = classified.filter((entry) => entry.classification.matchesTarget)
+    const sameCityItems = classified.filter(
+      (entry) =>
+        entry.classification.kind === 'city' &&
+        (locationCityOnlyMatches(entry.title, target) ||
+          cleanLocationText(entry.title.split(/[,–—/-]/)[0] || entry.title) === target.city),
+    )
+    const ambiguous =
+      matched.length > 1 ||
+      (matched.length === 1 && matched[0].classification.geoKind !== 1 && sameCityItems.length > 1)
+    let rejectReason = ''
+    if (ambiguous) rejectReason = 'ambiguous_options'
+    else if (!matched.length) {
+      if (classified.some((e) => e.classification.rejectReason === 'ambiguous_city_without_uf'))
+        rejectReason = 'ambiguous_city_without_uf'
+      else if (classified.some((e) => e.classification.rejectReason === 'unverified_uf'))
+        rejectReason = 'unverified_uf'
+      else if (addressOptionCount > 0 && cityOptionCount === 0)
+        rejectReason = 'address_only_options'
+      else rejectReason = 'no_matching_option'
+    }
+    return {
+      listFound: true,
+      listBusy: false,
+      distinctCount: classified.length,
+      cityOptionCount,
+      addressOptionCount,
+      items: classified,
+      matched: ambiguous ? [] : matched,
+      ambiguous,
+      rejectReason,
+    }
+  }
+
   function locationInputMatches(input, target) {
     if (!input || !target) return false
     if (locationMatches(input.value, target)) return true
     const rawValue = normalize(input.value)
     if (!rawValue || !(rawValue === target.city || rawValue.startsWith(target.city + ' ')))
       return false
-    const describedBy = String(input.getAttribute?.('aria-describedby') || '')
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((id) => document.getElementById?.(id)?.textContent)
+    const describedBy = resolveAriaIds(input, 'aria-describedby')
+      .filter(ariaNodeNotHidden)
+      .map((node) => node.textContent)
     const altValues = [
       input.getAttribute?.('aria-valuetext'),
       input.getAttribute?.('data-value'),
@@ -1064,7 +1713,7 @@
 
   function locationProofValid(input, target, proof) {
     if (!input || !target || !proof || typeof proof !== 'object') return false
-    if (proof.verified !== true) return false
+    if (proof.verified !== true || proof.invalidatedByEdit === true) return false
     if (proof.source !== 'option_selected' && proof.source !== 'prepopulated_full') return false
     if (proof.city !== target.city || proof.code !== target.code) return false
     if (proof.input && proof.input !== input) return false
@@ -1074,7 +1723,7 @@
   // Returns:
   // 0 = displayed value not matched for target
   // 1 = full city+state displayed in input or bound attributes
-  // 2 = simplified city-only displayed (e.g. "Criciúma"), backed by proven option_selected city+state evidence
+  // 2 = simplified city-only displayed (e.g. "Criciúma"), backed by proven option_selected geographic evidence
   // 3 = pre-populated full city+state preserved without retyping
   function locationDisplayedMatchMode(input, target, selection) {
     if (!input || !target) return 0
@@ -1094,6 +1743,13 @@
 
   function clearLocationProof(proofSink) {
     if (!proofSink || typeof proofSink !== 'object') return
+    if (typeof proofSink._detachInvalidator === 'function') {
+      try {
+        proofSink._detachInvalidator()
+      } catch {
+        /* listener já removido */
+      }
+    }
     for (const key of Object.keys(proofSink)) delete proofSink[key]
   }
 
@@ -1101,6 +1757,21 @@
     if (!proofSink || typeof proofSink !== 'object') return
     clearLocationProof(proofSink)
     if (proof && typeof proof === 'object') Object.assign(proofSink, proof)
+  }
+
+  function bindLocationProofInvalidator(input, proofObj) {
+    if (!input || !proofObj || typeof input.addEventListener !== 'function') return
+    const onExternalEdit = () => {
+      proofObj.invalidatedByEdit = true
+      proofObj.verified = false
+      if (typeof input.removeEventListener === 'function')
+        input.removeEventListener('input', onExternalEdit)
+    }
+    input.addEventListener('input', onExternalEdit)
+    proofObj._detachInvalidator = () => {
+      if (typeof input.removeEventListener === 'function')
+        input.removeEventListener('input', onExternalEdit)
+    }
   }
 
   function findLocationInput(labels) {
@@ -1132,10 +1803,7 @@
         input.getAttribute('name'),
         ...(input.labels ? [...input.labels].map((label) => label.textContent) : []),
         enclosingLabelText,
-        ...String(input.getAttribute('aria-labelledby') || '')
-          .split(/\s+/)
-          .filter(Boolean)
-          .map((id) => document.getElementById(id)?.textContent),
+        ...resolveAriaIds(input, 'aria-labelledby').map((node) => node.textContent),
       ].some(exact)
     })
     if (direct.length) return direct.length === 1 ? direct[0] : null
@@ -1160,6 +1828,42 @@
 
   const LOCATION_INVALID_PATTERN =
     /(?:insira|digite|selecione|informe|escolha) uma localizacao valida|localizacao invalida|selecione uma localizacao na lista|insira uma cidade valida|enter a valid location|select a valid location|invalid location|please enter a valid location|introduce una ubicacion valida|selecciona una ubicacion valida|ubicacion no valida/
+  const LOCATION_POSITIVE_VALIDATION_PATTERN =
+    /(?:a entrada )?localizacao e valida|localizacao valida|location input is valid|valid location|la entrada ubicacion es valida|ubicacion valida/
+
+  function inspectLocationNativeValidation(input) {
+    if (!input) {
+      return {
+        invalid: true,
+        hasPositiveDescribedBy: false,
+        hasErrorDescribedBy: false,
+        nativeValidationState: 0,
+      }
+    }
+    const describedNodes = resolveAriaIds(input, 'aria-describedby').filter(ariaNodeNotHidden)
+    const errorNodes = resolveAriaIds(input, 'aria-errormessage').filter(ariaNodeNotHidden)
+    let hasPositiveDescribedBy = false
+    let hasErrorDescribedBy = false
+    for (const node of [...errorNodes, ...describedNodes]) {
+      const text = normalize(node.innerText || node.textContent)
+      if (!text) continue
+      if (LOCATION_INVALID_PATTERN.test(text)) {
+        hasErrorDescribedBy = true
+      } else if (LOCATION_POSITIVE_VALIDATION_PATTERN.test(text)) {
+        hasPositiveDescribedBy = true
+      } else if (node.getAttribute?.('role') === 'alert') {
+        hasErrorDescribedBy = true
+      }
+    }
+    const invalid = locationInvalid(input) || hasErrorDescribedBy
+    const nativeValidationState = invalid ? 0 : hasPositiveDescribedBy ? 2 : 1
+    return {
+      invalid,
+      hasPositiveDescribedBy,
+      hasErrorDescribedBy,
+      nativeValidationState,
+    }
+  }
 
   function locationInvalid(input) {
     if (!input || input.validity?.valid === false) return true
@@ -1174,16 +1878,19 @@
       input.closest?.('[aria-invalid="true"],[data-invalid="true"]')
     )
       return true
-    const linkedIds = [
-      ...String(input.getAttribute?.('aria-errormessage') || '').split(/\s+/),
-      ...String(input.getAttribute?.('aria-describedby') || '').split(/\s+/),
-    ].filter(Boolean)
-    for (const id of linkedIds) {
-      const node = document.getElementById?.(id)
-      if (!node || !visible(node)) continue
+    const linkedNodes = [
+      ...resolveAriaIds(input, 'aria-errormessage'),
+      ...resolveAriaIds(input, 'aria-describedby'),
+    ]
+    for (const node of linkedNodes) {
+      if (!ariaNodeNotHidden(node)) continue
       const linkedText = normalize(node.innerText || node.textContent)
       if (!linkedText) continue
-      if (node.getAttribute?.('role') === 'alert' || LOCATION_INVALID_PATTERN.test(linkedText))
+      if (LOCATION_INVALID_PATTERN.test(linkedText)) return true
+      if (
+        node.getAttribute?.('role') === 'alert' &&
+        !LOCATION_POSITIVE_VALIDATION_PATTERN.test(linkedText)
+      )
         return true
     }
     const root = rootScope()
@@ -1197,7 +1904,12 @@
         const wrapperAlerts = [...(node.querySelectorAll?.('[role="alert"]') || [])].filter(
           (el) => visible(el) && !el.closest?.('#autoflow-notice,#autoflow-start-error'),
         )
-        if (wrapperAlerts.some((el) => normalize(el.innerText || el.textContent).length > 0))
+        if (
+          wrapperAlerts.some((el) => {
+            const txt = normalize(el.innerText || el.textContent)
+            return txt.length > 0 && !LOCATION_POSITIVE_VALIDATION_PATTERN.test(txt)
+          })
+        )
           return true
         if (LOCATION_INVALID_PATTERN.test(normalize(node.innerText || node.textContent)))
           return true
@@ -1215,14 +1927,15 @@
 
   function locationList(input, previous) {
     const comboWrapper = input.closest?.('[role="combobox"]')
-    const controlledId =
-      input.getAttribute?.('aria-controls') ||
-      input.getAttribute?.('aria-owns') ||
-      comboWrapper?.getAttribute?.('aria-controls') ||
-      comboWrapper?.getAttribute?.('aria-owns')
-    if (controlledId) {
-      const controlled = document.getElementById?.(controlledId)
+    const controlledNodes = [
+      ...resolveAriaIds(input, 'aria-controls'),
+      ...resolveAriaIds(input, 'aria-owns'),
+      ...(comboWrapper ? resolveAriaIds(comboWrapper, 'aria-controls') : []),
+      ...(comboWrapper ? resolveAriaIds(comboWrapper, 'aria-owns') : []),
+    ]
+    for (const controlled of controlledNodes) {
       if (controlled && visible(controlled)) {
+        if (locationListBusy(controlled)) return controlled
         const hasVisibleOptions = [
           ...(controlled.querySelectorAll?.('[role="option"]') || []),
         ].some(visible)
@@ -1249,7 +1962,8 @@
     const freshWithOptions = allLists.filter(
       (el) =>
         !previous.includes(el) &&
-        [...(el.querySelectorAll?.('[role="option"]') || [])].some(visible),
+        (locationListBusy(el) ||
+          [...(el.querySelectorAll?.('[role="option"]') || [])].some(visible)),
     )
     if (freshWithOptions.length === 1) return freshWithOptions[0]
     const listboxes = allLists.filter((el) => el.getAttribute?.('role') !== 'menu')
@@ -1258,34 +1972,77 @@
       : null
   }
 
-  function inspectLocationState(labels, target, selection) {
+  function inspectLocationDetails(labels, target, selection) {
     const input = findLocationInput(labels)
     if (!input) {
-      return { ok: false, controlFound: 0, invalid: 0, matchMode: 0, proofState: 0 }
+      return {
+        ok: false,
+        controlFound: 0,
+        invalid: 0,
+        matchMode: 0,
+        proofState: 0,
+        nativeValid: 0,
+        geoKind: 0,
+        listOpen: false,
+        listBusy: false,
+      }
     }
-    const invalid = locationInvalid(input)
+    const nativeInfo = inspectLocationNativeValidation(input)
+    const invalid = nativeInfo.invalid
     const visibleLists = [...(document.querySelectorAll?.('[role="listbox"]') || [])].filter(
       visible,
     )
     const comboWrapper = input.closest?.('[role="combobox"]')
+    const activeList = locationList(input, visibleLists)
     const listOpen =
       input.getAttribute?.('aria-expanded') === 'true' ||
       comboWrapper?.getAttribute?.('aria-expanded') === 'true' ||
-      Boolean(locationList(input, visibleLists))
+      Boolean(activeList)
+    const listBusy = Boolean(activeList && locationListBusy(activeList))
     const proofValid = locationProofValid(input, target, selection)
     const proofState = proofValid ? (selection.source === 'option_selected' ? 2 : 1) : 0
     const rawMatchMode = locationDisplayedMatchMode(input, target, selection)
     const hasSelectionEvidence = Boolean(
       selection === true ? rawMatchMode === 1 : proofValid && rawMatchMode > 0,
     )
-    const matchMode = hasSelectionEvidence && !listOpen ? rawMatchMode : 0
-    const ok = Boolean(!invalid && !listOpen && hasSelectionEvidence)
+    // When Facebook's native validator emitted describedby validation during selection,
+    // require explicit positive validation (e.g. "A entrada Localização é válida.") if present.
+    const positiveSatisfied =
+      !selection?.requirePositiveValidation ||
+      nativeInfo.nativeValidationState === 2 ||
+      (nativeInfo.nativeValidationState === 1 &&
+        resolveAriaIds(input, 'aria-describedby').filter(ariaNodeNotHidden).length === 0)
+    const matchMode = hasSelectionEvidence && !listOpen && positiveSatisfied ? rawMatchMode : 0
+    const ok = Boolean(
+      !invalid && !listOpen && !listBusy && hasSelectionEvidence && positiveSatisfied,
+    )
+    const geoKind =
+      proofValid && Number.isSafeInteger(selection.geoKind)
+        ? selection.geoKind
+        : rawMatchMode === 1 || rawMatchMode === 3
+          ? 1
+          : 0
     return {
       ok,
       controlFound: 1,
       invalid: invalid ? 1 : 0,
       matchMode,
       proofState,
+      nativeValid: nativeInfo.nativeValidationState,
+      geoKind,
+      listOpen,
+      listBusy,
+    }
+  }
+
+  function inspectLocationState(labels, target, selection) {
+    const details = inspectLocationDetails(labels, target, selection)
+    return {
+      ok: details.ok,
+      controlFound: details.controlFound,
+      invalid: details.invalid,
+      matchMode: details.matchMode,
+      proofState: details.proofState,
     }
   }
 
@@ -1317,6 +2074,7 @@
       typeCharByChar = false,
       queryOverride = '',
       failureSink = null,
+      inspectionSink = null,
     } = options || {}
     const recordFailure = (code, reason) => {
       if (failureSink && typeof failureSink === 'object') {
@@ -1324,51 +2082,83 @@
         failureSink.reason = reason
       }
     }
+    const recordInspection = (patch) => {
+      if (inspectionSink && typeof inspectionSink === 'object') {
+        Object.assign(inspectionSink, patch)
+      }
+    }
     recordFailure(0, '')
+    recordInspection({
+      controlFound: 0,
+      listFound: 0,
+      listBusy: 0,
+      suggestionCount: 0,
+      cityOptionCount: 0,
+      addressOptionCount: 0,
+      locationGeoKind: 0,
+      locationNativeValid: 0,
+      locationFailureCode: 0,
+    })
     if (!target) {
       recordFailure(1, 'invalid_target')
+      recordInspection({ locationFailureCode: 1 })
       return false
     }
     const input = await waitForDom(() => findLocationInput(labels), 6000)
     if (!input) {
       lastFieldNotFound = true
       recordFailure(1, 'not_found')
+      recordInspection({ locationFailureCode: 1 })
       return false
     }
+    recordInspection({ controlFound: 1 })
     if (hasHumanChallenge()) {
       recordFailure(3, 'challenge')
+      recordInspection({ locationFailureCode: 3 })
       return false
     }
     if (input.disabled || input.readOnly) {
       recordFailure(2, 'disabled_or_readonly')
+      recordInspection({ locationFailureCode: 2 })
       return false
     }
     const previous = [
       ...(document.querySelectorAll?.('[role="listbox"],[role="menu"]') || []),
     ].filter(visible)
+    const initialNative = inspectLocationNativeValidation(input)
     // Preserve a valid pre-populated location already bound by Facebook ONLY on the
     // untouched first pass when reliable city+state evidence is present and no error is shown.
     if (
       allowPrepopulated !== false &&
-      !locationInvalid(input) &&
+      !initialNative.invalid &&
       input.getAttribute?.('aria-expanded') !== 'true' &&
       !locationList(input, previous) &&
       locationInputMatches(input, target)
     ) {
-      storeLocationProof(proofSink, {
+      const prepopProof = {
         verified: true,
         source: 'prepopulated_full',
         city: target.city,
         code: target.code,
         state: target.state,
+        geoKind: 1,
         input,
         selectedOptionText: normalize(input.value),
+      }
+      storeLocationProof(proofSink, prepopProof)
+      if (proofSink && typeof proofSink === 'object') bindLocationProofInvalidator(input, proofSink)
+      recordInspection({
+        locationGeoKind: 1,
+        locationNativeValid: initialNative.nativeValidationState,
+        locationFailureCode: 0,
       })
       return true
     }
+    const hasContextualGeoProof = Boolean(locationInputMatches(input, target))
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
     if (!setter) {
       recordFailure(2, 'no_setter')
+      recordInspection({ locationFailureCode: 2 })
       return false
     }
     input.scrollIntoView?.({ block: 'center', behavior: 'auto' })
@@ -1396,11 +2186,15 @@
       (normalize(input.value) === normalize(target.query)
         ? target.query + ', ' + target.code.toUpperCase()
         : target.query)
+    const queryCarriesState = Boolean(
+      extractBrazilStateFromText(queryText) === target.code || locationMatches(queryText, target),
+    )
     if (typeCharByChar) {
       let typed = ''
       for (const ch of queryText) {
         if (hasHumanChallenge()) {
           recordFailure(3, 'challenge')
+          recordInspection({ locationFailureCode: 3 })
           return false
         }
         const prevVal = String(input.value || '')
@@ -1449,78 +2243,120 @@
     }
 
     let sawListbox = false
+    let sawBusy = false
     let sawAmbiguous = false
-    const matching = () => {
+    let lastEval = null
+    const evalContext = { queryCarriesState, hasContextualGeoProof }
+    const evaluateCurrent = () => {
       const current = findLocationInput(labels)
       const list = current && locationList(current, previous)
-      if (!list) return []
-      sawListbox = true
-      const matches = [...list.querySelectorAll('[role="option"]')].filter(
-        (option) =>
-          visible(option) &&
-          option.getAttribute('aria-disabled') !== 'true' &&
-          locationOptionMatches(option.innerText || option.textContent, target),
-      )
-      if (matches.length > 1) sawAmbiguous = true
-      return matches
+      const evaluated = evaluateLocationSuggestions(list, target, evalContext)
+      if (evaluated.listFound) sawListbox = true
+      if (evaluated.listBusy) sawBusy = true
+      if (evaluated.ambiguous) sawAmbiguous = true
+      if (evaluated.listFound) lastEval = evaluated
+      return evaluated
     }
-    // Suggestions can arrive in batches or be replaced as the UI settles.
-    // Wait for one stable exact city/state option; never select an ambiguous
-    // match or write the location a second time inside a single selection call.
-    let candidate = null
+    // Wait for aria-busy="false" and one stable unambiguous matching city suggestion;
+    // never pick the first suggestion blindly or count nested role="option" twice.
+    let candidateNode = null
+    let candidateEntry = null
     let stableSince = 0
     const stable = await waitForDom(() => {
       if (hasHumanChallenge()) return null
-      const matches = matching()
-      const current = matches.length === 1 ? matches[0] : null
-      if (current !== candidate) {
-        candidate = current
+      const evaluated = evaluateCurrent()
+      if (evaluated.listBusy) {
+        candidateNode = null
+        candidateEntry = null
+        stableSince = Date.now()
+        return null
+      }
+      const entry = evaluated.matched.length === 1 ? evaluated.matched[0] : null
+      const node = entry ? entry.container : null
+      if (node !== candidateNode) {
+        candidateNode = node
+        candidateEntry = entry
         stableSince = Date.now()
       }
-      return current && Date.now() - stableSince >= 350 ? current : null
+      return entry && Date.now() - stableSince >= 350 ? candidateEntry : null
     }, 8000)
+
+    const currentBeforeSelect = findLocationInput(labels)
+    const searchNative = inspectLocationNativeValidation(currentBeforeSelect || input)
+    recordInspection({
+      listFound: sawListbox ? 1 : 0,
+      listBusy: lastEval?.listBusy ? 1 : 0,
+      suggestionCount: Math.min(50, lastEval?.distinctCount || 0),
+      cityOptionCount: Math.min(50, lastEval?.cityOptionCount || 0),
+      addressOptionCount: Math.min(50, lastEval?.addressOptionCount || 0),
+      locationNativeValid: searchNative.nativeValidationState,
+    })
+
     if (!stable || hasHumanChallenge()) {
-      if (hasHumanChallenge()) recordFailure(3, 'challenge')
-      else if (sawAmbiguous) recordFailure(6, 'ambiguous_options')
-      else if (!sawListbox) recordFailure(4, 'listbox_missing')
-      else recordFailure(5, 'no_matching_option')
+      let failCode = 5
+      let failReason = 'no_matching_option'
+      if (hasHumanChallenge()) {
+        failCode = 3
+        failReason = 'challenge'
+      } else if (sawAmbiguous) {
+        failCode = 6
+        failReason = 'ambiguous_options'
+      } else if (!sawListbox || (sawBusy && lastEval?.listBusy)) {
+        failCode = 4
+        failReason = sawBusy && lastEval?.listBusy ? 'list_busy_timeout' : 'listbox_missing'
+      } else if (lastEval?.rejectReason === 'address_only_options') {
+        failCode = 9
+        failReason = 'address_only_options'
+      } else if (
+        lastEval?.rejectReason === 'ambiguous_city_without_uf' ||
+        lastEval?.rejectReason === 'unverified_uf'
+      ) {
+        failCode = 10
+        failReason = lastEval.rejectReason
+      }
+      recordFailure(failCode, failReason)
+      recordInspection({ locationFailureCode: failCode })
       return false
     }
-    const matches = matching()
-    if (matches.length !== 1 || matches[0] !== stable) {
-      recordFailure(
-        matches.length > 1 ? 6 : 5,
-        matches.length > 1 ? 'ambiguous_options' : 'no_matching_option',
-      )
+    const finalCheck = evaluateCurrent()
+    if (
+      finalCheck.listBusy ||
+      finalCheck.ambiguous ||
+      finalCheck.matched.length !== 1 ||
+      finalCheck.matched[0].container !== stable.container
+    ) {
+      const failCode = finalCheck.ambiguous ? 6 : 5
+      recordFailure(failCode, finalCheck.ambiguous ? 'ambiguous_options' : 'no_matching_option')
+      recordInspection({ locationFailureCode: failCode })
       return false
     }
-    const stableText = stable.innerText || stable.textContent
-    if (!locationOptionMatches(stableText, target)) {
-      recordFailure(5, 'no_matching_option')
-      return false
-    }
+    const chosen = finalCheck.matched[0]
+    const hadDescribedByErrorDuringSearch = searchNative.hasErrorDescribedBy
     const proof = {
       verified: true,
       source: 'option_selected',
       city: target.city,
       code: target.code,
       state: target.state,
+      geoKind: chosen.classification.geoKind,
+      requirePositiveValidation: hadDescribedByErrorDuringSearch,
       input: findLocationInput(labels) || input,
-      selectedOptionText: normalize(stableText),
+      selectedOptionText: normalize(chosen.rawText),
     }
+    const targetToClick = chosen.clickTarget || chosen.container
     if (typeof firePointerClick === 'function') {
-      firePointerClick(stable)
+      firePointerClick(targetToClick)
     } else {
-      if (typeof stable.dispatchEvent === 'function' && typeof MouseEvent === 'function') {
-        stable.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
-        stable.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }))
+      if (typeof targetToClick.dispatchEvent === 'function' && typeof MouseEvent === 'function') {
+        targetToClick.dispatchEvent(
+          new MouseEvent('mousedown', { bubbles: true, cancelable: true }),
+        )
+        targetToClick.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }))
       }
-      stable.click()
+      targetToClick.click()
     }
-    // Allow the selection acknowledgement to arrive after a delayed render.
-    // Facebook may display only the city name ("Criciúma") after committing a
-    // proven city+state option ("Criciúma, Santa Catarina"). Observe only:
-    // a timeout must not trigger another click or text write inside this call.
+    // Allow the selection acknowledgement and positive native validation
+    // ("A entrada Localização é válida.") to arrive after clicking the suggestion.
     const confirmSelected = () => {
       if (hasHumanChallenge()) return false
       const current = findLocationInput(labels)
@@ -1530,13 +2366,22 @@
     }
     if (!(await waitForDom(confirmSelected, 6000))) {
       const current = findLocationInput(labels)
-      if (hasHumanChallenge()) recordFailure(3, 'challenge')
-      else if (current && locationInvalid(current)) recordFailure(8, 'native_validation_rejected')
-      else recordFailure(7, 'unconfirmed_after_click')
+      const postNative = inspectLocationNativeValidation(current)
+      const failCode = hasHumanChallenge() ? 3 : postNative.invalid ? 8 : 7
+      recordFailure(
+        failCode,
+        failCode === 3
+          ? 'challenge'
+          : failCode === 8
+            ? 'native_validation_rejected'
+            : 'unconfirmed_after_click',
+      )
+      recordInspection({
+        locationNativeValid: postNative.nativeValidationState,
+        locationFailureCode: failCode,
+      })
       return false
     }
-    // Trigger blur validation before declaring confirmation so native errors like
-    // "Insira uma localização válida" surface immediately if Facebook rejected the value.
     const currentBeforeBlur = findLocationInput(labels)
     if (
       currentBeforeBlur &&
@@ -1549,12 +2394,33 @@
     await sleep(350)
     if (!confirmSelected()) {
       const current = findLocationInput(labels)
-      if (hasHumanChallenge()) recordFailure(3, 'challenge')
-      else if (current && locationInvalid(current)) recordFailure(8, 'native_validation_rejected')
-      else recordFailure(7, 'unconfirmed_after_click')
+      const postNative = inspectLocationNativeValidation(current)
+      const failCode = hasHumanChallenge() ? 3 : postNative.invalid ? 8 : 7
+      recordFailure(
+        failCode,
+        failCode === 3
+          ? 'challenge'
+          : failCode === 8
+            ? 'native_validation_rejected'
+            : 'unconfirmed_after_click',
+      )
+      recordInspection({
+        locationNativeValid: postNative.nativeValidationState,
+        locationFailureCode: failCode,
+      })
       return false
     }
+    const confirmedInput = findLocationInput(labels) || input
+    const postNative = inspectLocationNativeValidation(confirmedInput)
     storeLocationProof(proofSink, proof)
+    if (proofSink && typeof proofSink === 'object') {
+      bindLocationProofInvalidator(confirmedInput, proofSink)
+    }
+    recordInspection({
+      locationGeoKind: proof.geoKind,
+      locationNativeValid: postNative.nativeValidationState,
+      locationFailureCode: 0,
+    })
     return true
   }
 
@@ -1612,9 +2478,16 @@
   }
 
   function photoCount() {
-    const match = (document.body.innerText || '').match(
-      /Fotos?\s*(?:[\u00b7:-]\s*)?(\d+)\s*\/\s*20/i,
-    )
+    const raw =
+      typeof stageTextExcludingNotices === 'function'
+        ? String(document.body?.innerText || '')
+            .replace(String(document.getElementById?.('autoflow-notice')?.innerText || ''), ' ')
+            .replace(
+              String(document.getElementById?.('autoflow-start-error')?.innerText || ''),
+              ' ',
+            )
+        : String(document.body?.innerText || '')
+    const match = raw.match(/(?:Fotos?|Photos?)\s*(?:[\u00b7:-]\s*)?(\d+)\s*\/\s*20/i)
     return match ? Number(match[1]) : null
   }
 
@@ -1732,6 +2605,7 @@
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files')?.set
       if (setter) setter.call(input, transfer.files)
       else Object.defineProperty(input, 'files', { configurable: true, value: transfer.files })
+      const selectedCount = Math.min(20, Number(input.files?.length) || transfer.files.length || 0)
       input.dispatchEvent(new Event('input', { bubbles: true }))
       input.dispatchEvent(new Event('change', { bubbles: true }))
       const deadline = Date.now() + 30000
@@ -1741,16 +2615,21 @@
         if (accepted === before + 1) {
           state.completed.add(index)
           state.awaiting = null
-          trace('photo_accepted', { index: index + 1, count: accepted })
+          trace('photo_accepted', { index: index + 1, count: accepted, selectedCount })
           break
         }
         if (accepted !== null && accepted !== before) {
-          trace('photo_count_unverified', { index: index + 1, count: accepted })
+          trace('photo_count_unverified', { index: index + 1, count: accepted, selectedCount })
           return accepted
         }
       }
       if (state.awaiting) {
-        trace('photo_accept_timeout', { index: index + 1, count: photoCount() || before })
+        // Selected files inside <input type="file"> NEVER prove Facebook accepted the upload.
+        trace('photo_accept_timeout', {
+          index: index + 1,
+          count: photoCount() || before,
+          selectedCount,
+        })
         return photoCount() || before
       }
     }
@@ -2882,7 +3761,11 @@
     const lastLocationFailure = { code: 0, reason: '' }
     const triedLocationQueries = []
     const inspectCurrentLocation = () =>
-      inspectLocationState(locationLabels, targetLocation, locationSelected ? locationProof : false)
+      inspectLocationDetails(
+        locationLabels,
+        targetLocation,
+        locationSelected ? locationProof : false,
+      )
     const recheckLocation = () => inspectCurrentLocation().ok
 
     const attemptLocationSelection = async ({ isRecovery = false } = {}) => {
@@ -2922,15 +3805,28 @@
       }
       locationAttempts++
       const failureSink = { code: 0, reason: '' }
+      const inspectionSink = {}
       locationSelected = await selectLocation(locationLabels, targetLocation, locationProof, {
         allowPrepopulated: !isRecovery,
         clearFirst: isRecovery,
         typeCharByChar: isRecovery,
         queryOverride: isRecovery ? queryOverride : '',
         failureSink,
+        inspectionSink,
       })
       lastLocationFailure.code = failureSink.code
       lastLocationFailure.reason = failureSink.reason
+      trace('location_suggestions_inspected', {
+        controlFound: inspectionSink.controlFound ? 1 : 0,
+        listFound: inspectionSink.listFound ? 1 : 0,
+        listBusy: inspectionSink.listBusy ? 1 : 0,
+        suggestionCount: inspectionSink.suggestionCount || 0,
+        cityOptionCount: inspectionSink.cityOptionCount || 0,
+        addressOptionCount: inspectionSink.addressOptionCount || 0,
+        locationGeoKind: inspectionSink.locationGeoKind || 0,
+        locationNativeValid: inspectionSink.locationNativeValid || 0,
+        locationFailureCode: inspectionSink.locationFailureCode || 0,
+      })
       if (isRecovery) {
         const state = inspectCurrentLocation()
         trace('location_recovery_attempted', {
@@ -2939,6 +3835,8 @@
           locationMatchMode: state.matchMode,
           locationProofState: state.proofState,
           locationInvalid: state.invalid,
+          locationGeoKind: state.geoKind,
+          locationNativeValid: state.nativeValid,
           locationFailureCode: state.ok ? 0 : state.invalid ? 8 : failureSink.code || 0,
         })
       }
@@ -2952,8 +3850,7 @@
         expected !== undefined &&
         expected !== null &&
         expected !== '' &&
-        !controlInvalid(control) &&
-        controlMatchesValue(control, expected),
+        observeControl(control, labels).matches(expected),
       )
       return { ok, notFound: false }
     }
@@ -3018,6 +3915,12 @@
       }, 2500)
     }
 
+    const traceDuplicateOption = (info) =>
+      trace('duplicate_option_resolved', {
+        duplicateOptionCount: Math.min(20, Number(info?.duplicateOptionCount) || 0),
+        matched: info?.matched ? 1 : 0,
+      })
+
     // Dependency order: Tipo de veículo -> async hydration -> Ano -> Fabricante -> Modelo ->
     // Quilometragem -> demais detalhes -> Localização (preenchida após estabilização dos campos
     // dependentes para evitar reset de re-renderização).
@@ -3025,7 +3928,11 @@
       {
         key: 'vehicleType',
         label: 'Tipo de veículo',
-        run: () => selectCustom(vehicleTypeLabels, vehicle.vehicleType || 'Carro/picape'),
+        run: () =>
+          selectCustom(vehicleTypeLabels, vehicle.vehicleType || 'Carro/picape', {
+            skipIfMatched: true,
+            onDuplicate: traceDuplicateOption,
+          }),
         verify: () =>
           verifyStandardField(
             vehicleTypeLabels,
@@ -3037,14 +3944,18 @@
       {
         key: 'year',
         label: 'Ano',
-        run: () => selectCustom(yearLabels, String(vehicle.year)),
+        run: () =>
+          selectCustom(yearLabels, String(vehicle.year), {
+            skipIfMatched: true,
+            onDuplicate: traceDuplicateOption,
+          }),
         verify: () => verifyStandardField(yearLabels, String(vehicle.year), transmissionSelector),
         critical: true,
       },
       {
         key: 'make',
         label: 'Fabricante',
-        run: () => selectOrFill(makeLabels, vehicle.make),
+        run: () => selectOrFill(makeLabels, vehicle.make, { onDuplicate: traceDuplicateOption }),
         verify: () => verifyStandardField(makeLabels, vehicle.make, ALL_FIELD_CONTROLS),
         critical: true,
       },
@@ -3054,6 +3965,7 @@
         run: () =>
           selectOrFill(modelLabels, vehicle.model, {
             humanTyping: Boolean(selectorConfig.fields?.model?.humanTyping),
+            onDuplicate: traceDuplicateOption,
           }),
         verify: () => verifyStandardField(modelLabels, vehicle.model, ALL_FIELD_CONTROLS),
         critical: true,
@@ -3088,28 +4000,34 @@
       {
         key: 'fuelType',
         label: 'Combustível',
-        run: () => selectCustom(fuelTypeLabels, vehicle.fuelType),
+        run: () =>
+          selectCustom(fuelTypeLabels, vehicle.fuelType, { onDuplicate: traceDuplicateOption }),
         verify: () => verifyStandardField(fuelTypeLabels, vehicle.fuelType, transmissionSelector),
         critical: true,
       },
       {
         key: 'bodyType',
         label: 'Carroceria',
-        run: () => selectCustom(bodyTypeLabels, vehicle.bodyType),
+        run: () =>
+          selectCustom(bodyTypeLabels, vehicle.bodyType, { onDuplicate: traceDuplicateOption }),
         verify: () => verifyStandardField(bodyTypeLabels, vehicle.bodyType, transmissionSelector),
         critical: true,
       },
       {
         key: 'condition',
         label: 'Condição do veículo',
-        run: () => selectCustom(conditionLabels, vehicle.condition),
+        run: () =>
+          selectCustom(conditionLabels, vehicle.condition, { onDuplicate: traceDuplicateOption }),
         verify: () => verifyStandardField(conditionLabels, vehicle.condition, transmissionSelector),
         critical: true,
       },
       {
         key: 'exteriorColor',
         label: 'Cor externa',
-        run: () => selectCustom(exteriorColorLabels, vehicle.exteriorColor),
+        run: () =>
+          selectCustom(exteriorColorLabels, vehicle.exteriorColor, {
+            onDuplicate: traceDuplicateOption,
+          }),
         verify: () =>
           verifyStandardField(exteriorColorLabels, vehicle.exteriorColor, transmissionSelector),
         critical: false,
@@ -3117,7 +4035,10 @@
       {
         key: 'interiorColor',
         label: 'Cor interna',
-        run: () => selectCustom(interiorColorLabels, vehicle.interiorColor),
+        run: () =>
+          selectCustom(interiorColorLabels, vehicle.interiorColor, {
+            onDuplicate: traceDuplicateOption,
+          }),
         verify: () =>
           verifyStandardField(interiorColorLabels, vehicle.interiorColor, transmissionSelector),
         critical: false,
@@ -3271,6 +4192,34 @@
       published = false,
       publishAttempted = false
     const flowIssues = []
+    // An enabled "Avançar" button does NOT prove all critical AutoFlow fields (e.g. Descrição
+    // or accepted Fotos) are valid. Revalidate live DOM before authorizing stage transition.
+    const verifyCriticalFieldsBeforeAdvance = () => {
+      revalidateAllFields()
+      const criticalMissing = fieldSteps.filter(
+        (field) => field.critical && !resultMap.get(field.label)?.[1],
+      )
+      const photosOk = expectedImageCount > 0 && imageCount === expectedImageCount
+      resultMap.set('Fotos', ['Fotos', photosOk])
+      if (!criticalMissing.length && photosOk) return true
+      const criticalTotal = fieldSteps.filter((field) => field.critical).length + 1
+      const criticalConfirmed = criticalTotal - criticalMissing.length - (photosOk ? 0 : 1)
+      trace('field_preflight_blocked', {
+        count: criticalConfirmed,
+        expected: criticalTotal,
+        formInvalidCount: formValidationIssues(),
+      })
+      if (
+        !flowIssues.some((issue) =>
+          issue.startsWith('Avanço bloqueado porque nem todos os campos críticos'),
+        )
+      ) {
+        flowIssues.push(
+          'Avanço bloqueado porque nem todos os campos críticos e fotografias aceitas foram confirmados no formulário.',
+        )
+      }
+      return false
+    }
     const verifyLocation = () => {
       const state = inspectCurrentLocation()
       resultMap.set('Localização', ['Localização', state.ok, !state.controlFound])
@@ -3280,6 +4229,8 @@
         locationMatchMode: state.matchMode,
         locationProofState: state.proofState,
         locationInvalid: state.invalid,
+        locationGeoKind: state.geoKind,
+        locationNativeValid: state.nativeValid,
         locationFailureCode: state.ok ? 0 : state.invalid ? 8 : lastLocationFailure.code || 0,
       })
       return state.ok
@@ -3334,6 +4285,11 @@
           async () => {
             if (!verifyLocation()) return false
             await recheckTransmission()
+            if (
+              typeof verifyCriticalFieldsBeforeAdvance === 'function' &&
+              !verifyCriticalFieldsBeforeAdvance()
+            )
+              return false
             return true
           },
           { trace },
