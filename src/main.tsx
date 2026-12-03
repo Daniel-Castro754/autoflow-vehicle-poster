@@ -1,6 +1,7 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
+import { ThemeProvider } from './ui/theme-provider'
 import './styles.css'
 import './tokens.generated.css'
 import './design-system.css'
@@ -16,9 +17,12 @@ import './ui/management.css'
 import './ui/complementary.css'
 import './ui/groups-intelligence.css'
 import './ui/campaigns.css'
+import './ui/themes.css'
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    <ThemeProvider>
+      <App />
+    </ThemeProvider>
   </React.StrictMode>,
 )

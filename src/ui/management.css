@@ -421,12 +421,22 @@
 }
 
 .app-shell .reports-page th {
-  padding: 8px 10px;
+  padding: 10px 12px;
+  background: var(--af-surface-muted);
+  color: var(--af-muted);
+  border-bottom: 1px solid var(--af-border);
 }
 
 .app-shell .reports-page td {
-  padding: 8px 10px;
-  font-size: 12.5px;
+  height: 44px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  border-bottom: 1px solid var(--af-border);
+}
+
+.app-shell .reports-page tbody tr:hover td {
+  background: var(--af-surface-muted);
 }
 
 .app-shell .reports-page .table-wrap .empty {
@@ -783,16 +793,20 @@
   gap: 10px;
 }
 
-/* Aparência e Segurança lado a lado */
+/* Aparência em largura total para o catálogo de 10 paletas; Segurança logo abaixo */
 .app-shell .settings-page .settings-pair-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  align-items: stretch;
+  align-items: start;
+}
+
+.app-shell .settings-page .settings-pair-grid #settings-appearance {
+  grid-column: 1 / -1;
 }
 
 .app-shell .settings-page .settings-pair-grid .settings-card {
-  height: 100%;
+  height: auto;
 }
 
 .app-shell .settings-page .settings-save {

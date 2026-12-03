@@ -45,8 +45,8 @@ body,
   outline-offset: 2px;
 }
 .app-shell .sidebar nav button[aria-current='page'] {
-  background: #25483f;
-  color: #fff;
+  background: var(--af-sidebar-active-bg, #162632);
+  color: var(--af-sidebar-active-text, #f1f5f9);
   font-weight: 700;
 }
 .app-shell .sidebar :is(.workspace, nav button, .sidebar-foot > button) {
@@ -309,12 +309,12 @@ body,
     min-height: 40px;
     min-width: 40px;
     margin-left: auto;
-    color: #fff;
-    border: 1px solid #365651;
+    color: var(--af-sidebar-active-text, #f1f5f9);
+    border: 1px solid var(--af-sidebar-border, #1d2b35);
   }
   .app-shell .mobile-overlay {
     z-index: 100;
-    background: #06120ebd;
+    background: var(--af-overlay-bg, rgba(6, 18, 14, 0.74));
   }
   .app-shell > main > header {
     padding-inline: 16px;
