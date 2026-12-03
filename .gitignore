@@ -31,3 +31,8 @@ data-*/
 
 # Local Git worktrees used for staged homologation
 worktrees/
+
+# Playwright ephemeral test outputs (baselines in tests/visual/__snapshots__ ARE tracked)
+test-results/
+playwright-report/
+.playwright-cache/

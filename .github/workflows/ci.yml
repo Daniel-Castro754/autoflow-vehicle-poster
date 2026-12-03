@@ -29,6 +29,30 @@ jobs:
       # Keep the vulnerability gate mandatory, but run formatting first so
       # a security advisory does not hide unrelated format regressions.
       - run: npm audit --audit-level=high
+  e2e-visual:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run tokens:check
+      - run: npm run build
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright UI, theme, WCAG AA and visual regression suite
+        run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
   container:
     runs-on: ubuntu-latest
     timeout-minutes: 15

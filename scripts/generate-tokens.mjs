@@ -203,6 +203,23 @@ ${MARKER_END}
   color: var(--af-selection-fg);
 }
 
+:root[data-theme]
+  :is(
+    h1,
+    h2,
+    h3,
+    h4,
+    .brand,
+    .brand span,
+    .module-head h2,
+    .stats strong,
+    .report-kpis strong,
+    .login-aside h1,
+    .login-card h2
+  ) {
+  font-family: var(--af-font-sans);
+}
+
 :root[data-theme] body,
 :root[data-theme] .app-shell,
 :root[data-theme] .app-shell main,

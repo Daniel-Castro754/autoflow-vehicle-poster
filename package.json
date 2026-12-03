@@ -66,6 +66,8 @@
     "tokens:check": "node scripts/generate-tokens.mjs --check",
     "test:design-tokens": "node tests/design-tokens.mjs",
     "test:themes": "node tests/themes.mjs",
+    "test:e2e": "playwright test",
+    "test:visual": "playwright test tests/visual/design-system.spec.ts tests/visual/themes.spec.ts",
     "test:ui-foundation": "node tests/ui-foundation.mjs",
     "test:request-storm": "node tests/request-storm-regression.mjs",
     "test:vehicle-zip": "node tests/vehicle-zip-import.mjs",
@@ -111,6 +113,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "1.65.1",
     "@types/node": "26.2.0",
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.4",
