@@ -925,16 +925,6 @@ export default function VehiclesView({
               aria-label="Buscar veículos no estoque"
             />
           </div>
-          <select
-            value={status}
-            onChange={(event) => changeStatusFilter(event.target.value)}
-            aria-label="Filtrar veículos por status"
-          >
-            <option>Todos</option>
-            {VEHICLE_STATUSES.map((item) => (
-              <option key={item}>{item}</option>
-            ))}
-          </select>
         </div>
         {selected.size > 0 && (
           <div className="bulk-bar">

@@ -350,12 +350,12 @@ export function ReadinessDashboard({
   )
 
   return (
-    <section className="content readiness-dashboard" aria-label="Saúde e autonomia">
+    <section className="content readiness-dashboard" aria-label="Saúde do sistema">
       {/* 1. Cabeçalho compacto */}
       <div className="sa-header">
         <div className="sa-header-copy">
-          <span className="page-kicker">PAINEL OPERACIONAL</span>
-          <h1>Saúde e autonomia</h1>
+          <span className="page-kicker">AUTOMAÇÃO</span>
+          <h1>Saúde do sistema</h1>
           <p>Acompanhe a orquestração central, os perfis executores e as pendências da operação.</p>
         </div>
         <div className="sa-header-actions">

@@ -1146,11 +1146,12 @@ td {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  background: linear-gradient(120deg, #143d33, #1b6754);
-  color: white;
-  border-radius: 13px;
-  padding: 25px 29px;
-  margin-bottom: 17px;
+  background: var(--af-surface);
+  color: var(--af-text);
+  border: 1px solid var(--af-border);
+  border-radius: var(--af-radius);
+  padding: 20px 24px;
+  margin-bottom: 16px;
   box-shadow: 0 8px 24px #123b3020;
 }
 .hero-card > div:first-child {
@@ -1472,7 +1473,7 @@ td {
 .bars b {
   display: block;
   height: 100%;
-  background: linear-gradient(90deg, #21816b, #45c79d);
+  background: var(--af-primary);
   border-radius: 5px;
 }
 .health {
@@ -4843,11 +4844,11 @@ td {
   gap: 5px;
   padding: 5px 10px;
   border-radius: 6px;
-  background: linear-gradient(135deg, #136f5b, #1f9c81);
-  color: #fff;
+  background: var(--af-primary);
+  color: var(--af-primary-text);
   border: 0;
-  font-size: 9px;
-  font-weight: 700;
+  font-size: 11px;
+  font-weight: 600;
   cursor: pointer;
   transition: all 0.15s;
 }
@@ -4898,8 +4899,8 @@ td {
   color: #a8d5c8 !important;
 }
 .theme-dark .ai-gen-button {
-  background: linear-gradient(135deg, #175e4e, #249c81);
-  color: #fff;
+  background: var(--af-primary);
+  color: var(--af-primary-text);
 }
 .theme-dark .smart-btn {
   background: #23223f !important;
@@ -5019,9 +5020,10 @@ td {
   align-items: center;
 }
 .ai-big-btn {
-  background: linear-gradient(135deg, #059669, #10b981) !important;
-  box-shadow: 0 4px 14px rgba(16, 185, 129, 0.25) !important;
-  font-weight: 700 !important;
+  background: var(--af-primary) !important;
+  color: var(--af-primary-text) !important;
+  box-shadow: none !important;
+  font-weight: 600 !important;
 }
 .ai-big-btn:hover {
   transform: translateY(-1px);
