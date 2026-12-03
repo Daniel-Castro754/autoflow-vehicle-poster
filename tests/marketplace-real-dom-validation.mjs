@@ -184,6 +184,16 @@ class FakeElement {
     return [this._text, ...this.children.map((c) => c.innerText)].filter(Boolean).join('\n')
   }
   getBoundingClientRect() {
+    if (this.style?.display === 'none' || this.attrs?.has('hidden')) {
+      return { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }
+    }
+    let cur = this.parentElement
+    while (cur) {
+      if (cur.style?.display === 'none' || cur.attrs?.has('hidden')) {
+        return { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }
+      }
+      cur = cur.parentElement
+    }
     const { left, top, width, height } = this.rect
     return { left, top, width, height, right: left + width, bottom: top + height }
   }
@@ -433,6 +443,7 @@ function createRealDomHarness(initialUrl = 'https://www.facebook.com/marketplace
     selectOrFill,
     uploadImages,
     photoCount,
+    inspectPhotoUploadState,
     fill,
     locationTarget,
     extractDistinctLocationSuggestions,
@@ -1567,5 +1578,581 @@ const fullRealTask = (jobId) => ({
   )
   console.log(
     '✓ Cenário 10: Fluxo completo em modo Full com DOM real (Fabricante combobox->INPUT, Gasolina duplicada, Transmissão automática, Criciúma—Cidade, Etapa 2 e Postar).',
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 11. Explicit 3-layer observeControl (identity, observed, validity) &
+//     all 6 false-positive rejection classes
+// ---------------------------------------------------------------------------
+{
+  const h = createRealDomHarness()
+  const main = new FakeElement('main', { role: 'main' })
+  const makeLabels = ['fabricante', 'marca', 'make']
+
+  // 1) label_only (even when a hidden child carries the expected value!)
+  const labelOnly = new FakeElement('label', { role: 'combobox', 'aria-expanded': 'false' })
+  labelOnly.append(
+    new FakeElement('span', {}, { text: 'Fabricante' }),
+    new FakeElement('span', { hidden: '' }, { display: 'none', text: 'Honda' }),
+  )
+  // 2) placeholder_only ("Fabricante\nSelecione")
+  const placeholderOnly = new FakeElement('label', { role: 'combobox', 'aria-expanded': 'false' })
+  placeholderOnly.append(
+    new FakeElement('span', {}, { text: 'Fabricante' }),
+    new FakeElement('span', {}, { text: 'Selecione' }),
+  )
+  // 3) still_expanded (aria-expanded="true")
+  const stillExpanded = new FakeElement('label', { role: 'combobox', 'aria-expanded': 'true' })
+  stillExpanded.append(
+    new FakeElement('span', {}, { text: 'Fabricante' }),
+    new FakeElement('span', {}, { text: 'Honda' }),
+  )
+  // 4) embedded_options (visible role="listbox" / role="option" inside trigger)
+  const embeddedOpts = new FakeElement('div', { role: 'combobox', 'aria-expanded': 'false' })
+  const embeddedList = new FakeElement('div', { role: 'listbox' })
+  embeddedList.append(new FakeElement('div', { role: 'option' }, { text: 'Honda' }))
+  embeddedOpts.append(new FakeElement('span', {}, { text: 'Honda' }), embeddedList)
+  // 5) hidden_text_only (empty innerText, non-empty hidden textContent)
+  const hiddenOnly = new FakeElement('label', { role: 'combobox', 'aria-expanded': 'false' })
+  hiddenOnly.append(new FakeElement('span', { hidden: '' }, { display: 'none', text: 'Honda' }))
+  // 6) invalid_control (aria-invalid="true" even when text matches)
+  const invalidCtrl = new FakeElement('label', {
+    role: 'combobox',
+    'aria-expanded': 'false',
+    'aria-invalid': 'true',
+  })
+  invalidCtrl.append(
+    new FakeElement('span', {}, { text: 'Fabricante' }),
+    new FakeElement('span', {}, { text: 'Honda' }),
+  )
+  // Valid committed combobox
+  const validCtrl = new FakeElement('label', { role: 'combobox', 'aria-expanded': 'false' })
+  validCtrl.append(
+    new FakeElement('span', {}, { text: 'Fabricante' }),
+    new FakeElement('span', {}, { text: 'Honda' }),
+  )
+
+  main.append(
+    labelOnly,
+    placeholderOnly,
+    stillExpanded,
+    embeddedOpts,
+    hiddenOnly,
+    invalidCtrl,
+    validCtrl,
+  )
+  h.body.append(main)
+
+  const cases = [
+    [labelOnly, 'label_only', 1, 'label_combobox'],
+    [placeholderOnly, 'placeholder_only', 2, 'label_combobox'],
+    [stillExpanded, 'still_expanded', 3, 'label_combobox'],
+    [embeddedOpts, 'embedded_options', 4, 'custom_combobox'],
+    [hiddenOnly, 'hidden_text_only', 5, 'label_combobox'],
+    [invalidCtrl, 'invalid_control', 6, 'label_combobox'],
+  ]
+  for (const [el, reason, code, expectedKind] of cases) {
+    const obs = h.api.observeControl(el, makeLabels)
+    assert.equal(obs.identity.controlKind, expectedKind, `${reason} controlKind`)
+    assert.equal(obs.matches('Honda'), false, `${reason} MUST NEVER match`)
+    assert.equal(obs.falsePositiveReason, reason, `Expected falsePositiveReason=${reason}`)
+    assert.equal(obs.falsePositiveCode, code, `Expected falsePositiveCode=${code}`)
+    assert.equal(obs.validity.valid, false, `${reason} validity.valid must be false`)
+    assert.equal(obs.validity.falsePositiveCode, code)
+  }
+
+  const good = h.api.observeControl(validCtrl, makeLabels)
+  assert.equal(good.identity.controlKind, 'label_combobox')
+  assert.equal(good.observed.hasValue, true)
+  assert.equal(good.validity.valid, true)
+  assert.equal(good.falsePositiveCode, 0)
+  assert.equal(good.matches('Honda'), true)
+  console.log(
+    '✓ Cenário 11: Separação em 3 camadas (identity/observed/validity) e bloqueio das 6 classes de falso positivo.',
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 12. Duplicate identical "Gasolina" options: Option #1 closes menu without
+//     committing -> selectCustom re-opens listbox and selects Option #2 cleanly
+// ---------------------------------------------------------------------------
+{
+  const h = createRealDomHarness()
+  const main = new FakeElement('main', { role: 'main' })
+  let openCount = 0
+  let opt1Clicks = 0
+  let opt2Clicks = 0
+  const fuelValSpan = new FakeElement('span', {}, { text: '' })
+  const fuelLbId = '_r_dup_reopen_fuel_'
+  const fuelCombo = new FakeElement('label', {
+    role: 'combobox',
+    'aria-haspopup': 'listbox',
+    'aria-expanded': 'false',
+    'aria-controls': fuelLbId,
+  })
+  fuelCombo.append(new FakeElement('span', {}, { text: 'Combustível' }), fuelValSpan)
+
+  let currentListbox = null
+  const mountFreshListbox = () => {
+    if (currentListbox) currentListbox.remove()
+    const lb = new FakeElement('div', { id: fuelLbId, role: 'listbox', 'aria-busy': 'false' })
+    const g1 = new FakeElement(
+      'div',
+      { role: 'option', 'aria-selected': 'false' },
+      {
+        text: 'Gasolina',
+        onClick: () => {
+          opt1Clicks++
+          // Option #1 closes and unmounts the listbox WITHOUT committing!
+          fuelCombo.setAttribute('aria-expanded', 'false')
+          lb.remove()
+          currentListbox = null
+        },
+      },
+    )
+    const g2 = new FakeElement(
+      'div',
+      { role: 'option', 'aria-selected': 'false' },
+      {
+        text: 'Gasolina',
+        onClick: () => {
+          opt2Clicks++
+          g2.setAttribute('aria-selected', 'true')
+          fuelValSpan.textContent = 'Gasolina'
+          fuelCombo.setAttribute('aria-expanded', 'false')
+          lb.remove()
+          currentListbox = null
+        },
+      },
+    )
+    lb.append(g1, g2)
+    currentListbox = lb
+    main.append(lb)
+  }
+
+  fuelCombo.onClick = () => {
+    openCount++
+    fuelCombo.setAttribute('aria-expanded', 'true')
+    mountFreshListbox()
+  }
+  main.append(fuelCombo)
+  h.body.append(main)
+
+  const dupEvents = []
+  const ok = await h.api.selectCustom(['combustivel', 'fuel'], 'Gasolina', {
+    onDuplicate: (info) => dupEvents.push({ ...info }),
+  })
+  assert.equal(
+    ok,
+    true,
+    'selectCustom must recover by re-opening and selecting duplicate Option #2',
+  )
+  assert.equal(openCount, 2, 'Must open initially and re-open once after Option #1 closed menu')
+  assert.equal(opt1Clicks, 1)
+  assert.equal(opt2Clicks, 1)
+  assert.equal(fuelValSpan.textContent, 'Gasolina')
+  assert.deepEqual(dupEvents, [{ duplicateOptionCount: 2, matched: 1 }])
+
+  // Bounded failure when BOTH identical options refuse to commit (max 2 clicks, never infinite loop)
+  const hFail = createRealDomHarness()
+  const mainFail = new FakeElement('main', { role: 'main' })
+  let failOpens = 0
+  let failOptClicks = 0
+  const failLbId = '_r_dup_fail_fuel_'
+  const failCombo = new FakeElement('label', {
+    role: 'combobox',
+    'aria-haspopup': 'listbox',
+    'aria-expanded': 'false',
+    'aria-controls': failLbId,
+  })
+  failCombo.append(new FakeElement('span', {}, { text: 'Combustível' }))
+  let failLb = null
+  failCombo.onClick = () => {
+    failOpens++
+    failCombo.setAttribute('aria-expanded', 'true')
+    if (failLb) failLb.remove()
+    failLb = new FakeElement('div', { id: failLbId, role: 'listbox', 'aria-busy': 'false' })
+    for (let i = 0; i < 2; i++) {
+      failLb.append(
+        new FakeElement(
+          'div',
+          { role: 'option' },
+          {
+            text: 'Gasolina',
+            onClick: () => {
+              failOptClicks++
+              failCombo.setAttribute('aria-expanded', 'false')
+              failLb.remove()
+              failLb = null
+            },
+          },
+        ),
+      )
+    }
+    mainFail.append(failLb)
+  }
+  mainFail.append(failCombo)
+  hFail.body.append(mainFail)
+  const failEvents = []
+  const failOk = await hFail.api.selectCustom(['combustivel'], 'Gasolina', {
+    onDuplicate: (info) => failEvents.push({ ...info }),
+  })
+  assert.equal(failOk, false)
+  assert.equal(failOpens, 2)
+  assert.equal(
+    failOptClicks,
+    2,
+    'Must stay strictly bounded to 2 attempts when both duplicates fail',
+  )
+  assert.deepEqual(failEvents, [{ duplicateOptionCount: 2, matched: 0 }])
+  console.log(
+    '✓ Cenário 12: Duplicata idêntica (Gasolina) reabre listbox quando Opção #1 falha e limita tentativas ao máximo de 2.',
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 13. <label role="combobox"><span>Câmbio</span><span>Selecione</span></label>
+//     found by findTransmissionControl(), rejects placeholder, selects once
+// ---------------------------------------------------------------------------
+{
+  const h = createRealDomHarness()
+  const main = new FakeElement('main', { role: 'main' })
+  const transValSpan = new FakeElement('span', {}, { text: 'Selecione' })
+  const transLbId = '_r_trans_placeholder_'
+  const transCombo = new FakeElement('label', {
+    role: 'combobox',
+    'aria-haspopup': 'listbox',
+    'aria-expanded': 'false',
+    'aria-controls': transLbId,
+  })
+  transCombo.append(new FakeElement('span', {}, { text: 'Câmbio' }), transValSpan)
+  const transLb = new FakeElement(
+    'div',
+    { id: transLbId, role: 'listbox', hidden: '' },
+    { display: 'none' },
+  )
+  for (const label of ['Transmissão manual', 'Transmissão automática']) {
+    const opt = new FakeElement(
+      'div',
+      { role: 'option', 'aria-selected': 'false' },
+      {
+        text: label,
+        onClick: () => {
+          transValSpan.textContent = label
+          opt.setAttribute('aria-selected', 'true')
+          transCombo.setAttribute('aria-expanded', 'false')
+          transLb.setAttribute('hidden', '')
+          transLb.style.display = 'none'
+        },
+      },
+    )
+    transLb.append(opt)
+  }
+  transCombo.onClick = () => {
+    transCombo.setAttribute('aria-expanded', 'true')
+    transLb.removeAttribute('hidden')
+    transLb.style.display = 'block'
+  }
+  main.append(transCombo, transLb)
+  h.body.append(main)
+
+  assert.equal(
+    h.api.findTransmissionControl(),
+    transCombo,
+    '<label role="combobox"> with Selecione placeholder must be identified',
+  )
+  assert.equal(h.api.transmissionObservation(transCombo), '', 'Placeholder must not confirm câmbio')
+  const beforeObs = h.api.observeControl(transCombo, ['cambio', 'transmissao'])
+  assert.equal(beforeObs.falsePositiveReason, 'placeholder_only')
+  assert.equal(beforeObs.falsePositiveCode, 2)
+
+  assert.equal(
+    await h.api.selectCustom(['cambio', 'transmissao'], 'Manual', { strictTransmission: true }),
+    true,
+  )
+  assert.equal(h.api.transmissionObservation(transCombo), 'manual')
+  const clicksAfterFirst = transCombo.clicks
+  assert.equal(clicksAfterFirst, 1)
+  // Second call MUST skip without re-clicking the already-valid combobox!
+  assert.equal(
+    await h.api.selectCustom(['cambio', 'transmissao'], 'Manual', { strictTransmission: true }),
+    true,
+  )
+  assert.equal(
+    transCombo.clicks,
+    clicksAfterFirst,
+    'Already-selected Câmbio must not be re-clicked',
+  )
+  console.log(
+    '✓ Cenário 13: <label role="combobox"> com placeholder Selecione reconhecido para Câmbio, confirmado e sem cliques repetidos.',
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 14. Cascading dependent-field recovery after Tipo de veículo changes mid-flow
+//     + inspectPhotoUploadState blocking Avançar when input.files > 0 & 0/20
+// ---------------------------------------------------------------------------
+{
+  // Part A: Tipo de veículo fails initially (stays label-only -> field_false_positive_detected),
+  // then succeeds in recovery Round 1 while clearing Fabricante (combobox->INPUT) & Modelo,
+  // immediately revalidating and refilling ONLY cleared dependents without re-clicking untouched fields!
+  const h = createRealDomHarness()
+  const main = new FakeElement('main', { role: 'main' })
+  main.append(new FakeElement('h1', {}, { text: 'Veículo para venda' }))
+  const photoCounter = new FakeElement('span', {}, { text: 'Fotos · 0/20' })
+  const photoWrap = new FakeElement('div', {}, { text: 'Upload de fotos' })
+  const fileInput = new FakeElement(
+    'input',
+    { type: 'file', accept: 'image/*' },
+    {
+      multiple: true,
+      onChange: () => {
+        photoCounter.textContent = 'Fotos · 1/20'
+      },
+    },
+  )
+  photoWrap.append(fileInput)
+  const form = new FakeElement('form')
+
+  const mkSimpleCombo = (id, labelText, opts, onPick = null) => {
+    const valSpan = new FakeElement('span', {}, { text: '' })
+    const lbId = `_r_casc_${id}`
+    const combo = new FakeElement('label', {
+      role: 'combobox',
+      'aria-haspopup': 'listbox',
+      'aria-expanded': 'false',
+      'aria-controls': lbId,
+    })
+    combo.append(new FakeElement('span', {}, { text: labelText }), valSpan)
+    const lb = new FakeElement(
+      'div',
+      { id: lbId, role: 'listbox', hidden: '' },
+      { display: 'none' },
+    )
+    for (const optLabel of opts) {
+      const opt = new FakeElement(
+        'div',
+        { role: 'option', 'aria-selected': 'false' },
+        {
+          text: optLabel,
+          onClick: () => {
+            const allow = onPick ? onPick(optLabel) : true
+            if (allow !== false) {
+              valSpan.textContent = optLabel
+              opt.setAttribute('aria-selected', 'true')
+            }
+            combo.setAttribute('aria-expanded', 'false')
+            lb.setAttribute('hidden', '')
+            lb.style.display = 'none'
+          },
+        },
+      )
+      lb.append(opt)
+    }
+    combo.onClick = () => {
+      combo.setAttribute('aria-expanded', 'true')
+      lb.removeAttribute('hidden')
+      lb.style.display = 'block'
+    }
+    return { combo, lb, valSpan }
+  }
+
+  let typeAttempt = 0
+  const makeSlot = new FakeElement('div')
+  const initialMakeCombo = mkSimpleCombo('make', 'Fabricante', ['Toyota', 'Honda'])
+  makeSlot.append(initialMakeCombo.combo, initialMakeCombo.lb)
+  let switchedMakeInput = null
+  const modelInput = new FakeElement('input', { type: 'text' }, { doc: h.document })
+  const modelLabel = new FakeElement('label')
+  modelLabel.append(new FakeElement('span', {}, { text: 'Modelo' }), modelInput)
+  const mileageInput = new FakeElement('input', { type: 'text' }, { doc: h.document })
+  const mileageLabel = new FakeElement('label')
+  mileageLabel.append(new FakeElement('span', {}, { text: 'Quilometragem' }), mileageInput)
+  const priceInput = new FakeElement('input', { type: 'text' }, { doc: h.document })
+  const priceLabel = new FakeElement('label')
+  priceLabel.append(new FakeElement('span', {}, { text: 'Preço' }), priceInput)
+  const descInput = new FakeElement('textarea', {}, { doc: h.document })
+  const descLabel = new FakeElement('label')
+  descLabel.append(new FakeElement('span', {}, { text: 'Descrição' }), descInput)
+
+  const typeCombo = mkSimpleCombo('type', 'Tipo de veículo', ['Carro/picape', 'Moto'], () => {
+    typeAttempt++
+    if (typeAttempt <= 2) return false // Both attempts inside initial step() drop selection -> stays label-only!
+    // Recovery Round 1 succeeds and triggers Facebook cascade: replaces Fabricante combobox with empty INPUT and clears Modelo!
+    makeSlot.children = []
+    switchedMakeInput = new FakeElement('input', { type: 'text' }, { doc: h.document })
+    const makeLbl = new FakeElement('label')
+    makeLbl.append(new FakeElement('span', {}, { text: 'Fabricante' }), switchedMakeInput)
+    makeSlot.append(makeLbl)
+    modelInput.value = ''
+    return true
+  })
+  const yearCombo = mkSimpleCombo('year', 'Ano', ['2024', '2023'])
+  const transCombo = mkSimpleCombo('trans', 'Câmbio', [
+    'Transmissão manual',
+    'Transmissão automática',
+  ])
+  const fuelCombo = mkSimpleCombo('fuel', 'Combustível', ['Gasolina', 'Flex'])
+  const bodyCombo = mkSimpleCombo('body', 'Carroceria', ['Sedã', 'Hatch'])
+  const condCombo = mkSimpleCombo('cond', 'Condição do veículo', ['Excelente', 'Muito boa'])
+  const extCombo = mkSimpleCombo('ext', 'Cor externa', ['Prateado', 'Preto'])
+  const intCombo = mkSimpleCombo('int', 'Cor interna', ['Preto', 'Cinza'])
+
+  const locListId = '_r_casc_loc_'
+  const locOkId = '_r_casc_loc_ok_'
+  const locOk = new FakeElement(
+    'span',
+    { id: locOkId, hidden: '' },
+    { display: 'none', text: 'A entrada Localização é válida.' },
+  )
+  const locUl = new FakeElement(
+    'ul',
+    { id: locListId, role: 'listbox', 'aria-busy': 'false', hidden: '' },
+    { display: 'none' },
+  )
+  const locInput = new FakeElement(
+    'input',
+    {
+      type: 'text',
+      role: 'combobox',
+      'aria-label': 'Localização',
+      'aria-autocomplete': 'list',
+      'aria-expanded': 'false',
+      'aria-controls': locListId,
+    },
+    {
+      doc: h.document,
+      onInput: (el) => {
+        el.setAttribute('aria-expanded', 'true')
+        locUl.removeAttribute('hidden')
+        locUl.style.display = 'block'
+        locUl.children = []
+        const { li } = makeNestedLocationOption('Criciúma', 'Cidade', () => {
+          el.value = 'Criciúma'
+          el.setAttribute('aria-expanded', 'false')
+          el.removeAttribute('aria-invalid')
+          el.setAttribute('aria-describedby', locOkId)
+          locOk.removeAttribute('hidden')
+          locOk.style.display = 'block'
+          locUl.setAttribute('hidden', '')
+          locUl.style.display = 'none'
+        })
+        locUl.append(li)
+      },
+    },
+  )
+
+  form.append(
+    typeCombo.combo,
+    typeCombo.lb,
+    yearCombo.combo,
+    yearCombo.lb,
+    makeSlot,
+    modelLabel,
+    mileageLabel,
+    priceLabel,
+    transCombo.combo,
+    transCombo.lb,
+    fuelCombo.combo,
+    fuelCombo.lb,
+    bodyCombo.combo,
+    bodyCombo.lb,
+    condCombo.combo,
+    condCombo.lb,
+    extCombo.combo,
+    extCombo.lb,
+    intCombo.combo,
+    intCombo.lb,
+    descLabel,
+    locInput,
+    locOk,
+    locUl,
+  )
+  main.append(photoCounter, photoWrap, form)
+  h.body.append(main)
+
+  const cascadeTask = fullRealTask(803)
+  cascadeTask.automation.autoAdvance = false
+  cascadeTask.automation.autoPublish = false
+  await h.api.fill(cascadeTask)
+
+  const resA = h.runtimeMessages.find((m) => m.type === 'AUTOFLOW_FILL_RESULT')
+  assert.ok(resA)
+  assert.equal(
+    resA.report.filledCount,
+    15,
+    `Cascade recovery must reach 15/15, missing: ${resA.report.missing.join(', ')}`,
+  )
+  assert.equal(switchedMakeInput?.value, 'Toyota', 'Recreated Fabricante INPUT must be filled')
+  assert.equal(modelInput.value, 'Corolla XEi 2.0', 'Cleared Modelo must be refilled in same pass')
+  assert.equal(yearCombo.combo.clicks, 1, 'Untouched valid Ano must NOT be re-clicked')
+  assert.equal(transCombo.combo.clicks, 1, 'Untouched valid Câmbio must NOT be re-clicked')
+  assert.equal(fuelCombo.combo.clicks, 1, 'Untouched valid Combustível must NOT be re-clicked')
+  assert.ok(
+    resA.report.diagnostics.some(
+      (d) =>
+        d.code === 'field_false_positive_detected' &&
+        d.fieldCode === 1 &&
+        d.falsePositiveCode === 1,
+    ),
+    'Initial label-only Tipo de veículo must emit field_false_positive_detected (fieldCode=1, falsePositiveCode=1)',
+  )
+
+  // Part B: inspectPhotoUploadState + live preflight blocking when Facebook drops accepted photos to 0/20
+  // while input.files still has selected files and Avançar is enabled!
+  const hPhoto = createRealDomHarness()
+  const flowPhoto = buildRealMarketplaceFlow(hPhoto, { rejectDescription: false })
+  // Override photo counter so upload initially accepts 1/20, then Facebook drops it to 0/20 before Avançar!
+  const counterEl = hPhoto.body
+    .querySelectorAll('div,span')
+    .find((el) => /^Fotos\s*·\s*\d+\/20$/i.test(el.textContent.trim()))
+  const fileEl = hPhoto.body.querySelector('input[type="file"]')
+  assert.ok(counterEl && fileEl)
+  const origOnChange = fileEl.onChange
+  fileEl.onChange = (el) => {
+    origOnChange?.(el)
+    const droppedAt = hPhoto.getClock() + 650
+    // Simulate Facebook silently reverting accepted counter back to 0/20 after initial accept while input.files remains populated!
+    hPhoto.onTick((now) => {
+      if (now >= droppedAt && counterEl.textContent === 'Fotos · 1/20') {
+        counterEl.textContent = 'Fotos · 0/20'
+      }
+    })
+  }
+  await hPhoto.api.fill(fullRealTask(804))
+
+  const photoState = { ...hPhoto.api.inspectPhotoUploadState(1) }
+  assert.equal(photoState.inputFound, true)
+  assert.equal(photoState.selectedFileCount, 1, 'File input still holds 1 selected file')
+  assert.equal(photoState.acceptedPhotoCount, 0, 'Facebook accepted photo counter is 0/20')
+  assert.equal(photoState.verified, false, 'Selected file without accepted photo MUST NOT verify')
+
+  const resB = hPhoto.runtimeMessages.find((m) => m.type === 'AUTOFLOW_FILL_RESULT')
+  assert.ok(resB)
+  assert.equal(
+    flowPhoto.state.advanceBtn.clicks,
+    0,
+    'Avançar MUST be blocked with 0 clicks when accepted photo count dropped to 0/20',
+  )
+  assert.equal(resB.report.advanced, false)
+  assert.ok(resB.report.missing.includes('Fotos'))
+  assert.ok(
+    resB.report.diagnostics.some(
+      (d) =>
+        d.code === 'field_false_positive_detected' &&
+        d.fieldCode === 15 &&
+        d.falsePositiveCode === 5,
+    ),
+    'Selected files with 0 accepted photos must emit field_false_positive_detected (fieldCode=15, falsePositiveCode=5)',
+  )
+  assert.ok(
+    resB.report.diagnostics.some(
+      (d) => d.code === 'field_preflight_blocked' && d.selectedCount === 1,
+    ),
+    'field_preflight_blocked must include selectedCount metadata',
+  )
+  console.log(
+    '✓ Cenário 14: Recuperação em cascata após Tipo de veículo (sem cliques repetidos) e bloqueio ao vivo de fotos selecionadas vs aceitas (0/20).',
   )
 }
