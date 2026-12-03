@@ -1,0 +1,153 @@
+/* AutoFlow Design System 1.0.0 — Tokens gerados automaticamente.
+ * NÃO EDITAR MANUALMENTE: altere design-system/tokens.json e execute "npm run tokens:build".
+ */
+/* @generated-tokens:start — Fonte única: design-system/tokens.json (npm run tokens:build) */
+:root {
+  --af-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --af-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --af-bg: #f6f8fa;
+  --af-surface: #ffffff;
+  --af-surface-raised: #ffffff;
+  --af-surface-muted: #eef2f5;
+  --af-border: #d8e1e8;
+  --af-border-strong: #c2cfd8;
+  --af-text: #0f1b24;
+  --af-muted: #4e606e;
+  --af-primary: #0b875b;
+  --af-primary-hover: #086f4a;
+  --af-primary-text: #ffffff;
+  --af-focus: #10c98b;
+  --af-success: #0a7a53;
+  --af-info: #2563eb;
+  --af-warning: #b47209;
+  --af-danger: #c93842;
+  --af-shadow: 0 1px 2px rgba(11, 17, 23, 0.04);
+
+  --af-sidebar-bg: #0d151c;
+  --af-sidebar-surface: #15212b;
+  --af-sidebar-border: #22323e;
+  --af-sidebar-text: #b7c6d1;
+  --af-sidebar-muted: #7d91a0;
+  --af-sidebar-hover: #16232d;
+  --af-sidebar-active-bg: #122e27;
+  --af-sidebar-active-text: #ffffff;
+  --af-sidebar-accent: #10c98b;
+
+  --af-space-1: 4px;
+  --af-space-2: 8px;
+  --af-space-3: 12px;
+  --af-space-4: 16px;
+  --af-space-5: 16px;
+  --af-space-6: 24px;
+  --af-space-8: 32px;
+
+  --af-text-xs: 11px;
+  --af-text-sm: 12px;
+  --af-text-body-sm: 13px;
+  --af-text-base: 14px;
+  --af-text-md: 15px;
+  --af-text-lg: 17px;
+  --af-text-xl: 24px;
+  --af-text-title: 24px;
+  --af-text-title-lg: 28px;
+
+  --af-radius-xs: 6px;
+  --af-radius-sm: 8px;
+  --af-radius: 10px;
+  --af-radius-lg: 12px;
+  --af-radius-pill: 999px;
+
+  --af-sidebar-w: 212px;
+  --af-sidebar-collapsed-w: 64px;
+  --af-topbar-h: 52px;
+  --af-control-h: 34px;
+  --af-control-h-sm: 32px;
+  --af-table-row-h: 44px;
+  --af-card-pad: 16px;
+  --af-content-max-w: 1536px;
+
+  --af-motion-fast: 120ms ease;
+  --af-motion-normal: 160ms ease;
+
+  --surface: var(--af-surface);
+  --border: var(--af-border);
+  --text-muted: var(--af-muted);
+}
+
+.theme-dark {
+  --af-bg: #0b1117;
+  --af-surface: #121c24;
+  --af-surface-raised: #1a2832;
+  --af-surface-muted: #16222b;
+  --af-border: #293740;
+  --af-border-strong: #364955;
+  --af-text: #eef4f8;
+  --af-muted: #93a6b4;
+  --af-primary: #10c98b;
+  --af-primary-hover: #22dca0;
+  --af-primary-text: #051a13;
+  --af-focus: #34dfaa;
+  --af-success: #10c98b;
+  --af-info: #3b82f6;
+  --af-warning: #f5b942;
+  --af-danger: #ef626c;
+  --af-shadow: none;
+
+  --af-sidebar-bg: #090f14;
+  --af-sidebar-surface: #121c24;
+  --af-sidebar-border: #1f2d37;
+  --af-sidebar-text: #b4c4cf;
+  --af-sidebar-muted: #7d91a0;
+  --af-sidebar-hover: #142029;
+  --af-sidebar-active-bg: #122c26;
+  --af-sidebar-active-text: #f4faf7;
+  --af-sidebar-accent: #10c98b;
+}
+/* @generated-tokens:end */
+
+/* @generated-tokens:start — Fonte única: design-system/tokens.json (npm run tokens:build) */
+:root {
+  --af-ok-bg: #e6f7f0;
+  --af-ok-border: #a7e3cb;
+  --af-ok-fg: #0a5c40;
+
+  --af-info-bg: #ebf3fe;
+  --af-info-border: #b5d1fa;
+  --af-info-fg: #154b8a;
+
+  --af-warn-bg: #fef5e4;
+  --af-warn-border: #f0cf92;
+  --af-warn-fg: #7a4b08;
+
+  --af-danger-bg: #fdecee;
+  --af-danger-border: #f2b8be;
+  --af-danger-fg: #9e1f2a;
+
+  --af-neutral-bg: #eef2f5;
+  --af-neutral-border: #d1dce3;
+  --af-neutral-fg: #334552;
+}
+
+.theme-dark {
+  --af-ok-bg: #0d2921;
+  --af-ok-border: #1d5a47;
+  --af-ok-fg: #6ee7b7;
+
+  --af-info-bg: #11253d;
+  --af-info-border: #234b7a;
+  --af-info-fg: #93c5fd;
+
+  --af-warn-bg: #2f2410;
+  --af-warn-border: #664d1e;
+  --af-warn-fg: #fcd374;
+
+  --af-danger-bg: #35171d;
+  --af-danger-border: #6e2c37;
+  --af-danger-fg: #fda4af;
+
+  --af-neutral-bg: #1a2832;
+  --af-neutral-border: #2e404c;
+  --af-neutral-fg: #c5d3dc;
+}
+/* @generated-tokens:end */

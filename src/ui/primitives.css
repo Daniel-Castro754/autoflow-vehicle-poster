@@ -3,71 +3,51 @@
  */
 
 /* ===== 1. Escala semântica e densidade global ===== */
+/* @generated-tokens:start — Fonte única: design-system/tokens.json (npm run tokens:build) */
 :root {
-  --af-space-1: 4px;
-  --af-space-2: 8px;
-  --af-space-3: 12px;
-  --af-space-4: 16px;
-  --af-space-5: 20px;
-  --af-space-6: 24px;
+  --af-ok-bg: #e6f7f0;
+  --af-ok-border: #a7e3cb;
+  --af-ok-fg: #0a5c40;
 
-  --af-text-xs: 11px;
-  --af-text-sm: 12.5px;
-  --af-text-base: 14px;
-  --af-text-md: 15px;
-  --af-text-lg: 17px;
-  --af-text-xl: 22px;
+  --af-info-bg: #ebf3fe;
+  --af-info-border: #b5d1fa;
+  --af-info-fg: #154b8a;
 
-  --af-control-h: 36px;
-  --af-control-h-sm: 32px;
-  --af-table-row-h: 44px;
-  --af-card-pad: 14px;
-  --af-sidebar-w: 224px;
-  --af-sidebar-collapsed-w: 64px;
-  --af-topbar-h: 52px;
+  --af-warn-bg: #fef5e4;
+  --af-warn-border: #f0cf92;
+  --af-warn-fg: #7a4b08;
 
-  --af-ok-bg: #e7f6f0;
-  --af-ok-border: #b6e0d1;
-  --af-ok-fg: #115e46;
+  --af-danger-bg: #fdecee;
+  --af-danger-border: #f2b8be;
+  --af-danger-fg: #9e1f2a;
 
-  --af-info-bg: #e8f3fb;
-  --af-info-border: #b6d6ee;
-  --af-info-fg: #134d7a;
-
-  --af-warn-bg: #fdf4e3;
-  --af-warn-border: #e6cb99;
-  --af-warn-fg: #7a4b0c;
-
-  --af-danger-bg: #fdecec;
-  --af-danger-border: #ebb8bc;
-  --af-danger-fg: #8c232a;
-
-  --af-neutral-bg: #eef3f3;
-  --af-neutral-border: #d4dfe1;
-  --af-neutral-fg: #3b4f54;
+  --af-neutral-bg: #eef2f5;
+  --af-neutral-border: #d1dce3;
+  --af-neutral-fg: #334552;
 }
 
 .theme-dark {
-  --af-ok-bg: #143228;
-  --af-ok-border: #2a634f;
-  --af-ok-fg: #8ce3c3;
+  --af-ok-bg: #0d2921;
+  --af-ok-border: #1d5a47;
+  --af-ok-fg: #6ee7b7;
 
-  --af-info-bg: #142c3e;
-  --af-info-border: #2b5a7d;
-  --af-info-fg: #8fd0fa;
+  --af-info-bg: #11253d;
+  --af-info-border: #234b7a;
+  --af-info-fg: #93c5fd;
 
-  --af-warn-bg: #352915;
-  --af-warn-border: #6f5425;
-  --af-warn-fg: #f3c987;
+  --af-warn-bg: #2f2410;
+  --af-warn-border: #664d1e;
+  --af-warn-fg: #fcd374;
 
-  --af-danger-bg: #3a1d20;
-  --af-danger-border: #78373d;
-  --af-danger-fg: #ffadb2;
+  --af-danger-bg: #35171d;
+  --af-danger-border: #6e2c37;
+  --af-danger-fg: #fda4af;
 
-  --af-neutral-bg: #202f36;
-  --af-neutral-border: #33464f;
-  --af-neutral-fg: #c2d0d4;
+  --af-neutral-bg: #1a2832;
+  --af-neutral-border: #2e404c;
+  --af-neutral-fg: #c5d3dc;
 }
+/* @generated-tokens:end */
 
 /* ===== 2. Shell global (sidebar recolhível + grupos + topbar compacta) ===== */
 .app-shell {
