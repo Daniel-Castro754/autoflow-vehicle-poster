@@ -1,4 +1,4 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react'
+import { type ReactNode, useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   ArrowDown,
@@ -44,6 +44,7 @@ import {
   X,
 } from 'lucide-react'
 import { isAbortError, type ToastTone } from './api-client'
+import { CampaignsCenterView } from './CampaignsCenterView'
 import { ImmediateCampaignModal } from './ImmediateCampaignModal'
 import { FieldLabel, HelpTip } from './HelpTip'
 import { OperationalHealth } from './OperationalHealth'
@@ -719,17 +720,20 @@ export function PublicationsView({
   canManage,
   notify,
   navigate,
+  requestedTab,
+  onTabChange,
 }: {
   api: ApiFn
   reload: () => Promise<void>
   canManage?: boolean
   notify?: (message: string, tone?: ToastTone) => void
   navigate?: (page: string) => void
+  requestedTab?: { tab: 'central' | 'queue' | 'campaigns'; nonce: number } | undefined
+  onTabChange?: ((tab: 'central' | 'queue' | 'campaigns') => void) | undefined
 }) {
   const [accounts, setAccounts] = useState<AccountOption[]>([]),
     [profiles, setProfiles] = useState<AutomationProfile[]>([]),
     [canManageQueue, setCanManageQueue] = useState(false),
-    [view, setView] = useState<'central' | 'queue'>('central'),
     [open, setOpen] = useState(false),
     [campaignModalOpen, setCampaignModalOpen] = useState(false),
     [scheduleJob, setScheduleJob] = useState<Job | null>(null),
@@ -770,6 +774,20 @@ export function PublicationsView({
       scheduled: 0,
     }),
     [refreshVersion, setRefreshVersion] = useState(0)
+  const requestNonce = requestedTab?.nonce ?? 0
+  const [localViewState, setLocalViewState] = useState<{
+    nonce: number
+    tab: 'central' | 'queue' | 'campaigns'
+  }>({ nonce: requestNonce, tab: requestedTab?.tab ?? 'central' })
+  const view: 'central' | 'queue' | 'campaigns' =
+    localViewState.nonce === requestNonce ? localViewState.tab : (requestedTab?.tab ?? 'central')
+  const setView = (next: 'central' | 'queue' | 'campaigns') => {
+    setLocalViewState({ nonce: requestNonce, tab: next })
+    onTabChange?.(next)
+  }
+  const selectPubTab = (next: 'central' | 'queue' | 'campaigns') => {
+    setView(next)
+  }
   const load = useCallback(
     (
       isActive: () => boolean = () => true,
@@ -1378,19 +1396,34 @@ export function PublicationsView({
             type="button"
             className={view === 'central' ? 'active' : ''}
             aria-pressed={view === 'central'}
-            onClick={() => setView('central')}
+            onClick={() => {
+              setView('central')
+              onTabChange?.('central')
+            }}
           >
             <Activity size={15} />
-            Central de automação
+            Acompanhamento
           </button>
           <button
             type="button"
             className={view === 'queue' ? 'active' : ''}
             aria-pressed={view === 'queue'}
-            onClick={() => setView('queue')}
+            onClick={() => {
+              setView('queue')
+              onTabChange?.('queue')
+            }}
           >
             <ListChecks size={15} />
             Fila e histórico
+          </button>
+          <button
+            type="button"
+            className={view === 'campaigns' ? 'active' : ''}
+            aria-pressed={view === 'campaigns'}
+            onClick={() => selectPubTab('campaigns')}
+          >
+            <Rocket size={15} />
+            Campanhas
           </button>
         </div>
         <div className="publication-quick-filters" aria-label="Acessos rápidos à fila">
@@ -1453,7 +1486,15 @@ export function PublicationsView({
           </span>
         </div>
       )}
-      {view === 'central' ? (
+      {view === 'campaigns' ? (
+        <CampaignsCenterView
+          api={api}
+          canManage={Boolean(canManage)}
+          notify={notify || (() => {})}
+          onNavigate={navigate || (() => {})}
+          embedded
+        />
+      ) : view === 'central' ? (
         <div className="automation-center">
           <div className="automation-summary">
             <div>
@@ -3633,12 +3674,29 @@ export function SettingsView({
   onSaved,
   theme,
   onThemeChange,
+  teamArea,
+  requestedArea,
+  onAreaChange,
 }: {
   api: ApiFn
   onSaved: () => void
   theme: 'light' | 'dark'
   onThemeChange: (theme: 'light' | 'dark') => void
+  teamArea?: ReactNode
+  requestedArea?: { area: 'general' | 'team'; nonce: number } | undefined
+  onAreaChange?: ((area: 'general' | 'team') => void) | undefined
 }) {
+  const areaNonce = requestedArea?.nonce ?? 0
+  const [localAreaState, setLocalAreaState] = useState<{
+    nonce: number
+    area: 'general' | 'team'
+  }>({ nonce: areaNonce, area: requestedArea?.area ?? 'general' })
+  const settingsArea: 'general' | 'team' =
+    localAreaState.nonce === areaNonce ? localAreaState.area : (requestedArea?.area ?? 'general')
+  const selectSettingsArea = (next: 'general' | 'team') => {
+    setLocalAreaState({ nonce: areaNonce, area: next })
+    onAreaChange?.(next)
+  }
   const [data, setData] = useState<SettingsData | null>(null),
     [message, setMessage] = useState('')
   const [autoAdvance, setAutoAdvance] = useState(false),
@@ -4046,21 +4104,56 @@ export function SettingsView({
     }
   }
 
+  const settingsHeader = (
+    <>
+      <div className="title-row">
+        <div>
+          <span className="page-kicker">GESTÃO</span>
+          <h1>Configurações</h1>
+          <p>Parâmetros da organização, controles autônomos, equipe e perfis Brave.</p>
+        </div>
+      </div>
+      {teamArea && (
+        <div className="af-area-tabs" role="tablist" aria-label="Áreas de Configurações">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={settingsArea === 'general'}
+            className={settingsArea === 'general' ? 'active' : ''}
+            onClick={() => selectSettingsArea('general')}
+          >
+            Parâmetros da organização
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={settingsArea === 'team'}
+            className={settingsArea === 'team' ? 'active' : ''}
+            onClick={() => selectSettingsArea('team')}
+          >
+            Equipe e contas
+          </button>
+        </div>
+      )}
+    </>
+  )
+  if (settingsArea === 'team' && teamArea)
+    return (
+      <section className="content settings-page">
+        {settingsHeader}
+        {teamArea}
+      </section>
+    )
   if (!data)
     return (
-      <section className="content">
+      <section className="content settings-page">
+        {settingsHeader}
         <div className="empty">Carregando configurações...</div>
       </section>
     )
   return (
     <section className="content settings-page">
-      <div className="title-row">
-        <div>
-          <span className="page-kicker">ADMINISTRAÇÃO</span>
-          <h1>Configurações</h1>
-          <p>Personalize a empresa e os controles autônomos de publicação.</p>
-        </div>
-      </div>
+      {settingsHeader}
       {message && (
         <div className="inline-message success">
           {message}
