@@ -7,10 +7,19 @@ const port = Number(process.env.AUTOFLOW_E2E_PORT || 3499)
 const origin = `http://127.0.0.1:${port}`
 const apiBase = `${origin}/api`
 
-const ADMIN_EMAIL = 'admin@autoflow.local'
-const ADMIN_PASSWORD = 'autoflow-e2e-admin-2026'
-const SELLER_EMAIL = 'marina@autoflow.local'
-const SELLER_PASSWORD = 'autoflow-e2e-seller-2026'
+function requiredEnv(name) {
+  const value = process.env[name]?.trim()
+  if (!value) {
+    throw new Error(`Missing ${name}. Set isolated E2E credentials before running Playwright.`)
+  }
+  return value
+}
+
+const ADMIN_EMAIL = requiredEnv('AUTOFLOW_E2E_ADMIN_EMAIL')
+const ADMIN_PASSWORD = requiredEnv('AUTOFLOW_E2E_ADMIN_PASSWORD')
+const SELLER_EMAIL = requiredEnv('AUTOFLOW_E2E_SELLER_EMAIL')
+const SELLER_PASSWORD = requiredEnv('AUTOFLOW_E2E_SELLER_PASSWORD')
+const AUTH_SECRET = requiredEnv('AUTOFLOW_E2E_AUTH_SECRET')
 
 const dataDir = await mkdtemp(join(tmpdir(), 'autoflow-e2e-'))
 const child = spawn(process.execPath, ['server/server.ts'], {
@@ -20,7 +29,7 @@ const child = spawn(process.execPath, ['server/server.ts'], {
     HOST: '127.0.0.1',
     PORT: String(port),
     DATA_DIR: dataDir,
-    AUTH_SECRET: 'autoflow-e2e-deterministic-secret-key-32chars',
+    AUTH_SECRET,
     INITIAL_ADMIN_EMAIL: ADMIN_EMAIL,
     INITIAL_ADMIN_PASSWORD: ADMIN_PASSWORD,
     GOOGLE_CLIENT_ID: '',
@@ -124,7 +133,11 @@ async function seedSyntheticData() {
       year: 2024,
       make: 'Toyota',
       model: 'Corolla',
+      stockCode: 'E2E-COROLLA',
       trim: 'XEi 2.0 Flex',
+      vehicleType: 'Carro/picape',
+      exteriorColor: 'Branco',
+      interiorColor: 'Preto',
       price: 138900,
       km: 18400,
       status: 'Pronto',
@@ -139,10 +152,14 @@ async function seedSyntheticData() {
       year: 2023,
       make: 'Jeep',
       model: 'Compass',
+      stockCode: 'E2E-COMPASS',
       trim: 'Longitude T270',
+      vehicleType: 'Carro/picape',
+      exteriorColor: 'Branco',
+      interiorColor: 'Preto',
       price: 149500,
       km: 27900,
-      status: 'Publicado',
+      status: 'Pronto',
       transmission: 'Automático',
       fuelType: 'Flex',
       bodyType: 'SUV',
@@ -154,14 +171,18 @@ async function seedSyntheticData() {
       year: 2022,
       make: 'Honda',
       model: 'HR-V',
+      stockCode: 'E2E-HRV',
       trim: 'EXL 1.8',
+      vehicleType: 'Carro/picape',
+      exteriorColor: 'Branco',
+      interiorColor: 'Preto',
       price: 124900,
       km: 41200,
       status: 'Atenção',
       transmission: 'Automático',
       fuelType: 'Flex',
       bodyType: 'SUV',
-      condition: 'Muito boa',
+      condition: 'Muito bom',
       location: 'Criciúma - SC',
       description: 'Bancos em couro, câmera de ré, pneus novos.',
     },
@@ -169,7 +190,11 @@ async function seedSyntheticData() {
       year: 2024,
       make: 'Volkswagen',
       model: 'T-Cross',
+      stockCode: 'E2E-TCROSS',
       trim: 'Highline 250 TSI',
+      vehicleType: 'Carro/picape',
+      exteriorColor: 'Branco',
+      interiorColor: 'Preto',
       price: 152000,
       km: 11200,
       status: 'Pronto',

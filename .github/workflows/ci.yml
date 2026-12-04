@@ -43,6 +43,13 @@ jobs:
       - run: npm run build
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
+      - name: Generate isolated E2E credentials
+        run: |
+          echo "AUTOFLOW_E2E_ADMIN_EMAIL=admin-e2e-$GITHUB_RUN_ID@autoflow.local" >> "$GITHUB_ENV"
+          echo "AUTOFLOW_E2E_SELLER_EMAIL=seller-e2e-$GITHUB_RUN_ID@autoflow.local" >> "$GITHUB_ENV"
+          echo "AUTOFLOW_E2E_ADMIN_PASSWORD=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+          echo "AUTOFLOW_E2E_SELLER_PASSWORD=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+          echo "AUTOFLOW_E2E_AUTH_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
       - name: Run Playwright UI, theme, WCAG AA and visual regression suite
         run: npm run test:e2e
       - uses: actions/upload-artifact@v4

@@ -1,13 +1,21 @@
 import { expect, type Page } from '@playwright/test'
 
+function requiredEnv(name: string): string {
+  const value = process.env[name]?.trim()
+  if (!value) {
+    throw new Error(`Missing ${name}. Set isolated E2E credentials before running Playwright.`)
+  }
+  return value
+}
+
 export const ADMIN_CREDENTIALS = {
-  email: 'admin@autoflow.local',
-  password: 'autoflow-e2e-admin-2026',
+  email: requiredEnv('AUTOFLOW_E2E_ADMIN_EMAIL'),
+  password: requiredEnv('AUTOFLOW_E2E_ADMIN_PASSWORD'),
 }
 
 export const SELLER_CREDENTIALS = {
-  email: 'marina@autoflow.local',
-  password: 'autoflow-e2e-seller-2026',
+  email: requiredEnv('AUTOFLOW_E2E_SELLER_EMAIL'),
+  password: requiredEnv('AUTOFLOW_E2E_SELLER_PASSWORD'),
 }
 
 export async function blockExternalFonts(page: Page) {
