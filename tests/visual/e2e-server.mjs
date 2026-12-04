@@ -159,7 +159,7 @@ async function seedSyntheticData() {
       interiorColor: 'Preto',
       price: 149500,
       km: 27900,
-      status: 'Publicado',
+      status: 'Pronto',
       transmission: 'Automático',
       fuelType: 'Flex',
       bodyType: 'SUV',
