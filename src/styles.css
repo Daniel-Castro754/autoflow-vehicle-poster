@@ -5401,7 +5401,7 @@ td {
   border-color: #34443f;
   color: #dce8e4;
 }
- .automation-profile.online {
+.automation-profile.online {
   border-color: var(--af-ok-border);
 }
 
@@ -5791,8 +5791,6 @@ td {
   align-items: center;
   gap: 9px;
 }
-
-
 
 @media (max-width: 1150px) {
   .readiness-backup-row {
