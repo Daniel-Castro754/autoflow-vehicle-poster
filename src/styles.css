@@ -5533,6 +5533,18 @@ td {
   --readiness-ring: var(--af-focus);
 }
 
+/* Mantém o contrato de tema escuro para os testes e integrações legadas. */
+.theme-dark .readiness-dashboard {
+  --readiness-surface: var(--af-surface);
+  --readiness-surface-muted: var(--af-surface-muted);
+  --readiness-border: var(--af-border);
+  --readiness-foreground: var(--af-text);
+  --readiness-description: var(--af-muted);
+  --readiness-accent: var(--af-primary);
+  --readiness-accent-hover: var(--af-primary-hover);
+  --readiness-ring: var(--af-focus);
+}
+
 .readiness-dashboard .readiness-button {
   display: inline-flex;
   align-items: center;
