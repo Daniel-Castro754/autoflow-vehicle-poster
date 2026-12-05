@@ -36,6 +36,10 @@ const executionCodes = new Set([
   'publication_uncertain',
   'publication_not_clicked',
   'form_finished',
+  'field_selection_checked',
+  'field_focus_diagnosis',
+  'dependency_invalidated',
+  'stage_timing',
 ])
 const consumerCodes = new Set([
   'consumer_paused',
@@ -104,6 +108,16 @@ export function sanitizeExecutionDiagnostics(value: unknown) {
         limitReached: 1,
         existingSelected: 20,
         confirmationKind: 3,
+        selectionCode: 10,
+        equivalenceKind: 2,
+        optionCount: 500,
+        approximateCount: 50,
+        scrollCount: 200,
+        listOpen: 1,
+        durationMs: 3600000,
+        dependentFieldCode: 15,
+        retryable: 1,
+        stageKind: 4,
       }),
     )
     .filter((entry) => entry !== null)

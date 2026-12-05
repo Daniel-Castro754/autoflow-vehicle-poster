@@ -226,11 +226,9 @@
     'morro da fumaca': 'sc',
     natal: 'rn',
     niteroi: 'rj',
-    'nova veneza': 'sc',
     orleans: 'sc',
     osasco: 'sp',
     palhoca: 'sc',
-    palmas: 'to',
     pelotas: 'rs',
     petropolis: 'rj',
     'porto alegre': 'rs',
@@ -249,9 +247,12 @@
     'vila velha': 'es',
   })
 
+  // Fallback only: the content script prefers the official IBGE catalog in geo-catalog.js.
   // Well-known Brazilian municipality names present in multiple states (homonyms).
   // A city-only suggestion without visible UF MUST NOT be accepted without explicit state proof.
   const ambiguousBrazilCities = Object.freeze([
+    'nova veneza',
+    'palmas',
     'agua branca',
     'alegre',
     'belem',
@@ -307,7 +308,7 @@
   ])
 
   globalThis.AUTOFLOW_SELECTOR_CONFIG = Object.freeze({
-    version: '2026.12.4',
+    version: '2026.12.5',
     fallbackLocale: 'pt-BR',
     supportedLocales: ['pt-BR', 'en-US', 'es-ES'],
     aliases: {
@@ -320,6 +321,24 @@
       manual: ['Transmissão manual', 'Manual'],
       prateado: ['Prateado', 'Prata'],
     },
+    // Legitimate manufacturer equivalences: normalized registered make -> other names the
+    // Marketplace form may offer for the SAME manufacturer. The registered name is always
+    // preferred; an equivalent is used only when the registered name is absent from the list.
+    // Never add approximate or different brands here.
+    makeEquivalences: Object.freeze({
+      'caoa chery': ['Chery'],
+      chery: ['CAOA Chery'],
+      vw: ['Volkswagen'],
+      'vw volkswagen': ['Volkswagen'],
+      volkswagen: ['VW'],
+      gm: ['Chevrolet'],
+      'gm chevrolet': ['Chevrolet'],
+      chevrolet: ['GM'],
+      mercedes: ['Mercedes-Benz'],
+      'mb mercedes benz': ['Mercedes-Benz'],
+      gwm: ['Great Wall', 'Great Wall Motors', 'Great Wall Motor'],
+      'great wall': ['GWM'],
+    }),
     locationGeo: Object.freeze({
       knownUniqueBrazilCities,
       ambiguousBrazilCities,

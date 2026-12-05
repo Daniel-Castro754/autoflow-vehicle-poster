@@ -829,19 +829,20 @@ function makeNestedLocationOption(title, subtitle, onSelect = null) {
   assert.equal(unqualified.matched.length, 0)
   assert.equal(unqualified.rejectReason, 'ambiguous_city_without_uf')
 
-  // State-qualified query "Cascavel, Paraná" -> single Cidade result confirmed by state-qualified query!
+  // State-qualified query "Cascavel, Paraná" is NOT proof: the selected option itself shows no
+  // UF and Cascavel exists in PR and CE (IBGE). A UF typed in the query never substitutes the
+  // UF of the option Facebook actually selects (homonym hardening, selectors 2026.12.5).
   const qualified = h.api.evaluateLocationSuggestions(ul, targetCascavelPR, {
     queryCarriesState: true,
   })
-  assert.equal(qualified.matched.length, 1)
-  assert.equal(qualified.matched[0].classification.geoKind, 2)
+  assert.equal(qualified.matched.length, 0)
+  assert.equal(qualified.rejectReason, 'ambiguous_city_without_uf')
 
-  // Two "Cidade" options with same name -> strictly ambiguous EVEN with state-qualified query!
+  // Two "Cidade" options with same name -> never selected, even with a state-qualified query.
   ul.append(makeNestedLocationOption('Cascavel', 'Cidade').li)
   const dupCities = h.api.evaluateLocationSuggestions(ul, targetCascavelPR, {
     queryCarriesState: true,
   })
-  assert.equal(dupCities.ambiguous, true)
   assert.equal(dupCities.matched.length, 0)
   console.log(
     '✓ Cenário 5: Localidades ambíguas (homônimos sem UF e cidades duplicadas) bloqueadas com segurança.',

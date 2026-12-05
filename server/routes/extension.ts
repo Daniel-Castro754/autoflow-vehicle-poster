@@ -53,6 +53,11 @@ import {
   recordConsumerDecision,
 } from '../services/execution-diagnostics.ts'
 import {
+  sanitizeFieldDiagnostics,
+  sanitizeFillQuality,
+  sanitizeFieldTimings,
+} from '../services/fill-quality.ts'
+import {
   publicationMayExist,
   readPublicationReport,
   publicationReviewKind,
@@ -1550,12 +1555,14 @@ export async function handleExtensionRoute(
       return send(res, 404, { error: 'Trabalho não encontrado para este perfil.' })
     const previousReport = readPublicationReport(job.fillReport)
     const incomingLeaseToken = String(b.leaseToken || '')
-    const incomingResultUrl = String(b.resultUrl || '').trim().slice(0, 500)
+    const incomingResultUrl = String(b.resultUrl || '')
+      .trim()
+      .slice(0, 500)
     const hasIncomingUnexpectedPublish = Boolean(
       b.published === true ||
-        b.publishAttempted === true ||
-        b.unexpectedPublishSignal === true ||
-        isPublicationResultUrl(incomingResultUrl),
+      b.publishAttempted === true ||
+      b.unexpectedPublishSignal === true ||
+      isPublicationResultUrl(incomingResultUrl),
     )
     const findDraftValidationCmd = (leaseToken?: string, commandUid?: string) => {
       try {
@@ -1928,8 +1935,7 @@ export async function handleExtensionRoute(
       )
     }
     let draftValidationCmd:
-      | { commandUid: string; selectorConfigVersion: string; policyRevision: number }
-      | undefined
+      { commandUid: string; selectorConfigVersion: string; policyRevision: number } | undefined
     if (activeLease && centralManaged(db, auth.organizationId)) {
       const activeCmd = db
         .prepare(
@@ -2023,18 +2029,12 @@ export async function handleExtensionRoute(
               : !policyRevMatches
                 ? 'policy_changed'
                 : 'identity_mismatch'
-          recordJobEvent(
-            auth.organizationId,
-            job.id,
-            'selector_recovery_identity_rejected',
-            null,
-            {
-              code,
-              commandUid: activeCmd.commandUid,
-              incomingCommandUid: typeof b.commandUid === 'string' ? b.commandUid : null,
-              incomingInstanceId: typeof b.instanceId === 'string' ? b.instanceId : null,
-            },
-          )
+          recordJobEvent(auth.organizationId, job.id, 'selector_recovery_identity_rejected', null, {
+            code,
+            commandUid: activeCmd.commandUid,
+            incomingCommandUid: typeof b.commandUid === 'string' ? b.commandUid : null,
+            incomingInstanceId: typeof b.instanceId === 'string' ? b.instanceId : null,
+          })
           recordOrchestratorDecision(db, {
             organizationId: auth.organizationId,
             accountId: job.accountId,
@@ -2221,7 +2221,7 @@ export async function handleExtensionRoute(
       if (draftValidationCmd) {
         const unexpectedPublishOnError = Boolean(
           fullHistoryPublicationMayExist(db, auth.organizationId, job.id, job) ||
-            hasIncomingUnexpectedPublish,
+          hasIncomingUnexpectedPublish,
         )
         if (unexpectedPublishOnError) {
           return fenceUnexpectedValidationPublish(
@@ -2600,6 +2600,9 @@ export async function handleExtensionRoute(
       pageLocale: String(b.pageLocale || selectorHealth.pageLocale || '').slice(0, 20),
       selectorHealth,
       diagnostics,
+      fieldDiagnostics: sanitizeFieldDiagnostics(b.fieldDiagnostics),
+      fillQuality: sanitizeFillQuality(b.fillQuality),
+      fieldTimings: sanitizeFieldTimings(b.fieldTimings),
       accountAutomationPaused: false,
       ...(latePublished ? { lateConfirmation: true } : {}),
     }
@@ -2660,10 +2663,10 @@ export async function handleExtensionRoute(
     if (draftValidationCmd) {
       const unexpectedPublishInValidation = Boolean(
         report.published ||
-          report.publishAttempted ||
-          b.unexpectedPublishSignal === true ||
-          isPublicationResultUrl(incomingResultUrl) ||
-          fullHistoryPublicationMayExist(db, auth.organizationId, job.id, job),
+        report.publishAttempted ||
+        b.unexpectedPublishSignal === true ||
+        isPublicationResultUrl(incomingResultUrl) ||
+        fullHistoryPublicationMayExist(db, auth.organizationId, job.id, job),
       )
       if (unexpectedPublishInValidation) {
         return fenceUnexpectedValidationPublish(
@@ -2676,9 +2679,9 @@ export async function handleExtensionRoute(
             unexpectedPublishDuringValidation: true,
             publishAttempted: Boolean(
               report.publishAttempted ||
-                report.published ||
-                b.unexpectedPublishSignal === true ||
-                isPublicationResultUrl(incomingResultUrl),
+              report.published ||
+              b.unexpectedPublishSignal === true ||
+              isPublicationResultUrl(incomingResultUrl),
             ),
             publishPhase: 'unexpected_during_draft_validation',
           },

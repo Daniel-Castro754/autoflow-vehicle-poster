@@ -2519,9 +2519,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         message.type === 'AUTOFLOW_FILL_RESULT' &&
         Boolean(
           message.report?.published ||
-            message.report?.publishAttempted ||
-            message.report?.unexpectedPublishSignal ||
-            message.report?.resultUrl,
+          message.report?.publishAttempted ||
+          message.report?.unexpectedPublishSignal ||
+          message.report?.resultUrl,
         )
       if (
         !senderMatchesExecution(_sender, pendingJob, true, allowPostPublishPath) ||

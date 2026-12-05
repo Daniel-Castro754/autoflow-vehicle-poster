@@ -19,6 +19,13 @@ import {
 } from './selector-health.ts'
 import { recordExecutorValidationResult } from './autonomy-sync.ts'
 import { parseSqliteTimestamp } from './profile-capacity.ts'
+import {
+  fillQualityRates,
+  makeBlockReason,
+  sanitizeFieldDiagnostics,
+  sanitizeFillQuality,
+  type FieldDiagnostics,
+} from './fill-quality.ts'
 
 export const MAX_VALIDATION_ATTEMPTS_PER_VERSION = 2
 export const VALIDATION_BACKOFF_MS = [0, 5 * 60 * 1000] as const
@@ -946,7 +953,8 @@ function evaluatePhotoEvidence(
   if (!Number.isSafeInteger(expectedPhotoCount) || expectedPhotoCount < 1) {
     return {
       ok: false,
-      reason: 'Seleção esperada de fotografias do trabalho não foi comprovada (>= 1 foto obrigatória).',
+      reason:
+        'Seleção esperada de fotografias do trabalho não foi comprovada (>= 1 foto obrigatória).',
     }
   }
   if (rawPhotosOk === false) {
@@ -1017,6 +1025,7 @@ export function evaluateDraftValidationReport(
     selectorConfigVersion?: string
     resultUrl?: string
     diagnostics?: unknown[]
+    fieldDiagnostics?: FieldDiagnostics | null
   },
   selectorHealth: SelectorHealthReport,
   rawDraftValidation: unknown,
@@ -1083,7 +1092,9 @@ export function evaluateDraftValidationReport(
         entry.status === 'failed'
 
       if (positiveFlag && negativeFlag) {
-        contradictions.push(`Campo "${FIELD_LABELS_PT[canon]}" com sinal positivo e negativo simultâneo.`)
+        contradictions.push(
+          `Campo "${FIELD_LABELS_PT[canon]}" com sinal positivo e negativo simultâneo.`,
+        )
         continue
       }
       if (positiveFlag && reportedMissingCanonical.has(canon)) {
@@ -1102,7 +1113,10 @@ export function evaluateDraftValidationReport(
     .filter((key) => !confirmedCanonical.has(key))
     .map((key) => FIELD_LABELS_PT[key])
 
-  const missingFields = Array.from(new Set([...reportedMissingRaw, ...missingRequired])).slice(0, 30)
+  const missingFields = Array.from(new Set([...reportedMissingRaw, ...missingRequired])).slice(
+    0,
+    30,
+  )
 
   const fieldsConfirmed = confirmedCanonical.size
   const fieldsTotal = expectedFieldCount
@@ -1115,14 +1129,20 @@ export function evaluateDraftValidationReport(
     ctx.unexpectedPublishSignal === true ||
     unexpectedPublishUrl
   ) {
-    reasons.push('Sinal inesperado de publicação ou tentativa de publicação durante validação em rascunho.')
+    reasons.push(
+      'Sinal inesperado de publicação ou tentativa de publicação durante validação em rascunho.',
+    )
   }
 
   if (duplicateFields.length > 0) {
-    reasons.push(`Campos duplicados no relatório: ${Array.from(new Set(duplicateFields)).join(', ')}.`)
+    reasons.push(
+      `Campos duplicados no relatório: ${Array.from(new Set(duplicateFields)).join(', ')}.`,
+    )
   }
   if (invalidFieldEntries.length > 0) {
-    reasons.push(`Entradas de campo inválidas ou desconhecidas: ${invalidFieldEntries.slice(0, 5).join(', ')}.`)
+    reasons.push(
+      `Entradas de campo inválidas ou desconhecidas: ${invalidFieldEntries.slice(0, 5).join(', ')}.`,
+    )
   }
   if (contradictions.length > 0) {
     reasons.push(`Evidências contraditórias: ${contradictions.join(' ')}`)
@@ -1153,7 +1173,9 @@ export function evaluateDraftValidationReport(
     )
   }
   if (fieldsConfirmed < expectedFieldCount) {
-    reasons.push(`Campos obrigatórios confirmados insuficientes (${fieldsConfirmed}/${expectedFieldCount}).`)
+    reasons.push(
+      `Campos obrigatórios confirmados insuficientes (${fieldsConfirmed}/${expectedFieldCount}).`,
+    )
   }
   if (missingFields.length > 0) {
     reasons.push(`Campos pendentes ou não encontrados: ${missingFields.join(', ')}.`)
@@ -1182,7 +1204,9 @@ export function evaluateDraftValidationReport(
   const optionsOk =
     raw.optionsOk !== false && report.notFoundFields.length === 0 && allOptionsConfirmed
   if (!optionsOk) {
-    reasons.push('Seleção efetiva de todas as opções obrigatórias do formulário não foi comprovada.')
+    reasons.push(
+      'Seleção efetiva de todas as opções obrigatórias do formulário não foi comprovada.',
+    )
   }
 
   // Independent verification of dependent vehicle fields (vehicleType -> year -> make -> model).
@@ -1222,13 +1246,14 @@ export function evaluateDraftValidationReport(
   }
 
   // Groups stage recognition must agree positively between report.advanced and draftValidation.
-  const groupsStageRecognized =
-    report.advanced === true && raw.groupsStageRecognized === true
+  const groupsStageRecognized = report.advanced === true && raw.groupsStageRecognized === true
   if (
     (raw.groupsStageRecognized === true && report.advanced !== true) ||
     (raw.groupsStageRecognized === false && report.advanced === true)
   ) {
-    reasons.push('Contradição entre avanço de etapa (advanced) e reconhecimento da etapa de grupos.')
+    reasons.push(
+      'Contradição entre avanço de etapa (advanced) e reconhecimento da etapa de grupos.',
+    )
   } else if (!groupsStageRecognized) {
     reasons.push('Etapa de grupos/audiência (Avançar) não foi positivamente reconhecida.')
   }
@@ -1265,7 +1290,10 @@ export function evaluateDraftValidationReport(
       )
     }
   }
-  if (previousVersion && (!executedVersion || !isNewerSelectorVersion(executedVersion, previousVersion))) {
+  if (
+    previousVersion &&
+    (!executedVersion || !isNewerSelectorVersion(executedVersion, previousVersion))
+  ) {
     reasons.push(
       `Versão executada (${executedVersion || 'ausente'}) não é superior à versão da falha anterior (${previousVersion}).`,
     )
@@ -1274,6 +1302,17 @@ export function evaluateDraftValidationReport(
   // Reject contradictory false flag explicitly set on boolean fields
   if (falsyFlag(raw.locationOk) && locationOk) {
     reasons.push('Contradição no estado de localização.')
+  }
+
+  // Manufacturer: the structured diagnostic must agree with the field list, and its exact
+  // failure (e.g. option absent from the form) leads the reason instead of a generic count.
+  const makeDiagnostics = report.fieldDiagnostics?.make ?? null
+  if (makeDiagnostics) {
+    if (!makeDiagnostics.confirmed && confirmedCanonical.has('make')) {
+      reasons.push('Contradição: Fabricante listado como confirmado sem confirmação no controle.')
+    }
+    const makeReason = makeBlockReason(report.fieldDiagnostics ?? null)
+    if (makeReason) reasons.unshift(`Fabricante: ${makeReason}.`)
   }
 
   return {
@@ -1498,19 +1537,20 @@ export function completeDraftValidationInTx(
         'SELECT central_managed managed, enabled, revision FROM autonomy_policies WHERE organization_id=?',
       )
       .get(input.organizationId) as
-      | { managed?: number; enabled?: number; revision?: number }
-      | undefined
+      { managed?: number; enabled?: number; revision?: number } | undefined
 
-    const manualPauseApplied = Boolean(acc && acc.paused !== 0 && !isSelectorCircuitBreakerPause(acc))
-    const policyDisabled = Boolean(policyRow && (policyRow.managed !== 1 || policyRow.enabled !== 1))
+    const manualPauseApplied = Boolean(
+      acc && acc.paused !== 0 && !isSelectorCircuitBreakerPause(acc),
+    )
+    const policyDisabled = Boolean(
+      policyRow && (policyRow.managed !== 1 || policyRow.enabled !== 1),
+    )
     const policyRevisionChanged = Boolean(
       typeof input.expectedPolicyRevision === 'number' &&
-        policyRow &&
-        policyRow.revision !== input.expectedPolicyRevision,
+      policyRow &&
+      policyRow.revision !== input.expectedPolicyRevision,
     )
-    const accountUnavailable = Boolean(
-      !acc || acc.status !== 'connected' || acc.ownerActive !== 1,
-    )
+    const accountUnavailable = Boolean(!acc || acc.status !== 'connected' || acc.ownerActive !== 1)
     const modeDisabled = Boolean(acc && !['supervised', 'full'].includes(String(acc.mode || '')))
 
     if (
@@ -1901,6 +1941,56 @@ export function latestValidationForAccount(
   }
 }
 
+export type HistoricalFillSummary = {
+  jobId: number
+  filledCount: number
+  totalCount: number
+  selectorConfigVersion: string
+  missing: string[]
+  blockReason: string
+  quality: ReturnType<typeof fillQualityRates>
+  updatedAt: string | null
+}
+
+// The job's stored fill report (the historical execution), kept apart from the latest
+// recovery validation so the panel never mixes the two.
+export function historicalFillReportForJob(
+  db: DatabaseSync,
+  organizationId: number,
+  jobId: number | null | undefined,
+): HistoricalFillSummary | null {
+  if (!jobId) return null
+  try {
+    const row = db
+      .prepare(
+        `SELECT fill_report fillReport, updated_at updatedAt
+         FROM publication_jobs WHERE id=? AND organization_id=?`,
+      )
+      .get(jobId, organizationId) as { fillReport: string; updatedAt: string | null } | undefined
+    if (!row?.fillReport) return null
+    const parsed = asRecord(JSON.parse(row.fillReport))
+    if (!parsed) return null
+    const fieldDiagnostics = sanitizeFieldDiagnostics(parsed.fieldDiagnostics)
+    const missing = Array.isArray(parsed.missing)
+      ? parsed.missing.map((item) => String(item).slice(0, 40)).slice(0, 8)
+      : []
+    return {
+      jobId,
+      filledCount: Math.max(0, Number(parsed.filledCount) || 0),
+      totalCount: Math.max(0, Number(parsed.totalCount) || 0),
+      selectorConfigVersion: sanitizeVersionToken(parsed.selectorConfigVersion) || '',
+      missing,
+      blockReason:
+        makeBlockReason(fieldDiagnostics) ||
+        (missing.length ? `Campos não confirmados: ${missing.join(', ')}` : ''),
+      quality: fillQualityRates(sanitizeFillQuality(parsed.fillQuality)),
+      updatedAt: row.updatedAt,
+    }
+  } catch {
+    return null
+  }
+}
+
 export function summarizeProfileRecoveryState(
   db: DatabaseSync,
   organizationId: number,
@@ -1922,6 +2012,8 @@ export function summarizeProfileRecoveryState(
       isNewerSelectorVersion(compiledSelectorVersion, loadedSelectorVersion)),
   )
   const lastValidation = latestValidationForAccount(db, organizationId, account.id)
+  const historicalFillFor = (jobId: number | null | undefined) =>
+    historicalFillReportForJob(db, organizationId, jobId ?? lastValidation?.jobId ?? null)
   const activeValidationCmd = (() => {
     try {
       return db
@@ -1967,6 +2059,7 @@ export function summarizeProfileRecoveryState(
       blockingJobId: activeValidationCmd.jobId,
       classification: null,
       lastValidation,
+      historicalFill: historicalFillFor(activeValidationCmd.jobId),
     }
   }
 
@@ -1996,6 +2089,7 @@ export function summarizeProfileRecoveryState(
       blockingJobId: decision.jobId,
       classification: decision.trigger,
       lastValidation,
+      historicalFill: historicalFillFor(decision.jobId),
     }
   }
 
@@ -2017,5 +2111,6 @@ export function summarizeProfileRecoveryState(
     blockingJobId: decision.blockingJobId,
     classification: decision.classification,
     lastValidation,
+    historicalFill: historicalFillFor(decision.blockingJobId),
   }
 }

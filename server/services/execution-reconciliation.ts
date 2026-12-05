@@ -123,7 +123,10 @@ export function isPublicationResultUrl(value: unknown): boolean {
   try {
     const parsed = new URL(raw)
     const normalizedPath = parsed.pathname.replace(/\/+$/, '').toLowerCase()
-    if (normalizedPath === '/marketplace/create/vehicle' || normalizedPath === '/marketplace/create')
+    if (
+      normalizedPath === '/marketplace/create/vehicle' ||
+      normalizedPath === '/marketplace/create'
+    )
       return false
     return true
   } catch {
@@ -275,16 +278,13 @@ function analyzeHistoricalEvents(events: HistoricalEventRow[]): EventHistoryAnal
       if (outcome === 'completed' || outcome === 'removed') {
         confirmedEvent = true
         manualConfirmationObserved = true
-      } else if (outcome === undefined || reportedPub || reportedAtt) {
-        if (outcome !== 'canceled' && outcome !== 'error' && outcome !== 'pending') {
-          ambiguousEvent = true
-          publishAttemptObserved = true
-        } else if (reportedPub || reportedAtt) {
-          // Even when a conflict event was previously resolved, a reported publish attempt
-          // requires manual review unless explicitly confirmed as non-publication.
-          ambiguousEvent = true
-          publishAttemptObserved = true
-        }
+      } else if (reportedPub || reportedAtt) {
+        // A conflicting result that reported a publication or a publish attempt keeps the
+        // possible publication open (resolved or not) unless confirmed as non-publication.
+        // An open conflict that reported neither is still fenced through openResultConflict(),
+        // but it is not evidence that the listing was published.
+        ambiguousEvent = true
+        publishAttemptObserved = true
       }
     } else if (evt.eventType === 'publish_attempted') {
       publishAttemptObserved = true
@@ -364,7 +364,11 @@ type CommandHistoryRow = {
   selectorConfigVersion: string
 }
 
-function readJobCommands(db: DatabaseSync, organizationId: number, jobId: number): CommandHistoryRow[] {
+function readJobCommands(
+  db: DatabaseSync,
+  organizationId: number,
+  jobId: number,
+): CommandHistoryRow[] {
   if (!tableExists(db, 'central_execution_commands')) return []
   const hasPurpose = hasColumn(db, 'central_execution_commands', 'command_purpose')
   const hasStage = hasColumn(db, 'central_execution_commands', 'stage')
@@ -490,7 +494,8 @@ export function fullHistoryPublicationMayExist(
 
   const jobRow = db
     .prepare(
-      `SELECT status, publish_attempt_at publishAttemptAt, fill_report fillReport, result_url resultUrl
+      `SELECT status, publish_attempt_at publishAttemptAt, fill_report fillReport,
+         ${hasColumn(db, 'publication_jobs', 'result_url') ? 'result_url' : 'NULL'} resultUrl
        FROM publication_jobs
        WHERE id=? AND organization_id=?`,
     )
@@ -509,7 +514,12 @@ export function fullHistoryPublicationMayExist(
   const effectiveResultUrl = jobSnapshot?.resultUrl ?? jobRow?.resultUrl
 
   if (effectiveStatus === 'completed' || effectiveStatus === 'removed') return true
-  if (publicationMayExist({ publishAttemptAt: effectivePublishAttemptAt, fillReport: effectiveFillReport }))
+  if (
+    publicationMayExist({
+      publishAttemptAt: effectivePublishAttemptAt,
+      fillReport: effectiveFillReport,
+    })
+  )
     return true
 
   const report = readPublicationReport(effectiveFillReport)

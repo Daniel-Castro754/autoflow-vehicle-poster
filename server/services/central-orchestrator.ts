@@ -1665,7 +1665,12 @@ export function pollExecutionCommand(
                        last_recovery_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
                    WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
                      AND publish_attempt_at IS NULL`,
-                ).run(restoreStatus, startedJob.id, auth.organizationId, existingForAccount.reservationToken)
+                ).run(
+                  restoreStatus,
+                  startedJob.id,
+                  auth.organizationId,
+                  existingForAccount.reservationToken,
+                )
                 db.prepare(
                   `UPDATE central_execution_commands
                    SET delivery_state='revoked',completed_at=CURRENT_TIMESTAMP,
@@ -3615,7 +3620,8 @@ export function completeExecutionCommand(
   org: number,
   jobId: number,
   leaseToken: string,
-  outcome: 'completed' | 'awaiting_confirmation' | 'retry_scheduled' | 'error' | 'fenced' | 'expired',
+  outcome:
+    'completed' | 'awaiting_confirmation' | 'retry_scheduled' | 'error' | 'fenced' | 'expired',
   reason = '',
 ): { updated: boolean; commandUid: string | null } {
   if (!leaseToken || !hasCentralCommandsTable(db)) return { updated: false, commandUid: null }
