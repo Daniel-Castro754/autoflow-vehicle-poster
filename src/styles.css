@@ -5401,8 +5401,8 @@ td {
   border-color: #34443f;
   color: #dce8e4;
 }
-.automation-profile.online {
-  border-color: #a9d8c8;
+ .automation-profile.online {
+  border-color: var(--af-ok-border);
 }
 
 .help-tip .help-tip-trigger {
@@ -5417,7 +5417,7 @@ td {
   font: inherit;
 }
 .help-tip .help-tip-trigger:focus-visible {
-  outline: 2px solid #169974;
+  outline: 2px solid var(--af-focus);
   outline-offset: 3px;
   border-radius: 50%;
 }
@@ -5431,12 +5431,8 @@ td {
   visibility: hidden;
 }
 :root {
-  --health-border: #dce5e1;
-  --health-muted: #596b65;
-}
-.theme-dark {
-  --health-border: #344741;
-  --health-muted: #b4c8c0;
+  --health-border: var(--af-border);
+  --health-muted: var(--af-muted);
 }
 .operational-health {
   margin-bottom: 24px;
@@ -5453,6 +5449,7 @@ td {
 }
 .health-counts div {
   padding: 12px;
+  background: var(--af-surface);
   border: 1px solid var(--health-border);
   border-radius: 10px;
 }
@@ -5472,12 +5469,14 @@ td {
   white-space: nowrap;
 }
 .health-badge.healthy {
-  background: #d9f0e4;
-  color: #17593a;
+  background: var(--af-ok-bg);
+  border: 1px solid var(--af-ok-border);
+  color: var(--af-ok-fg);
 }
 .health-badge.attention {
-  background: #fff0d6;
-  color: #794700;
+  background: var(--af-warn-bg);
+  border: 1px solid var(--af-warn-border);
+  color: var(--af-warn-fg);
 }
 .health-autopilot,
 .health-note {
@@ -5486,10 +5485,7 @@ td {
   color: var(--health-muted);
 }
 .health-error {
-  color: #b94b19;
-}
-.theme-dark .health-error {
-  color: #ffbf9e;
+  color: var(--af-danger-fg);
 }
 .health-table-wrap {
   overflow-x: auto;
@@ -5508,7 +5504,12 @@ td {
 .health-table td {
   text-align: left;
   padding: 10px;
+  color: var(--af-text);
   border-bottom: 1px solid var(--health-border);
+}
+.health-table th {
+  background: var(--af-surface-muted);
+  color: var(--af-muted);
 }
 @media (max-width: 700px) {
   .health-counts {
@@ -5522,25 +5523,14 @@ td {
 
 /* Saúde e autonomia: controles consistentes no modo claro/escuro. */
 .readiness-dashboard {
-  --readiness-surface: #ffffff;
-  --readiness-surface-muted: #f7faf9;
-  --readiness-border: #dbe7e2;
-  --readiness-foreground: #193b31;
-  --readiness-description: #64766f;
-  --readiness-accent: #15765a;
-  --readiness-accent-hover: #0d5f47;
-  --readiness-ring: #3bc999;
-}
-
-.theme-dark .readiness-dashboard {
-  --readiness-surface: #18241f;
-  --readiness-surface-muted: #1c2c25;
-  --readiness-border: #345044;
-  --readiness-foreground: #e3eee8;
-  --readiness-description: #9aafa5;
-  --readiness-accent: #55c6a1;
-  --readiness-accent-hover: #85ddba;
-  --readiness-ring: #55c6a1;
+  --readiness-surface: var(--af-surface);
+  --readiness-surface-muted: var(--af-surface-muted);
+  --readiness-border: var(--af-border);
+  --readiness-foreground: var(--af-text);
+  --readiness-description: var(--af-muted);
+  --readiness-accent: var(--af-primary);
+  --readiness-accent-hover: var(--af-primary-hover);
+  --readiness-ring: var(--af-focus);
 }
 
 .readiness-dashboard .readiness-button {
@@ -5572,16 +5562,16 @@ td {
 }
 
 .readiness-dashboard .readiness-button--primary {
-  color: #ffffff;
-  background: #177758;
-  border-color: #177758;
+  color: var(--af-primary-text);
+  background: var(--af-primary);
+  border-color: var(--af-primary);
 }
 
 .readiness-dashboard .readiness-button--primary:hover:not(:disabled) {
-  color: #ffffff;
-  background: #0f6349;
-  border-color: #0f6349;
-  box-shadow: 0 4px 12px #0d553c25;
+  color: var(--af-primary-text);
+  background: var(--af-primary-hover);
+  border-color: var(--af-primary-hover);
+  box-shadow: var(--af-shadow);
 }
 
 .readiness-dashboard .readiness-button--outline {
@@ -5693,9 +5683,9 @@ td {
 
 .readiness-guide-priority--critical,
 .readiness-guide-priority--high {
-  border-color: #dbc8a6;
-  background: #fff5e4;
-  color: #825318;
+  border-color: var(--af-warn-border);
+  background: var(--af-warn-bg);
+  color: var(--af-warn-fg);
 }
 
 .readiness-guide-chevron {
@@ -5790,23 +5780,7 @@ td {
   gap: 9px;
 }
 
-.theme-dark .readiness-dashboard .readiness-guide-priority--critical,
-.theme-dark .readiness-dashboard .readiness-guide-priority--high {
-  border-color: #695331;
-  background: #382d1b;
-  color: #f1c991;
-}
 
-.theme-dark .readiness-dashboard .readiness-button--primary {
-  background: #238762;
-  border-color: #238762;
-  color: #ffffff;
-}
-
-.theme-dark .readiness-dashboard .readiness-button--primary:hover:not(:disabled) {
-  background: #2f9d75;
-  border-color: #2f9d75;
-}
 
 @media (max-width: 1150px) {
   .readiness-backup-row {
