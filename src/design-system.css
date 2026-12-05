@@ -4,6 +4,7 @@
  */
 /* @generated-tokens:start — Fonte única: design-system/tokens.json (npm run tokens:build) */
 :root {
+  color-scheme: light;
   --af-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --af-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
@@ -20,7 +21,12 @@
   --af-primary-hover: #086f4a;
   --af-primary-active: #075e3f;
   --af-primary-text: #ffffff;
-  --af-focus: #10c98b;
+  --af-accent-text: #08704b;
+  --af-accent-muted: #e2f4ec;
+  --af-accent-border: #9edac1;
+  --af-link: #08704b;
+  --af-link-hover: #06573a;
+  --af-focus: #0b875b;
   --af-selection-bg: #cbefe1;
   --af-selection-fg: #09261c;
   --af-success: #0a7a53;
@@ -39,7 +45,7 @@
   --af-shadow: 0 1px 2px rgba(11, 17, 23, 0.04);
   --af-chart-1: #0b875b;
   --af-chart-2: #2563eb;
-  --af-chart-3: #c27d0e;
+  --af-chart-3: #b47209;
   --af-chart-4: #c93842;
   --af-skeleton-bg: #e6ecf0;
   --af-skeleton-shimmer: #f2f6f8;
@@ -53,6 +59,7 @@
   --af-sidebar-active-bg: #122e27;
   --af-sidebar-active-text: #ffffff;
   --af-sidebar-accent: #10c98b;
+  --af-sidebar-accent-text: #051a13;
 
   --af-space-1: 4px;
   --af-space-2: 8px;
@@ -96,6 +103,7 @@
 }
 
 .theme-dark {
+  color-scheme: dark;
   --af-bg: #0b1117;
   --af-surface: #121c24;
   --af-surface-raised: #1a2832;
@@ -109,6 +117,11 @@
   --af-primary-hover: #22dca0;
   --af-primary-active: #0cb37b;
   --af-primary-text: #051a13;
+  --af-accent-text: #2adaa0;
+  --af-accent-muted: #102c25;
+  --af-accent-border: #1e5b48;
+  --af-link: #2adaa0;
+  --af-link-hover: #58e8b8;
   --af-focus: #34dfaa;
   --af-selection-bg: #164a3b;
   --af-selection-fg: #f1f5f9;
@@ -142,6 +155,7 @@
   --af-sidebar-active-bg: #122c26;
   --af-sidebar-active-text: #f4faf7;
   --af-sidebar-accent: #10c98b;
+  --af-sidebar-accent-text: #051a13;
 }
 /* @generated-tokens:end */
 
@@ -215,8 +229,9 @@ body {
   font-size: var(--af-text-body-sm);
   color: var(--af-muted);
 }
-.app-shell .page-kicker {
-  color: var(--af-success);
+.app-shell .page-kicker,
+.app-shell .eyebrow {
+  color: var(--af-accent-text);
   font-size: 11px;
   letter-spacing: 0.13em;
 }
@@ -373,7 +388,7 @@ body {
   gap: 12px;
 }
 .overview-publication-progress strong {
-  color: var(--af-success);
+  color: var(--af-accent-text);
   font-size: 20px;
 }
 .overview-progress-track {
@@ -453,16 +468,19 @@ body {
   color: var(--af-text);
 }
 .overview-priority-item.tone-danger .overview-priority-icon {
-  color: var(--af-danger);
-  background: color-mix(in srgb, var(--af-danger) 12%, transparent);
+  color: var(--af-danger-fg);
+  background: var(--af-danger-bg);
+  border: 1px solid var(--af-danger-border);
 }
 .overview-priority-item.tone-warning .overview-priority-icon {
-  color: var(--af-warning);
-  background: color-mix(in srgb, var(--af-warning) 12%, transparent);
+  color: var(--af-warn-fg);
+  background: var(--af-warn-bg);
+  border: 1px solid var(--af-warn-border);
 }
 .overview-priority-item.tone-info .overview-priority-icon {
-  color: var(--af-success);
-  background: color-mix(in srgb, var(--af-success) 12%, transparent);
+  color: var(--af-info-fg);
+  background: var(--af-info-bg);
+  border: 1px solid var(--af-info-border);
 }
 .overview-priority-copy {
   display: grid;
@@ -483,7 +501,7 @@ body {
   display: flex;
   align-items: center;
   gap: 5px;
-  color: var(--af-primary);
+  color: var(--af-link);
   background: transparent;
   border: 0;
   font-size: 13px;
@@ -492,13 +510,15 @@ body {
   min-height: 36px;
 }
 .overview-priority-item button:hover {
+  color: var(--af-link-hover);
   text-decoration: underline;
 }
 .overview-priority-error {
   padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--af-danger) 35%, var(--af-border));
+  border: 1px solid var(--af-danger-border);
   border-radius: var(--af-radius-sm);
-  color: var(--af-danger);
+  background: var(--af-danger-bg);
+  color: var(--af-danger-fg);
   font-size: 13px;
 }
 .overview-empty-state {
@@ -512,7 +532,7 @@ body {
   font-size: 13px;
 }
 .overview-empty-state svg {
-  color: var(--af-success);
+  color: var(--af-ok-fg);
 }
 
 /* Diagnósticos intactos, mas fora do primeiro foco visual. */
@@ -550,7 +570,7 @@ body {
   font-weight: 700;
   font-size: 12px;
   white-space: nowrap;
-  color: var(--af-primary);
+  color: var(--af-link);
 }
 .overview-monitoring[open] > summary {
   border-bottom: 1px solid var(--af-border);

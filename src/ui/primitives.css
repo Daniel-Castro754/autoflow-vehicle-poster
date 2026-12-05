@@ -82,7 +82,7 @@
   height: 28px;
   border-radius: 7px;
   background: var(--af-sidebar-accent);
-  color: #051a13;
+  color: var(--af-sidebar-accent-text);
   flex-shrink: 0;
 }
 
@@ -212,7 +212,7 @@
   line-height: 1.4;
   font-variant-numeric: tabular-nums;
   background: var(--af-sidebar-accent);
-  color: #051a13;
+  color: var(--af-sidebar-accent-text);
 }
 
 .app-shell .sidebar-foot {
@@ -310,7 +310,7 @@
   width: 100%;
   align-items: center;
   padding-top: 6px;
-  border-top: 1px solid #1d3138;
+  border-top: 1px solid var(--af-sidebar-border);
 }
 
 .app-shell.sidebar-collapsed .sidebar .nav-group:first-child {
@@ -343,14 +343,14 @@
   z-index: 140;
   padding: 5px 10px;
   border-radius: 7px;
-  background: #0d1a1f;
-  color: #f4f9fa;
-  border: 1px solid #2b4850;
+  background: var(--af-tooltip-bg);
+  color: var(--af-tooltip-fg);
+  border: 1px solid var(--af-border);
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   pointer-events: none;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--af-shadow);
 }
 
 .app-shell.sidebar-collapsed .sidebar-foot {
@@ -505,9 +505,9 @@
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  background: var(--af-ok-bg);
-  color: var(--af-ok-fg);
-  border: 1px solid var(--af-ok-border);
+  background: var(--af-accent-muted);
+  color: var(--af-accent-text);
+  border: 1px solid var(--af-accent-border);
   font-size: 10.5px;
   font-weight: 700;
   display: grid;
@@ -526,10 +526,10 @@
   right: 0;
   top: calc(100% + 6px);
   width: 228px;
-  background: var(--af-surface);
+  background: var(--af-menu-bg);
   border: 1px solid var(--af-border);
   border-radius: 10px;
-  box-shadow: 0 12px 30px rgba(8, 22, 26, 0.16);
+  box-shadow: var(--af-shadow);
   padding: 8px;
   z-index: 90;
   display: grid;
@@ -643,7 +643,7 @@
 
 .af-page-header__title {
   margin: 0;
-  font-family: Manrope, sans-serif;
+  font-family: var(--af-font-sans);
   font-size: clamp(20px, 1.7vw, 24px);
   font-weight: 700;
   line-height: 1.2;
@@ -767,9 +767,7 @@
 }
 
 .af-kpi-card__value {
-  font:
-    700 21px / 1.15 Manrope,
-    sans-serif;
+  font: 700 21px / 1.15 var(--af-font-sans);
   letter-spacing: -0.02em;
   color: var(--af-text);
 }
@@ -830,7 +828,7 @@
 }
 
 .af-section-card__icon {
-  color: var(--af-primary);
+  color: var(--af-accent-text);
   display: inline-flex;
   flex-shrink: 0;
 }
@@ -905,7 +903,7 @@
 }
 
 .af-collapsible__icon {
-  color: var(--af-primary);
+  color: var(--af-accent-text);
   display: inline-flex;
   flex-shrink: 0;
 }
@@ -1226,7 +1224,7 @@
 
 /* ===== 5. Design System 1.0: Paleta de Comandos (Ctrl+K), Abas de Área e Paridade Dark ===== */
 .app-shell > main > header .crumb-sub {
-  color: var(--af-primary);
+  color: var(--af-accent-text);
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
@@ -1273,7 +1271,7 @@
   position: fixed;
   inset: 0;
   z-index: 220;
-  background: rgba(5, 10, 14, 0.64);
+  background: var(--af-overlay-bg);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -1284,9 +1282,9 @@
   width: min(540px, 100%);
   border-radius: var(--af-radius-lg);
   border: 1px solid var(--af-border);
-  background: var(--af-surface);
+  background: var(--af-menu-bg);
   color: var(--af-text);
-  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.38);
+  box-shadow: var(--af-shadow);
   overflow: hidden;
 }
 
@@ -1359,9 +1357,9 @@
   width: 28px;
   height: 28px;
   border-radius: 7px;
-  border: 1px solid var(--af-border);
-  background: var(--af-surface-muted);
-  color: var(--af-primary);
+  border: 1px solid var(--af-accent-border);
+  background: var(--af-accent-muted);
+  color: var(--af-accent-text);
   display: grid;
   place-items: center;
   flex-shrink: 0;
@@ -1448,17 +1446,12 @@
 }
 
 .af-area-tabs button.active,
-.af-area-tabs button[aria-selected='true'] {
-  background: var(--af-surface-raised);
-  border-color: var(--af-border);
-  color: var(--af-text);
-}
-
+.af-area-tabs button[aria-selected='true'],
 .theme-dark .af-area-tabs button.active,
 .theme-dark .af-area-tabs button[aria-selected='true'] {
-  background: var(--af-sidebar-active-bg);
-  border-color: var(--af-ok-border);
-  color: var(--af-ok-fg);
+  background: var(--af-accent-muted);
+  border-color: var(--af-accent-border);
+  color: var(--af-accent-text);
 }
 
 .camp-embedded-head {

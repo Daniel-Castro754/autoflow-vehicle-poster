@@ -1,10 +1,10 @@
 .listing-variants-panel {
   margin-top: 16px;
   padding: 16px;
-  border: 1px solid var(--af-border, #dbe4e1);
+  border: 1px solid var(--af-border);
   border-radius: 12px;
-  background: var(--af-surface-muted, #f6f8f7);
-  color: var(--af-text, #162a25);
+  background: var(--af-surface-muted);
+  color: var(--af-text);
 }
 .listing-variants-heading {
   display: flex;
@@ -15,7 +15,7 @@
 .listing-variants-heading span {
   margin-left: auto;
   font-size: 11px;
-  color: var(--af-muted, #5a6d72);
+  color: var(--af-muted);
 }
 .listing-variants-panel p {
   margin: 9px 0 12px;
@@ -47,13 +47,13 @@
   display: grid;
   gap: 6px;
   padding: 12px;
-  border: 1px solid var(--af-border, #dbe4e1);
+  border: 1px solid var(--af-border);
   border-radius: 10px;
-  background: var(--af-surface, #fff);
+  background: var(--af-surface);
   cursor: pointer;
 }
 .listing-variant-choice:has(input:checked) {
-  border-color: var(--af-focus, #16846a);
+  border-color: var(--af-focus);
 }
 .listing-variant-select {
   display: flex;
@@ -61,7 +61,7 @@
   gap: 8px;
 }
 .listing-variant-select input {
-  accent-color: var(--af-focus, #16846a);
+  accent-color: var(--af-primary);
 }
 .listing-variant-title {
   font-weight: 650;
@@ -74,10 +74,10 @@
   overflow-wrap: anywhere;
 }
 .listing-variants-panel .listing-variants-error {
-  color: #b52f36;
+  color: var(--af-danger-fg);
 }
 .listing-variants-panel small {
-  color: var(--af-muted, #5a6d72);
+  color: var(--af-muted);
 }
 @media (max-width: 600px) {
   .listing-variants-panel {

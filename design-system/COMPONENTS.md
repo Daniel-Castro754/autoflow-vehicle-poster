@@ -1,6 +1,6 @@
-# Catálogo de Componentes — AutoFlow Design System 1.0
+# Catálogo de Componentes — AutoFlow Design System 1.1
 
-Todos os componentes de interface devem reutilizar os primitivos canônicos de [`src/ui/index.tsx`](../src/ui/index.tsx) e as classes semânticas de [`src/ui/primitives.css`](../src/ui/primitives.css). Nunca crie componentes concorrentes.
+Todos os componentes de interface devem reutilizar os primitivos canônicos de [`src/ui/index.tsx`](../src/ui/index.tsx) e as classes semânticas de [`src/ui/primitives.css`](../src/ui/primitives.css). Nunca crie componentes concorrentes nem introduza cores fixas.
 
 ## 1. Primitivos de layout e estrutura (`src/ui/index.tsx`)
 
@@ -23,13 +23,18 @@ Todos os componentes de interface devem reutilizar os primitivos canônicos de [
 
 ## 3. Controles interativos e acessibilidade
 
-- **Botões (`.primary`, `.secondary`, `.af-btn`):**
+- **Botões (`.primary`, `.secondary`, `.af-btn`, `.readiness-button--*`):**
   - Altura desktop: `34 px` padrão / `32 px` compacto (`32–36 px`), `font-size: 13px`, `font-weight: 600`, raio `var(--af-radius-sm)`.
-  - Apenas **1 botão `.primary`** por cabeçalho de página ou modal.
+  - Apenas **1 botão `.primary`** por cabeçalho de página ou modal, sempre combinando `var(--af-primary)` com `var(--af-primary-text)` (nunca `#ffffff` fixo).
   - Estado `:disabled` explícito (`opacity: 0.55`, `cursor: not-allowed`) e `:focus-visible` com anel `2–3 px var(--af-focus)`.
-- **Campos e filtros (`input`, `select`, `textarea`):**
-  - Altura `34–36 px`, borda `1 px var(--af-border)`, fundo `var(--af-surface)` (ou `var(--af-surface-raised)` no escuro), foco nítido.
+- **Abas e filtros ativos (`.af-area-tabs`, `.ai-hub-tabs`, `.gi-window-tabs`, `.camp-tab--active`):**
+  - Abas selecionadas consomem `var(--af-accent-muted)` + `var(--af-accent-border)` + `var(--af-accent-text)` (ou `var(--af-primary)` + `var(--af-primary-text)` em abas de janela compactas). Nunca usar `--af-ok-*` (verde) nem `#ffffff` fixo sobre `--af-primary`.
+- **Campos, filtros e pesquisa (`input`, `select`, `textarea`, `.search`, `.queue-search`, `.gi-search-input`):**
+  - Altura `34–36 px`, borda `1 px var(--af-input-border)`, fundo `var(--af-input-bg)`, `color-scheme` nativo coerente com o tema e foco nítido (`var(--af-focus)`).
+  - Campos compostos de busca com ícone interno devem aplicar `var(--af-input-bg)` no contêiner e `background-color: transparent` no `<input>` interno, formando uma única superfície visual sem retângulos aninhados.
   - Não duplicar filtros equivalentes (ex.: tabs de status + dropdown idêntico na mesma barra).
+- **Ícones decorativos e títulos auxiliares (`.page-kicker`, `.eyebrow`, `.kpi-icon`, `.ranking-avatar`, `.settings-icon`, `.af-account-avatar`):**
+  - Títulos auxiliares consomem exclusivamente `var(--af-accent-text)` (`>= 4.5:1` em todas as superfícies) e caixas decorativas consomem `var(--af-accent-muted)` + `var(--af-accent-border)` + `var(--af-accent-text)`. Nunca usar `--af-success` como cor decorativa.
 - **Modais e painéis laterais (`DrawerFocusGuard`):**
   - Todo drawer/modal dinâmico deve montar `<DrawerFocusGuard label="..." onClose={...} />`, garantindo `role="dialog"`, `aria-modal="true"`, trap de `Tab`/`Shift+Tab`, fechamento por `Escape` e restauração de foco ao gatilho.
 - **Ajuda contextual (`HelpTip` e `FieldLabel`):**

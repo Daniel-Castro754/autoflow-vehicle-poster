@@ -1,4 +1,4 @@
-/* AutoFlow Design System 1.0.0 — Paletas multi-tema geradas automaticamente.
+/* AutoFlow Design System 1.1.0 — Paletas multi-tema geradas automaticamente.
  * NÃO EDITAR MANUALMENTE: altere design-system/tokens.json e execute "npm run tokens:build".
  */
 /* @generated-tokens:start — Fonte única: design-system/tokens.json (npm run tokens:build) */
@@ -19,7 +19,12 @@
   --af-primary-hover: #086f4a;
   --af-primary-active: #075e3f;
   --af-primary-text: #ffffff;
-  --af-focus: #10c98b;
+  --af-accent-text: #08704b;
+  --af-accent-muted: #e2f4ec;
+  --af-accent-border: #9edac1;
+  --af-link: #08704b;
+  --af-link-hover: #06573a;
+  --af-focus: #0b875b;
   --af-selection-bg: #cbefe1;
   --af-selection-fg: #09261c;
   --af-success: #0a7a53;
@@ -38,7 +43,7 @@
   --af-shadow: 0 1px 2px rgba(11, 17, 23, 0.04);
   --af-chart-1: #0b875b;
   --af-chart-2: #2563eb;
-  --af-chart-3: #c27d0e;
+  --af-chart-3: #b47209;
   --af-chart-4: #c93842;
   --af-skeleton-bg: #e6ecf0;
   --af-skeleton-shimmer: #f2f6f8;
@@ -52,6 +57,7 @@
   --af-sidebar-active-bg: #122e27;
   --af-sidebar-active-text: #ffffff;
   --af-sidebar-accent: #10c98b;
+  --af-sidebar-accent-text: #051a13;
 
   --af-ok-bg: #e6f7f0;
   --af-ok-border: #a7e3cb;
@@ -104,6 +110,11 @@
   --af-primary-hover: #22dca0;
   --af-primary-active: #0cb37b;
   --af-primary-text: #051a13;
+  --af-accent-text: #2adaa0;
+  --af-accent-muted: #102c25;
+  --af-accent-border: #1e5b48;
+  --af-link: #2adaa0;
+  --af-link-hover: #58e8b8;
   --af-focus: #34dfaa;
   --af-selection-bg: #164a3b;
   --af-selection-fg: #f1f5f9;
@@ -137,6 +148,7 @@
   --af-sidebar-active-bg: #122c26;
   --af-sidebar-active-text: #f4faf7;
   --af-sidebar-accent: #10c98b;
+  --af-sidebar-accent-text: #051a13;
 
   --af-ok-bg: #0d2921;
   --af-ok-border: #1d5a47;
@@ -189,6 +201,11 @@
   --af-primary-hover: #8fb2fa;
   --af-primary-active: #6590ee;
   --af-primary-text: #0b1020;
+  --af-accent-text: #8cb4ff;
+  --af-accent-muted: #1e2845;
+  --af-accent-border: #3b528a;
+  --af-link: #8cb4ff;
+  --af-link-hover: #a9c8ff;
   --af-focus: #7dcfff;
   --af-selection-bg: #2e3c64;
   --af-selection-fg: #e0e7ff;
@@ -222,6 +239,7 @@
   --af-sidebar-active-bg: #273459;
   --af-sidebar-active-text: #e0e7ff;
   --af-sidebar-accent: #7aa2f7;
+  --af-sidebar-accent-text: #0d1324;
 
   --af-ok-bg: #1d2d21;
   --af-ok-border: #3b5e3f;
@@ -274,6 +292,11 @@
   --af-primary-hover: #9bcbda;
   --af-primary-active: #73b1c3;
   --af-primary-text: #111921;
+  --af-accent-text: #9bd2e0;
+  --af-accent-muted: #253847;
+  --af-accent-border: #446a80;
+  --af-link: #9bd2e0;
+  --af-link-hover: #b8e2ec;
   --af-focus: #8fbcbb;
   --af-selection-bg: #37556a;
   --af-selection-fg: #eceff4;
@@ -307,6 +330,7 @@
   --af-sidebar-active-bg: #2e4959;
   --af-sidebar-active-text: #eceff4;
   --af-sidebar-accent: #88c0d0;
+  --af-sidebar-accent-text: #1a232e;
 
   --af-ok-bg: #26362a;
   --af-ok-border: #49684e;
@@ -322,7 +346,7 @@
 
   --af-danger-bg: #402328;
   --af-danger-border: #7e414a;
-  --af-danger-fg: #f5a3ac;
+  --af-danger-fg: #f9b4bc;
 
   --af-neutral-bg: #434c5e;
   --af-neutral-border: #58647a;
@@ -339,7 +363,7 @@
   --sa-warn-fg: #f4dca8;
   --sa-danger-bg: #402328;
   --sa-danger-border: #7e414a;
-  --sa-danger-fg: #f5a3ac;
+  --sa-danger-fg: #f9b4bc;
 }
 
 :root[data-theme='dracula'],
@@ -359,6 +383,11 @@
   --af-primary-hover: #cca9fa;
   --af-primary-active: #aa7cf5;
   --af-primary-text: #14111f;
+  --af-accent-text: #d2b3ff;
+  --af-accent-muted: #32294a;
+  --af-accent-border: #5b4888;
+  --af-link: #d2b3ff;
+  --af-link-hover: #e2ceff;
   --af-focus: #8be9fd;
   --af-selection-bg: #4b3b75;
   --af-selection-fg: #f8f8f2;
@@ -392,6 +421,7 @@
   --af-sidebar-active-bg: #3b315a;
   --af-sidebar-active-text: #f8f8f2;
   --af-sidebar-accent: #bd93f9;
+  --af-sidebar-accent-text: #181424;
 
   --af-ok-bg: #153624;
   --af-ok-border: #2c6b47;
@@ -444,6 +474,11 @@
   --af-primary-hover: #d7b9f9;
   --af-primary-active: #ba8ff4;
   --af-primary-text: #151120;
+  --af-accent-text: #d7b9fb;
+  --af-accent-muted: #2b223c;
+  --af-accent-border: #574378;
+  --af-link: #d7b9fb;
+  --af-link-hover: #e5d0fd;
   --af-focus: #89b4fa;
   --af-selection-bg: #463664;
   --af-selection-fg: #cdd6f4;
@@ -477,6 +512,7 @@
   --af-sidebar-active-bg: #33264a;
   --af-sidebar-active-text: #edf1ff;
   --af-sidebar-accent: #cba6f7;
+  --af-sidebar-accent-text: #161124;
 
   --af-ok-bg: #1b2e24;
   --af-ok-border: #345c46;
@@ -529,6 +565,11 @@
   --af-primary-hover: #fcc94e;
   --af-primary-active: #e6aa1d;
   --af-primary-text: #1d1808;
+  --af-accent-text: #fabd2f;
+  --af-accent-muted: #362d18;
+  --af-accent-border: #6b5624;
+  --af-link: #fabd2f;
+  --af-link-hover: #fcd168;
   --af-focus: #fabd2f;
   --af-selection-bg: #5a471e;
   --af-selection-fg: #fbf1c7;
@@ -562,6 +603,7 @@
   --af-sidebar-active-bg: #46381a;
   --af-sidebar-active-text: #fbf1c7;
   --af-sidebar-accent: #fabd2f;
+  --af-sidebar-accent-text: #1d180a;
 
   --af-ok-bg: #2b3016;
   --af-ok-border: #555e29;
@@ -612,8 +654,13 @@
   --af-text-disabled: #7f7b87;
   --af-primary: #e5484d;
   --af-primary-hover: #ec5d62;
-  --af-primary-active: #d6383d;
+  --af-primary-active: #dc4146;
   --af-primary-text: #0e0809;
+  --af-accent-text: #ff7b80;
+  --af-accent-muted: #31171a;
+  --af-accent-border: #6d2d32;
+  --af-link: #ff7b80;
+  --af-link-hover: #ff9fa3;
   --af-focus: #f26e73;
   --af-selection-bg: #521e24;
   --af-selection-fg: #fff1f2;
@@ -647,6 +694,7 @@
   --af-sidebar-active-bg: #3b181d;
   --af-sidebar-active-text: #fff2f3;
   --af-sidebar-accent: #e5484d;
+  --af-sidebar-accent-text: #0f0607;
 
   --af-ok-bg: #0e2d22;
   --af-ok-border: #1f614a;
@@ -699,6 +747,11 @@
   --af-primary-hover: #fa7d30;
   --af-primary-active: #e05d0d;
   --af-primary-text: #170b02;
+  --af-accent-text: #ff9248;
+  --af-accent-muted: #321e11;
+  --af-accent-border: #6d3e1c;
+  --af-link: #ff9248;
+  --af-link-hover: #ffae75;
   --af-focus: #ff8c42;
   --af-selection-bg: #54290e;
   --af-selection-fg: #fff5ed;
@@ -732,6 +785,7 @@
   --af-sidebar-active-bg: #3b2110;
   --af-sidebar-active-text: #fff5ed;
   --af-sidebar-accent: #f76b15;
+  --af-sidebar-accent-text: #140903;
 
   --af-ok-bg: #0e2d22;
   --af-ok-border: #1f614a;
@@ -782,8 +836,13 @@
   --af-text-disabled: #917b8e;
   --af-primary: #d6409f;
   --af-primary-hover: #e157ae;
-  --af-primary-active: #c2338e;
+  --af-primary-active: #d13d9a;
   --af-primary-text: #0f060d;
+  --af-accent-text: #fa79ca;
+  --af-accent-muted: #34192c;
+  --af-accent-border: #70315b;
+  --af-link: #fa79ca;
+  --af-link-hover: #fca1da;
   --af-focus: #ec6bb9;
   --af-selection-bg: #541e44;
   --af-selection-fg: #fff0fa;
@@ -817,6 +876,7 @@
   --af-sidebar-active-bg: #401a36;
   --af-sidebar-active-text: #fff0fa;
   --af-sidebar-accent: #d6409f;
+  --af-sidebar-accent-text: #120610;
 
   --af-ok-bg: #0e2d22;
   --af-ok-border: #1f614a;
@@ -869,6 +929,11 @@
   --af-primary-hover: #1f546a;
   --af-primary-active: #194659;
   --af-primary-text: #ffffff;
+  --af-accent-text: #235e76;
+  --af-accent-muted: #e4ecec;
+  --af-accent-border: #a9c4cb;
+  --af-link: #235e76;
+  --af-link-hover: #1a4b5f;
   --af-focus: #286983;
   --af-selection-bg: #dfdad9;
   --af-selection-fg: #3d3859;
@@ -888,7 +953,7 @@
   --af-shadow: 0 1px 2px rgba(87, 82, 121, 0.06);
   --af-chart-1: #286983;
   --af-chart-2: #287d51;
-  --af-chart-3: #c47a12;
+  --af-chart-3: #b56e0c;
   --af-chart-4: #b4637a;
   --af-skeleton-bg: #eae0d7;
   --af-skeleton-shimmer: #f5ece4;
@@ -902,6 +967,7 @@
   --af-sidebar-active-bg: #264859;
   --af-sidebar-active-text: #fffaf3;
   --af-sidebar-accent: #9ccfd8;
+  --af-sidebar-accent-text: #191724;
 
   --af-ok-bg: #e4f3ea;
   --af-ok-border: #abd6bc;
@@ -1030,7 +1096,7 @@
     .settings-content > p,
     .stats small,
     .stats em,
-    .report-kpis span,
+    .report-kpis span:not(.kpi-icon),
     .report-kpis small,
     .vehicle small,
     .person-row small,
@@ -1129,9 +1195,17 @@
 
 :root[data-theme]
   .app-shell
-  :is(.module-card .mini-car, .settings-icon, .browser-icon, .theme-options button > span) {
-  background: var(--af-surface-raised);
-  color: var(--af-primary);
+  :is(
+    .module-card .mini-car,
+    .settings-icon,
+    .browser-icon,
+    .rich-kpis .kpi-icon,
+    .ranking-avatar,
+    .theme-options button > span
+  ) {
+  background: var(--af-accent-muted);
+  border: 1px solid var(--af-accent-border);
+  color: var(--af-accent-text);
 }
 
 :root[data-theme] .app-shell th {
@@ -1191,6 +1265,14 @@
 
 .app-shell .readiness-dashboard,
 .theme-dark .readiness-dashboard {
+  --readiness-surface: var(--af-surface);
+  --readiness-surface-muted: var(--af-surface-muted);
+  --readiness-border: var(--af-border);
+  --readiness-foreground: var(--af-text);
+  --readiness-description: var(--af-muted);
+  --readiness-accent: var(--af-accent-text);
+  --readiness-accent-hover: var(--af-link-hover);
+  --readiness-ring: var(--af-focus);
   --sa-ok-bg: var(--af-ok-bg);
   --sa-ok-border: var(--af-ok-border);
   --sa-ok-fg: var(--af-ok-fg);
@@ -1211,6 +1293,24 @@
 .app-shell :is(input, select, textarea):not([type='checkbox']):not([type='radio']) {
   background-color: var(--af-input-bg);
   border-color: var(--af-input-border);
+  color: var(--af-text);
+}
+
+.app-shell :is(.search, .queue-search, .gi-search-input) {
+  background-color: var(--af-input-bg);
+  border-color: var(--af-input-border);
+  color: var(--af-muted);
+}
+
+.app-shell :is(.search, .queue-search, .gi-search-input):focus-within {
+  border-color: var(--af-focus);
+}
+
+.app-shell
+  :is(.search, .queue-search, .gi-search-input, .af-cmd-search)
+  input:not([type='checkbox']):not([type='radio']) {
+  background-color: transparent;
+  border-color: transparent;
   color: var(--af-text);
 }
 
@@ -1436,14 +1536,17 @@
 }
 
 .theme-card__name {
-  font-size: 13px;
+  font-size: 12.5px;
+  line-height: 1.25;
   font-weight: 700;
+  white-space: nowrap;
   color: var(--af-text);
 }
 
 .theme-card__active {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 3px;
   padding: 1px 7px;
   border-radius: 999px;

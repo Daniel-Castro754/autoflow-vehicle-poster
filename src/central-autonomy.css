@@ -3,39 +3,39 @@
 .readiness-dashboard {
   display: grid;
   gap: 12px;
-  --sa-ok-bg: #e6f7f0;
-  --sa-ok-border: #a7e3cb;
-  --sa-ok-fg: #0a5c40;
-  --sa-active-bg: #ebf3fe;
-  --sa-active-border: #b5d1fa;
-  --sa-active-fg: #154b8a;
-  --sa-warn-bg: #fef5e4;
-  --sa-warn-border: #f0cf92;
-  --sa-warn-fg: #7a4b08;
-  --sa-danger-bg: #fdecee;
-  --sa-danger-border: #f2b8be;
-  --sa-danger-fg: #9e1f2a;
-  --sa-neutral-bg: var(--af-surface-muted);
-  --sa-neutral-border: var(--af-border);
-  --sa-neutral-fg: var(--af-muted);
+  --sa-ok-bg: var(--af-ok-bg);
+  --sa-ok-border: var(--af-ok-border);
+  --sa-ok-fg: var(--af-ok-fg);
+  --sa-active-bg: var(--af-info-bg);
+  --sa-active-border: var(--af-info-border);
+  --sa-active-fg: var(--af-info-fg);
+  --sa-warn-bg: var(--af-warn-bg);
+  --sa-warn-border: var(--af-warn-border);
+  --sa-warn-fg: var(--af-warn-fg);
+  --sa-danger-bg: var(--af-danger-bg);
+  --sa-danger-border: var(--af-danger-border);
+  --sa-danger-fg: var(--af-danger-fg);
+  --sa-neutral-bg: var(--af-neutral-bg);
+  --sa-neutral-border: var(--af-neutral-border);
+  --sa-neutral-fg: var(--af-neutral-fg);
 }
 
 .theme-dark .readiness-dashboard {
-  --sa-ok-bg: #0d2921;
-  --sa-ok-border: #1d5a47;
-  --sa-ok-fg: #6ee7b7;
-  --sa-active-bg: #11253d;
-  --sa-active-border: #234b7a;
-  --sa-active-fg: #93c5fd;
-  --sa-warn-bg: #2f2410;
-  --sa-warn-border: #664d1e;
-  --sa-warn-fg: #fcd374;
-  --sa-danger-bg: #35171d;
-  --sa-danger-border: #6e2c37;
-  --sa-danger-fg: #fda4af;
-  --sa-neutral-bg: var(--af-surface-raised);
-  --sa-neutral-border: var(--af-border);
-  --sa-neutral-fg: var(--af-muted);
+  --sa-ok-bg: var(--af-ok-bg);
+  --sa-ok-border: var(--af-ok-border);
+  --sa-ok-fg: var(--af-ok-fg);
+  --sa-active-bg: var(--af-info-bg);
+  --sa-active-border: var(--af-info-border);
+  --sa-active-fg: var(--af-info-fg);
+  --sa-warn-bg: var(--af-warn-bg);
+  --sa-warn-border: var(--af-warn-border);
+  --sa-warn-fg: var(--af-warn-fg);
+  --sa-danger-bg: var(--af-danger-bg);
+  --sa-danger-border: var(--af-danger-border);
+  --sa-danger-fg: var(--af-danger-fg);
+  --sa-neutral-bg: var(--af-neutral-bg);
+  --sa-neutral-border: var(--af-neutral-border);
+  --sa-neutral-fg: var(--af-neutral-fg);
 }
 
 /* 1. Cabeçalho compacto (div dedicado, sem conflito com topbar global) */
@@ -162,9 +162,7 @@
 }
 
 .sa-kpi-value {
-  font:
-    700 20px / 1.15 Manrope,
-    sans-serif;
+  font: 700 20px / 1.15 var(--af-font-sans);
   color: var(--readiness-foreground);
   letter-spacing: -0.02em;
 }

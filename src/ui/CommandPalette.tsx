@@ -207,6 +207,20 @@ function CommandPaletteDialog({
     }
   }, [])
 
+  useEffect(() => {
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onGlobalKeyDown, true)
+    return () => {
+      window.removeEventListener('keydown', onGlobalKeyDown, true)
+    }
+  }, [onClose])
+
   const activeIdx = Math.min(selectedIndex, Math.max(0, filtered.length - 1))
 
   const execute = (action: CommandAction | undefined) => {

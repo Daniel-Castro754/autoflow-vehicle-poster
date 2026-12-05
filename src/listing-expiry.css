@@ -105,13 +105,13 @@
 .expiry-rule-state {
   font-size: 12px;
   font-weight: 700;
-  color: var(--af-success);
+  color: var(--af-ok-fg);
 }
 .expiry-rule-value {
   display: flex;
   align-items: center;
   gap: 12px;
-  color: var(--af-primary);
+  color: var(--af-accent-text);
 }
 .expiry-rule-value > svg {
   flex-shrink: 0;
@@ -199,13 +199,14 @@
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: white;
+  background: var(--af-surface);
 }
 .expiry-switch input:checked + .expiry-switch-track {
   background: var(--af-primary);
 }
 .expiry-switch input:checked + .expiry-switch-track::after {
   transform: translateX(14px);
+  background: var(--af-primary-text);
 }
 .expiry-switch input:focus-visible + .expiry-switch-track {
   outline: 3px solid var(--af-focus);
@@ -229,9 +230,9 @@
   cursor: pointer;
 }
 .expiry-options button[aria-pressed='true'] {
-  color: var(--af-primary);
-  border-color: var(--af-primary);
-  background: color-mix(in srgb, var(--af-primary) 9%, var(--af-surface));
+  color: var(--af-accent-text);
+  border-color: var(--af-accent-border);
+  background: var(--af-accent-muted);
 }
 .expiry-custom,
 .expiry-extension {
@@ -280,7 +281,7 @@
 }
 .expiry-notice svg {
   flex-shrink: 0;
-  color: var(--af-primary);
+  color: var(--af-accent-text);
 }
 .expiry-list-heading p {
   margin-top: 3px;
@@ -323,30 +324,33 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--af-primary);
+  color: var(--af-link);
   font-weight: 600;
+}
+.expiry-table td a:hover {
+  color: var(--af-link-hover);
 }
 .expiry-status {
   display: inline-block;
   padding: 4px 8px;
   border-radius: 6px;
-  background: var(--af-surface-muted);
-  color: var(--af-muted);
+  background: var(--af-neutral-bg);
+  color: var(--af-neutral-fg);
   font-size: 11px;
   font-weight: 700;
 }
 .expiry-state-active {
-  color: var(--af-success);
-  background: color-mix(in srgb, var(--af-success) 10%, var(--af-surface));
+  color: var(--af-ok-fg);
+  background: var(--af-ok-bg);
 }
 .expiry-state-warning {
-  color: var(--af-warning);
-  background: color-mix(in srgb, var(--af-warning) 10%, var(--af-surface));
+  color: var(--af-warn-fg);
+  background: var(--af-warn-bg);
 }
 .expiry-state-expired,
 .expiry-state-sold {
-  color: var(--af-danger);
-  background: color-mix(in srgb, var(--af-danger) 10%, var(--af-surface));
+  color: var(--af-danger-fg);
+  background: var(--af-danger-bg);
 }
 .expiry-actions {
   display: flex;

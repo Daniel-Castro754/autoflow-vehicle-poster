@@ -53,7 +53,7 @@
 
 .gi-btn--secondary:hover:not(:disabled) {
   border-color: var(--af-primary);
-  color: var(--af-primary);
+  color: var(--af-accent-text);
 }
 
 .gi-disclaimer-banner {
@@ -104,7 +104,7 @@
 
 .gi-top-item:hover {
   border-color: var(--af-primary);
-  background: var(--af-surface-subtle, var(--af-bg));
+  background: var(--af-surface-muted);
 }
 
 .gi-top-item__name {
@@ -194,9 +194,13 @@
   padding: 0 10px;
   height: 34px;
   border-radius: 8px;
-  border: 1px solid var(--af-border);
-  background: var(--af-surface);
+  border: 1px solid var(--af-input-border);
+  background: var(--af-input-bg);
   color: var(--af-muted);
+}
+
+.gi-search-input:focus-within {
+  border-color: var(--af-focus);
 }
 
 .gi-search-input input {
@@ -294,7 +298,7 @@
 }
 
 .gi-ext-link:hover {
-  color: var(--af-primary);
+  color: var(--af-link);
 }
 
 .gi-group-cell__meta {
@@ -416,7 +420,7 @@
   position: fixed;
   inset: 0;
   z-index: 210;
-  background: rgba(10, 15, 22, 0.56);
+  background: var(--af-overlay-bg);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -431,7 +435,7 @@
   border: 1px solid var(--af-border);
   background: var(--af-surface);
   color: var(--af-text);
-  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--af-shadow);
 }
 
 .gi-modal__head {
@@ -473,7 +477,7 @@
 
 .gi-window-tabs button.active {
   background: var(--af-primary);
-  color: #ffffff;
+  color: var(--af-primary-text);
 }
 
 .gi-modal__body {
@@ -549,25 +553,25 @@
 
 .gi-chart-line {
   fill: none;
-  stroke: var(--af-primary);
+  stroke: var(--af-chart-1);
   stroke-width: 2.25;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .gi-chart-area {
-  fill: var(--af-primary);
+  fill: var(--af-chart-1);
   fill-opacity: 0.12;
 }
 
 .gi-chart-dot {
-  fill: var(--af-primary);
+  fill: var(--af-chart-1);
   stroke: var(--af-surface);
   stroke-width: 1.5;
 }
 
 .gi-chart-dot--approx {
-  fill: var(--af-warn-fg);
+  fill: var(--af-chart-3);
 }
 
 .gi-chart-legend {
@@ -583,12 +587,12 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--af-primary);
+  background: var(--af-chart-1);
   margin-right: 4px;
 }
 
 .gi-legend-dot--approx {
-  background: var(--af-warn-fg);
+  background: var(--af-chart-3);
 }
 
 .gi-meta-editor {

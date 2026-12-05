@@ -15,7 +15,8 @@ Centralizar o fluxo inteligente de leitura de anúncios, geração/revisão de d
 3. **Abas internas (`role="tablist"`):** Fluxo de otimização/piloto, leitura de anúncio cru, auditoria e chat operacional.
 4. **Revisão explícita:** Comparação de descrições antes/depois sem gravar automaticamente no estoque sem confirmação.
 
-## Pontos preservados
+## Pontos preservados e garantias do Design System 1.1
 
 - Marcadores estruturais verificados por `tests/phase-six-operational-ui.mjs` (`ai-workflow-intro`, `ai-workflow-steps`, `ai-preflight`, `ai-pipeline-steps`, `ai-audit-warning`).
 - Links internos para `Veículos`, `Publicações`, `Configurações` (`Equipe e contas`) e `Saúde do sistema`.
+- **DS 1.1:** `.ai-hub-tabs button.active` utiliza `var(--af-accent-muted)` / `var(--af-accent-border)` / `var(--af-accent-text)` (removendo vazamento de `--af-ok-*` verde); `.ai-rec-item` e `.small-action` utilizam superfícies e bordas semânticas (`--af-surface-raised`, `--af-warn-*`, `--af-info-*`) legíveis em temas escuros e claros; ícones inline em `src/AiCenterView.tsx` consomem `var(--af-success)`, `var(--af-info)` e `var(--af-warning)` sem hex hardcoded.

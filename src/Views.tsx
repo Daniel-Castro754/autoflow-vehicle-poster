@@ -3179,7 +3179,7 @@ export function ReportsView({ api, vehicles }: { api: ApiFn; vehicles: Vehicle[]
               </div>
               <div className="bars status-bars">
                 {byStatus.map((item) => (
-                  <div key={item.label}>
+                  <div key={item.label} data-status={String(item.label ?? '').toLowerCase()}>
                     <div>
                       <span>{item.label}</span>
                       <strong>{item.count}</strong>

@@ -19,11 +19,12 @@ Inspirado pelas diretrizes de `vercel-labs/web-interface-guidelines` e `pbakaus/
 
 ## 3. Acessibilidade (WCAG AA obrigatório)
 
-- **Contraste mínimo:** `>= 4.5:1` para texto normal e badges em ambos os temas (claro e escuro), `>= 3:1` para ícones funcionais e bordas de foco.
-- **Navegação por teclado:** Todos os controles interativos alcançáveis por `Tab`, com `:focus-visible` nítido (`var(--af-focus)`).
-- **Modais e drawers:** Uso obrigatório de `DrawerFocusGuard` (`role="dialog"`, `aria-modal="true"`, `Escape`, foco inicial e restauração de foco).
+- **Contraste mínimo:** `>= 4.5:1` para texto normal, títulos auxiliares (`--af-accent-text`), links (`--af-link`), botões primários (`--af-primary-text` sobre `--af-primary`), badges e sidebar (`--af-sidebar-accent-text`) em todas as 11 paletas; `>= 3:1` para ícones funcionais, séries gráficas (`--af-chart-1..4`) e bordas de foco (`--af-focus`).
+- **Separação visual de erro em temas quentes (`ruby-racing`):** erros e bloqueios sempre combinam superfície `--af-danger-bg`, borda `--af-danger-border`, texto `--af-danger-fg`, ícone semântico e rótulo explícito, distinguindo-se claramente de botões primários sólidos (`--af-primary`).
+- **Navegação por teclado:** Todos os controles interativos alcançáveis por `Tab`, com `:focus-visible` nítido (`var(--af-focus)`). Nunca remover outlines indiscriminadamente.
+- **Modais e drawers:** Uso obrigatório de `DrawerFocusGuard` (`role="dialog"`, `aria-modal="true"`, `Escape`, foco inicial e restauração de foco), com fundo `var(--af-surface)` e sobreposição `var(--af-overlay-bg)`.
 - **Tabelas:** Sempre envolvidas em `DataTableWrap` (`role="region"`, `aria-label`, `tabIndex={0}`) com cabeçalhos `<th>` semânticos e `tabular-nums` em colunas numéricas.
-- **Movimento reduzido:** Toda transição deve respeitar `@media (prefers-reduced-motion: reduce)`.
+- **Movimento reduzido e controles nativos:** Toda transição deve respeitar `@media (prefers-reduced-motion: reduce)`, e cada tema aplica `color-scheme: dark | light` coerente para selects, checkboxes e scrollbars nativos.
 
 ## 4. Permissões e preservação de fluxos
 

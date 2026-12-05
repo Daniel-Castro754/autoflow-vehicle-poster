@@ -73,7 +73,7 @@
   width: 17px;
   height: 17px;
   flex-shrink: 0;
-  color: var(--af-primary);
+  color: var(--af-accent-text);
 }
 
 .app-shell .team-page .security-note > div {
@@ -205,12 +205,12 @@
 }
 
 .app-shell .team-page .account-action-danger {
-  color: var(--af-danger);
-  border-color: color-mix(in srgb, var(--af-danger) 40%, var(--af-border));
+  color: var(--af-danger-fg);
+  border-color: var(--af-danger-border);
 }
 
 .app-shell .team-page .account-action-danger:hover {
-  background: color-mix(in srgb, var(--af-danger) 10%, var(--af-surface));
+  background: var(--af-danger-bg);
 }
 
 /* ==========================================================================
@@ -391,6 +391,28 @@
 
 .app-shell .reports-page .funnel-list > div {
   padding: 7px 10px;
+}
+
+/* Gráficos semânticos em Distribuição do estoque (cores operacionais consistentes com Visão geral) */
+.app-shell .reports-page .status-bars > div[data-status='publicado'] b {
+  background: var(--af-info);
+}
+
+.app-shell .reports-page .status-bars > div[data-status='pronto'] b {
+  background: var(--af-success);
+}
+
+.app-shell .reports-page .status-bars > div[data-status='atenção'] b,
+.app-shell .reports-page .status-bars > div[data-status='atencao'] b {
+  background: var(--af-danger);
+}
+
+.app-shell .reports-page .status-bars > div[data-status='rascunho'] b {
+  background: var(--af-muted);
+}
+
+.app-shell .reports-page .status-bars > div[data-status='vendido'] b {
+  background: var(--af-chart-1);
 }
 
 .app-shell .reports-page .photo-quality {
@@ -649,9 +671,13 @@
 }
 
 .app-shell .settings-page .settings-key-link {
-  color: var(--af-primary);
+  color: var(--af-link);
   text-decoration: underline;
   font-weight: 600;
+}
+
+.app-shell .settings-page .settings-key-link:hover {
+  color: var(--af-link-hover);
 }
 
 .app-shell .settings-page .settings-key-remove {
@@ -666,17 +692,19 @@
   padding: 8px 11px;
   border-radius: var(--af-radius-sm);
   font-size: 12px;
-  border: 1px solid currentColor;
+  border: 1px solid var(--af-border);
 }
 
 .app-shell .settings-page .settings-key-status.is-ok {
-  background: color-mix(in srgb, var(--af-success) 10%, var(--af-surface));
-  color: var(--af-success);
+  background: var(--af-ok-bg);
+  border-color: var(--af-ok-border);
+  color: var(--af-ok-fg);
 }
 
 .app-shell .settings-page .settings-key-status.is-error {
-  background: color-mix(in srgb, var(--af-danger) 10%, var(--af-surface));
-  color: var(--af-danger);
+  background: var(--af-danger-bg);
+  border-color: var(--af-danger-border);
+  color: var(--af-danger-fg);
 }
 
 .app-shell .settings-page .settings-alert-test-row {
@@ -747,8 +775,9 @@
 }
 
 .app-shell .settings-page .settings-subpanel[open] .settings-subpanel-badge {
-  color: var(--af-primary);
-  border-color: color-mix(in srgb, var(--af-primary) 40%, var(--af-border));
+  background: var(--af-accent-muted);
+  color: var(--af-accent-text);
+  border-color: var(--af-accent-border);
 }
 
 .app-shell .settings-page .settings-subpanel-body {

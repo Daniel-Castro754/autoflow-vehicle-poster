@@ -8,10 +8,13 @@ const generatedPath = path.join(rootDir, 'src', 'tokens.generated.css')
 const themesCssPath = path.join(rootDir, 'src', 'ui', 'themes.css')
 const designSystemPath = path.join(rootDir, 'src', 'design-system.css')
 const primitivesPath = path.join(rootDir, 'src', 'ui', 'primitives.css')
+const indexHtmlPath = path.join(rootDir, 'index.html')
 
 const MARKER_START =
   '/* @generated-tokens:start — Fonte única: design-system/tokens.json (npm run tokens:build) */'
 const MARKER_END = '/* @generated-tokens:end */'
+const HTML_THEMES_START = '/* @generated-themes:start */'
+const HTML_THEMES_END = '/* @generated-themes:end */'
 
 const cssHex = (value) =>
   typeof value === 'string' && value.startsWith('#') ? value.toLowerCase() : value
@@ -30,6 +33,11 @@ function buildPaletteLines(p) {
   --af-primary-hover: ${cssHex(p.primaryHover)};
   --af-primary-active: ${cssHex(p.primaryActive)};
   --af-primary-text: ${cssHex(p.primaryText)};
+  --af-accent-text: ${cssHex(p.accentText)};
+  --af-accent-muted: ${cssHex(p.accentMuted)};
+  --af-accent-border: ${cssHex(p.accentBorder)};
+  --af-link: ${cssHex(p.link)};
+  --af-link-hover: ${cssHex(p.linkHover)};
   --af-focus: ${cssHex(p.focus)};
   --af-selection-bg: ${cssHex(p.selectionBg)};
   --af-selection-fg: ${cssHex(p.selectionFg)};
@@ -62,7 +70,8 @@ function buildPaletteLines(p) {
   --af-sidebar-hover: ${cssHex(p.sidebar.hoverBg)};
   --af-sidebar-active-bg: ${cssHex(p.sidebar.activeBg)};
   --af-sidebar-active-text: ${cssHex(p.sidebar.activeText)};
-  --af-sidebar-accent: ${cssHex(p.sidebar.accent)};`
+  --af-sidebar-accent: ${cssHex(p.sidebar.accent)};
+  --af-sidebar-accent-text: ${cssHex(p.sidebar.accentText)};`
 }
 
 function buildBadgeLines(badges) {
@@ -79,6 +88,7 @@ function buildCoreVariables(tokens) {
   const { typography, spacing, radius, layout, motion } = tokens
   return `${MARKER_START}
 :root {
+  color-scheme: light;
   --af-font-sans: ${typography.fontSans};
   --af-font-mono: ${typography.fontMono};
 
@@ -126,6 +136,7 @@ ${buildPaletteLines(light)}
 }
 
 .theme-dark {
+  color-scheme: dark;
 ${buildPaletteLines(dark)}
 }
 ${MARKER_END}`
@@ -289,7 +300,7 @@ ${MARKER_END}
     .settings-content > p,
     .stats small,
     .stats em,
-    .report-kpis span,
+    .report-kpis span:not(.kpi-icon),
     .report-kpis small,
     .vehicle small,
     .person-row small,
@@ -388,9 +399,17 @@ ${MARKER_END}
 
 :root[data-theme]
   .app-shell
-  :is(.module-card .mini-car, .settings-icon, .browser-icon, .theme-options button > span) {
-  background: var(--af-surface-raised);
-  color: var(--af-primary);
+  :is(
+    .module-card .mini-car,
+    .settings-icon,
+    .browser-icon,
+    .rich-kpis .kpi-icon,
+    .ranking-avatar,
+    .theme-options button > span
+  ) {
+  background: var(--af-accent-muted);
+  border: 1px solid var(--af-accent-border);
+  color: var(--af-accent-text);
 }
 
 :root[data-theme] .app-shell th {
@@ -450,6 +469,14 @@ ${MARKER_END}
 
 .app-shell .readiness-dashboard,
 .theme-dark .readiness-dashboard {
+  --readiness-surface: var(--af-surface);
+  --readiness-surface-muted: var(--af-surface-muted);
+  --readiness-border: var(--af-border);
+  --readiness-foreground: var(--af-text);
+  --readiness-description: var(--af-muted);
+  --readiness-accent: var(--af-accent-text);
+  --readiness-accent-hover: var(--af-link-hover);
+  --readiness-ring: var(--af-focus);
   --sa-ok-bg: var(--af-ok-bg);
   --sa-ok-border: var(--af-ok-border);
   --sa-ok-fg: var(--af-ok-fg);
@@ -470,6 +497,24 @@ ${MARKER_END}
 .app-shell :is(input, select, textarea):not([type='checkbox']):not([type='radio']) {
   background-color: var(--af-input-bg);
   border-color: var(--af-input-border);
+  color: var(--af-text);
+}
+
+.app-shell :is(.search, .queue-search, .gi-search-input) {
+  background-color: var(--af-input-bg);
+  border-color: var(--af-input-border);
+  color: var(--af-muted);
+}
+
+.app-shell :is(.search, .queue-search, .gi-search-input):focus-within {
+  border-color: var(--af-focus);
+}
+
+.app-shell
+  :is(.search, .queue-search, .gi-search-input, .af-cmd-search)
+  input:not([type='checkbox']):not([type='radio']) {
+  background-color: transparent;
+  border-color: transparent;
   color: var(--af-text);
 }
 
@@ -695,14 +740,17 @@ ${MARKER_END}
 }
 
 .theme-card__name {
-  font-size: 13px;
+  font-size: 12.5px;
+  line-height: 1.25;
   font-weight: 700;
+  white-space: nowrap;
   color: var(--af-text);
 }
 
 .theme-card__active {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 3px;
   padding: 1px 7px;
   border-radius: 999px;
@@ -750,11 +798,30 @@ ${MARKER_END}
 `
 }
 
-function replaceBlock(source, replacement, fallbackRegex, fileLabel) {
-  const startIdx = source.indexOf(MARKER_START)
-  const endIdx = source.indexOf(MARKER_END)
+function buildHtmlThemesBlock(tokens) {
+  const entries = [
+    ...tokens.themes.map((t) => [t.id, t.mode]),
+    [tokens.meta.lightFallbackTheme || 'autoflow-light', 'light'],
+  ]
+  const lines = entries.map(([id, mode]) => {
+    const key = /^[a-z]+$/.test(id) ? id : `'${id}'`
+    return `            ${key}: '${mode}',`
+  })
+  return `${HTML_THEMES_START}\n          var valid = {\n${lines.join('\n')}\n          }\n          ${HTML_THEMES_END}`
+}
+
+function replaceBlock(
+  source,
+  replacement,
+  fallbackRegex,
+  fileLabel,
+  start = MARKER_START,
+  end = MARKER_END,
+) {
+  const startIdx = source.indexOf(start)
+  const endIdx = source.indexOf(end)
   if (startIdx >= 0 && endIdx > startIdx) {
-    return source.slice(0, startIdx) + replacement + source.slice(endIdx + MARKER_END.length)
+    return source.slice(0, startIdx) + replacement + source.slice(endIdx + end.length)
   }
   if (fallbackRegex && fallbackRegex.test(source)) {
     return source.replace(fallbackRegex, replacement)
@@ -783,11 +850,22 @@ export async function syncTokens({ checkOnly = false } = {}) {
     'src/ui/primitives.css',
   )
 
+  const htmlRaw = await readFile(indexHtmlPath, 'utf8')
+  const expectedHtml = replaceBlock(
+    htmlRaw,
+    buildHtmlThemesBlock(tokens),
+    null,
+    'index.html',
+    HTML_THEMES_START,
+    HTML_THEMES_END,
+  )
+
   const targets = [
     { filePath: generatedPath, label: 'src/tokens.generated.css', expected: expectedGenerated },
     { filePath: themesCssPath, label: 'src/ui/themes.css', expected: expectedThemesCss },
     { filePath: designSystemPath, label: 'src/design-system.css', expected: expectedDs },
     { filePath: primitivesPath, label: 'src/ui/primitives.css', expected: expectedPrim },
+    { filePath: indexHtmlPath, label: 'index.html', expected: expectedHtml },
   ]
 
   const drifted = []

@@ -15,7 +15,8 @@ Monitorar o alcance e crescimento dos grupos do Facebook Marketplace coletados o
 3. **Filtros compactos:** Busca por nome/região, janela de crescimento (`7d`, `30d`, `90d`), categoria, status e perfil participante.
 4. **Tabela analítica (`DataTableWrap`) + painel lateral de detalhes:** Linhas de `44 px`, barras de crescimento sem gradientes decorativos, selos de privacidade/disponibilidade WCAG AA.
 
-## Pontos corrigidos no Design System 1.0
+## Pontos corrigidos no Design System 1.0 e 1.1
 
 - Remover os 2 gradientes decorativos presentes em `src/ui/groups-intelligence.css`, substituindo por cores sólidas dos tokens `--af-*`.
 - Alinhar altura de botões (`34 px`) e contraste de badges no tema escuro.
+- **DS 1.1:** `.gi-window-tabs button.active` utiliza `var(--af-primary)` com `var(--af-primary-text)` (eliminando `#ffffff` hardcoded); `.gi-search-input` mantém superfície única (`--af-input-bg` no contêiner e `<input>` interno transparente) e barras de cobertura/crescimento consomem `--af-chart-*` com contraste `>= 3:1` em todos os 11 temas.
