@@ -622,7 +622,8 @@ export async function handleOrganizationRoute(
         .slice(0, 500)
       db.prepare(
         `UPDATE social_accounts
-          SET automation_paused=1,automation_pause_reason=?,automation_paused_at=CURRENT_TIMESTAMP
+          SET automation_paused=1,automation_pause_reason=?,automation_paused_at=CURRENT_TIMESTAMP,
+              automation_pause_source='manual',automation_pause_selector_version=''
           WHERE id=? AND organization_id=?`,
       ).run(reason, accountId, auth.organizationId)
       send(res, 200, { ok: true, paused: true })

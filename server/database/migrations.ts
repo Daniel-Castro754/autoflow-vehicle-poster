@@ -1060,6 +1060,64 @@ const migrations: Migration[] = [
     CREATE INDEX IF NOT EXISTS idx_campaign_res_expires
       ON campaign_group_reservations(status, expires_at);`,
   },
+  {
+    version: 44,
+    columns: [
+      ['central_executor_presence', 'extension_version', "TEXT NOT NULL DEFAULT ''"],
+      ['central_executor_presence', 'selector_config_version', "TEXT NOT NULL DEFAULT ''"],
+      ['central_executor_presence', 'last_validation_status', "TEXT NOT NULL DEFAULT ''"],
+      ['central_executor_presence', 'last_validation_at', 'TEXT'],
+      ['central_executor_presence', 'last_validation_selector_version', "TEXT NOT NULL DEFAULT ''"],
+      ['central_executor_presence', 'last_validation_summary', "TEXT NOT NULL DEFAULT ''"],
+      ['social_accounts', 'automation_pause_source', "TEXT NOT NULL DEFAULT ''"],
+      ['social_accounts', 'automation_pause_selector_version', "TEXT NOT NULL DEFAULT ''"],
+      ['publication_jobs', 'execution_stage', "TEXT NOT NULL DEFAULT ''"],
+      ['publication_jobs', 'execution_stage_updated_at', 'TEXT'],
+      ['publication_jobs', 'last_heartbeat_at', 'TEXT'],
+      ['publication_jobs', 'selector_config_version', "TEXT NOT NULL DEFAULT ''"],
+      ['publication_jobs', 'recovery_state', "TEXT NOT NULL DEFAULT ''"],
+      ['publication_jobs', 'recovery_attempts', 'INTEGER NOT NULL DEFAULT 0'],
+      ['publication_jobs', 'last_recovery_at', 'TEXT'],
+      ['publication_jobs', 'last_recovery_selector_version', "TEXT NOT NULL DEFAULT ''"],
+      ['central_execution_commands', 'command_purpose', "TEXT NOT NULL DEFAULT 'publish'"],
+      ['central_execution_commands', 'selector_config_version', "TEXT NOT NULL DEFAULT ''"],
+      ['central_execution_commands', 'stage', "TEXT NOT NULL DEFAULT ''"],
+      ['central_execution_commands', 'stage_updated_at', 'TEXT'],
+      ['central_execution_commands', 'max_execution_deadline_at', 'TEXT'],
+      ['central_execution_commands', 'last_heartbeat_at', 'TEXT'],
+    ],
+    sql: `CREATE TABLE IF NOT EXISTS selector_recovery_validations (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      social_account_id INTEGER NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+      publication_job_id INTEGER REFERENCES publication_jobs(id) ON DELETE SET NULL,
+      command_uid TEXT NOT NULL DEFAULT '',
+      previous_selector_version TEXT NOT NULL DEFAULT '',
+      loaded_selector_version TEXT NOT NULL DEFAULT '',
+      extension_version TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK(status IN ('pending','passed','failed','aborted')),
+      fields_confirmed INTEGER NOT NULL DEFAULT 0,
+      fields_total INTEGER NOT NULL DEFAULT 0,
+      location_ok INTEGER NOT NULL DEFAULT 0 CHECK(location_ok IN (0,1)),
+      options_ok INTEGER NOT NULL DEFAULT 0 CHECK(options_ok IN (0,1)),
+      dependencies_ok INTEGER NOT NULL DEFAULT 0 CHECK(dependencies_ok IN (0,1)),
+      photos_ok INTEGER NOT NULL DEFAULT 0 CHECK(photos_ok IN (0,1)),
+      native_form_valid INTEGER NOT NULL DEFAULT 0 CHECK(native_form_valid IN (0,1)),
+      groups_stage_recognized INTEGER NOT NULL DEFAULT 0 CHECK(groups_stage_recognized IN (0,1)),
+      missing_fields TEXT NOT NULL DEFAULT '[]',
+      failure_reason TEXT NOT NULL DEFAULT '',
+      evidence_json TEXT NOT NULL DEFAULT '{}',
+      started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      completed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_selector_recovery_val_account
+      ON selector_recovery_validations(organization_id, social_account_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_selector_recovery_val_job
+      ON selector_recovery_validations(organization_id, publication_job_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_selector_recovery_val_command
+      ON selector_recovery_validations(command_uid);`,
+  },
 ]
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {

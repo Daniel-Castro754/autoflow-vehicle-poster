@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { randomBytes, timingSafeEqual, createHmac, createHash } from 'node:crypto'
 import { logger } from './lib/logger.ts'
 import { startGroupCurationWorker } from './services/group-curation-worker.ts'
-import { startHealthMonitor, stopHealthMonitor } from './services/health-monitor.ts'
+import { runHealthCheck, startHealthMonitor, stopHealthMonitor } from './services/health-monitor.ts'
 import { expireStaleExecutionCommands } from './services/central-orchestrator.ts'
 import { reconcileCampaignReservations } from './services/campaign-distribution.ts'
 import { handleCampaignsRoute } from './routes/campaigns.ts'
@@ -447,6 +447,9 @@ if (!restoreBootProbe) {
   } catch (error) {
     logger.warn('Server', 'Falha ao reconciliar reservas de campanhas na inicialização', { error })
   }
+  void runHealthCheck(db, { autoRecover: true }).catch((error) => {
+    logger.warn('Server', 'Falha ao executar reconciliação inicial do watchdog', { error })
+  })
   startHealthMonitor(db, 60000)
   startGroupCurationWorker(db)
   telegramCommanderWorker.start()

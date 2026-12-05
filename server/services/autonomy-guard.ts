@@ -3,9 +3,15 @@ import { readLiveExecutorPresence } from './autonomy-sync.ts'
 import { openResultConflict } from './result-conflicts.ts'
 import { activeListingEvidence } from './publication-ledger.ts'
 import { parseSqliteTimestamp } from './profile-capacity.ts'
+import { isSelectorCircuitBreakerPause } from './selector-health.ts'
+import {
+  classifyJobReconciliation,
+  fullHistoryPublicationMayExist,
+} from './execution-reconciliation.ts'
 
 export type AutonomyMode = 'disabled' | 'manual' | 'supervised' | 'full'
 export type ActiveAutonomyMode = 'manual' | 'supervised' | 'full'
+export type CommandPurpose = 'publish' | 'draft_validation'
 
 export type GuardResult =
   | { managed: false; allowed: true }
@@ -17,6 +23,7 @@ export type GuardResult =
       autoPublish: boolean
       commandUid: string
       triggerSource: 'orchestrator' | 'manual_operator'
+      commandPurpose: CommandPurpose
     }
   | { managed: true; allowed: false; reason: string }
 
@@ -184,7 +191,8 @@ export function centralReservationGuard(
       `SELECT command_uid commandUid,authorized_instance_id instanceId,authorized_session_id sessionId,
        authorized_user_id userId,policy_revision policyRevision,autonomy_mode autonomyMode,
        auto_publish autoPublish,trigger_source triggerSource,reservation_token reservationToken,
-       delivery_state deliveryState,expires_at expiresAt
+       delivery_state deliveryState,expires_at expiresAt,
+       COALESCE(command_purpose,'publish') commandPurpose
        FROM central_execution_commands
        WHERE command_uid=? AND organization_id=? AND social_account_id=? AND publication_job_id=?`,
     )
@@ -201,6 +209,7 @@ export function centralReservationGuard(
         reservationToken: string
         deliveryState: string
         expiresAt: string
+        commandPurpose: CommandPurpose
       }
     | undefined
 
@@ -226,9 +235,13 @@ export function centralReservationGuard(
     .get(command.sessionId, org, command.userId, org) as { ok?: number } | undefined
   if (sessionActive?.ok !== 1) return deny('session_invalid')
 
+  const isDraftValidation = command.commandPurpose === 'draft_validation'
+  if (isDraftValidation && command.autoPublish !== 0) return deny('draft_validation_no_publish')
+
   const account = db
     .prepare(
-      `SELECT a.automation_paused paused,a.status,a.platform,a.browser_profile profile,
+      `SELECT a.automation_paused paused,a.automation_pause_source pauseSource,
+       a.automation_pause_reason pauseReason,a.status,a.platform,a.browser_profile profile,
        ap.mode,u.active ownerActive
        FROM social_accounts a JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
        LEFT JOIN autonomy_profile_policies ap ON ap.account_id=a.id AND ap.organization_id=a.organization_id
@@ -238,6 +251,8 @@ export function centralReservationGuard(
     .get(accountId, org) as
     | {
         paused: number
+        pauseSource: string | null
+        pauseReason: string | null
         status: string
         platform: string
         profile: string | null
@@ -245,12 +260,14 @@ export function centralReservationGuard(
         ownerActive: number
       }
     | undefined
+  const allowedPausedValidation =
+    isDraftValidation && Boolean(account && isSelectorCircuitBreakerPause(account))
   if (
     !account ||
     account.platform !== 'facebook' ||
     account.ownerActive !== 1 ||
     !account.profile?.trim() ||
-    account.paused !== 0 ||
+    (account.paused !== 0 && !allowedPausedValidation) ||
     account.status !== 'connected'
   )
     return deny('profile_unavailable')
@@ -267,18 +284,50 @@ export function centralReservationGuard(
       'SELECT status,paused,extension_visible visible FROM publication_jobs WHERE id=? AND organization_id=? AND social_account_id=?',
     )
     .get(jobId, org, accountId) as { status: string; paused: number; visible: number } | undefined
-  if (job?.status !== 'pending' || job.paused !== 0 || job.visible !== 1)
-    return deny('pending_only')
-  if (
-    db
+  if (isDraftValidation) {
+    if (
+      !job ||
+      !['pending', 'awaiting_confirmation'].includes(job.status) ||
+      job.paused !== 0 ||
+      job.visible !== 1
+    )
+      return deny('pending_only')
+    if (fullHistoryPublicationMayExist(db, org, jobId) || openResultConflict(db, org, jobId))
+      return deny('publication_uncertain')
+    if (job.status === 'awaiting_confirmation') {
+      const assessment = classifyJobReconciliation(db, org, jobId)
+      if (!assessment?.safeForSelectorRecovery) return deny('unresolved_work')
+    }
+    const fillingOther = db
       .prepare(
-        "SELECT id FROM publication_jobs WHERE organization_id=? AND social_account_id=? AND status IN ('filling','awaiting_confirmation') LIMIT 1",
+        "SELECT id FROM publication_jobs WHERE organization_id=? AND social_account_id=? AND status='filling' LIMIT 1",
       )
       .get(org, accountId)
-  )
-    return deny('unresolved_work')
+    if (fillingOther) return deny('unresolved_work')
+    const otherReviews = db
+      .prepare(
+        "SELECT id FROM publication_jobs WHERE organization_id=? AND social_account_id=? AND status='awaiting_confirmation' AND id<>?",
+      )
+      .all(org, accountId, jobId) as Array<{ id: number }>
+    for (const other of otherReviews) {
+      const assessment = classifyJobReconciliation(db, org, other.id)
+      if (!assessment || assessment.publicationMayExist || assessment.evidence.openConflict)
+        return deny('unresolved_work')
+    }
+  } else {
+    if (job?.status !== 'pending' || job.paused !== 0 || job.visible !== 1)
+      return deny('pending_only')
+    if (
+      db
+        .prepare(
+          "SELECT id FROM publication_jobs WHERE organization_id=? AND social_account_id=? AND status IN ('filling','awaiting_confirmation') LIMIT 1",
+        )
+        .get(org, accountId)
+    )
+      return deny('unresolved_work')
+  }
 
-  const autoPublish = currentMode === 'full' && command.autoPublish === 1
+  const autoPublish = !isDraftValidation && currentMode === 'full' && command.autoPublish === 1
   return {
     managed: true,
     allowed: true,
@@ -287,6 +336,7 @@ export function centralReservationGuard(
     autoPublish,
     commandUid: command.commandUid,
     triggerSource: command.triggerSource,
+    commandPurpose: isDraftValidation ? 'draft_validation' : 'publish',
   }
 }
 
@@ -370,7 +420,8 @@ export function centralPublishGuard(
     .prepare(
       `SELECT command_uid commandUid,authorized_instance_id instanceId,authorized_session_id sessionId,
        authorized_user_id userId,policy_revision policyRevision,autonomy_mode autonomyMode,
-       auto_publish autoPublish,delivery_state deliveryState,expires_at expiresAt,
+       auto_publish autoPublish,COALESCE(command_purpose,'publish') commandPurpose,
+       delivery_state deliveryState,expires_at expiresAt,
        execution_tab_id tabId,execution_document document,execution_document_id documentId
        FROM central_execution_commands
        WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
@@ -385,6 +436,7 @@ export function centralPublishGuard(
         policyRevision: number
         autonomyMode: ActiveAutonomyMode
         autoPublish: number
+        commandPurpose: CommandPurpose
         deliveryState: string
         expiresAt: string
         tabId: number | null
@@ -394,6 +446,8 @@ export function centralPublishGuard(
     | undefined
 
   if (!command) return deny('command_required')
+  // Hard invariant: controlled draft validation commands can NEVER publish.
+  if (command.commandPurpose === 'draft_validation') return deny('draft_validation_no_publish')
   // Every Protocol 3 critical identity field is mandatory — missing values must reject.
   if (
     typeof context.commandUid !== 'string' ||
@@ -555,6 +609,7 @@ export function centralExecutionStepGuard(
     .prepare(
       `SELECT command_uid commandUid,authorized_instance_id instanceId,authorized_session_id sessionId,
        authorized_user_id userId,policy_revision policyRevision,autonomy_mode autonomyMode,
+       COALESCE(command_purpose,'publish') commandPurpose,
        delivery_state deliveryState,expires_at expiresAt,execution_tab_id tabId,
        execution_document document,execution_document_id documentId
        FROM central_execution_commands
@@ -569,6 +624,7 @@ export function centralExecutionStepGuard(
         userId: number
         policyRevision: number
         autonomyMode: ActiveAutonomyMode
+        commandPurpose: CommandPurpose
         deliveryState: string
         expiresAt: string
         tabId: number | null
@@ -619,7 +675,8 @@ export function centralExecutionStepGuard(
 
   const sessionAndAccount = db
     .prepare(
-      `SELECT a.automation_paused paused,a.status,a.platform,a.browser_profile profile,
+      `SELECT a.automation_paused paused,a.automation_pause_source pauseSource,
+       a.automation_pause_reason pauseReason,a.status,a.platform,a.browser_profile profile,
        COALESCE(ap.mode,'disabled') mode,u.active ownerActive,
        EXISTS(SELECT 1 FROM auth_sessions s JOIN users su ON su.id=s.user_id
          WHERE s.id=? AND s.organization_id=a.organization_id AND s.user_id=?
@@ -634,6 +691,8 @@ export function centralExecutionStepGuard(
     .get(command.sessionId, command.userId, accountId, org) as
     | {
         paused: number
+        pauseSource: string | null
+        pauseReason: string | null
         status: string
         platform: string
         profile: string | null
@@ -645,11 +704,14 @@ export function centralExecutionStepGuard(
 
   if (!sessionAndAccount || sessionAndAccount.sessionActive !== 1) return deny('session_invalid')
   if (step !== 'publish_not_clicked') {
+    const allowedPausedValidation =
+      command.commandPurpose === 'draft_validation' &&
+      isSelectorCircuitBreakerPause(sessionAndAccount)
     if (
       sessionAndAccount.platform !== 'facebook' ||
       sessionAndAccount.ownerActive !== 1 ||
       !sessionAndAccount.profile?.trim() ||
-      sessionAndAccount.paused !== 0 ||
+      (sessionAndAccount.paused !== 0 && !allowedPausedValidation) ||
       sessionAndAccount.status !== 'connected'
     )
       return deny('profile_unavailable')

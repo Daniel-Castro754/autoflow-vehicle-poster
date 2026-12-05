@@ -2670,19 +2670,40 @@
       }
     })
   }
+  let currentExecutionStage = 'initializing'
+  function setExecutionStage(stage) {
+    if (typeof stage === 'string' && /^[a-z0-9_-]{1,40}$/.test(stage)) {
+      currentExecutionStage = stage
+    }
+  }
   function startExecutionActivity(task) {
     if (!task?.jobId || !task.documentId) return () => {}
     const executionDocument = task.document || location.pathname
+    const startedAt = Date.now()
+    const deadlineMs = task.maxExecutionDeadlineAt ? Date.parse(task.maxExecutionDeadlineAt) : NaN
+    const maxDurationMs = Number.isFinite(deadlineMs)
+      ? Math.max(60_000, deadlineMs - startedAt)
+      : 14 * 60 * 1000
     let stopped = false
     const ping = () => {
       if (stopped) return
+      if (Date.now() - startedAt >= maxDurationMs) {
+        stopped = true
+        clearInterval(timer)
+        return
+      }
       void runtimeMessage({
         type: 'AUTOFLOW_EXECUTION_ACTIVITY',
         jobId: task.jobId,
         document: executionDocument,
         documentId: task.documentId,
+        stage: currentExecutionStage,
       }).catch((error) => {
-        if (error.code === 'CONTEXT_INVALIDATED') {
+        const msg = String(error?.message || '')
+        if (
+          error.code === 'CONTEXT_INVALIDATED' ||
+          /Prazo máximo|expirou|tempo máximo/i.test(msg)
+        ) {
           stopped = true
           clearInterval(timer)
         }
@@ -3972,7 +3993,14 @@
     const vehicle = task.vehicle || task
     const jobId = task.jobId
     const executionDocument = task.document || location.pathname
-    const automation = task.automation || {}
+    const rawAutomation = task.automation || {}
+    const validationOnly = Boolean(
+      rawAutomation.validationOnly ||
+      task.centralReservation?.commandPurpose === 'draft_validation',
+    )
+    const automation = validationOnly
+      ? { ...rawAutomation, fillGroups: false, autoPublish: false }
+      : rawAutomation
     const diagnostics = []
     task.diagnostics = diagnostics
     const started = Date.now()
@@ -4350,6 +4378,7 @@
     const expectedImageCount = Array.isArray(vehicle.images)
       ? Math.min(vehicle.images.length, 20)
       : 0
+    setExecutionStage(validationOnly ? 'validating' : 'filling_fields')
     const resultMap = new Map()
     for (const field of fieldSteps) {
       if (hasHumanChallenge()) break
@@ -4637,6 +4666,7 @@
           formInvalidCount: typeof formValidationIssues === 'function' ? formValidationIssues() : 0,
         })
       }
+      if (typeof setExecutionStage === 'function') setExecutionStage('advancing_stage')
       advanced =
         locationReady &&
         (await advanceToGroups(
@@ -4676,6 +4706,7 @@
           'O Facebook não liberou a segunda etapa após as tentativas de preenchimento e correção.',
         )
       if (advanced && automation.fillGroups) {
+        if (typeof setExecutionStage === 'function') setExecutionStage('selecting_groups')
         const observedGroups = new Map()
         const observedRowIds = new WeakMap()
         const observeGroups = () => collectAudienceGroupsMetadata(observedGroups, observedRowIds)
@@ -4732,7 +4763,15 @@
         [...resultMap.values()].every((item) => item[1]) &&
         expectedImageCount > 0 &&
         imageCount === expectedImageCount
-      if (advanced && automation.autoPublish && groupsReady && fieldsReady && jobId) {
+      if (
+        !validationOnly &&
+        advanced &&
+        automation.autoPublish &&
+        groupsReady &&
+        fieldsReady &&
+        jobId
+      ) {
+        setExecutionStage('publishing')
         const currentResults = [...resultMap.values()]
         const reportBeforePublish = {
           filledCount: currentResults.filter((item) => item[1]).length,
@@ -4836,6 +4875,27 @@
     })
     if (!jobId) return true
     trace('form_finished', { count: imageCount, expected: expectedImageCount })
+    const draftValidation = validationOnly
+      ? {
+          fieldsConfirmed: results.length - missing.length,
+          fieldsTotal: results.length,
+          locationOk:
+            !missing.some((item) => /localiz|location/i.test(String(item))) &&
+            !flowIssues.some((issue) => /localiz|location/i.test(String(issue))),
+          optionsOk:
+            notFoundFields.length === 0 &&
+            !missing.some((item) =>
+              /tipo|ano|fabricante|combust|câmbio|cambio|condi/i.test(String(item)),
+            ),
+          dependenciesOk: !missing.some((item) => /tipo|ano|fabricante|modelo/i.test(String(item))),
+          photosOk: expectedImageCount > 0 ? imageCount >= expectedImageCount : imageCount >= 0,
+          nativeFormValid:
+            flowIssues.length === 0 &&
+            (typeof formValidationIssues !== 'function' || formValidationIssues() === 0),
+          groupsStageRecognized: Boolean(advanced),
+          missingFields: [...new Set([...missing, ...notFoundFields])],
+        }
+      : undefined
     return reportResult({
       type: 'AUTOFLOW_FILL_RESULT',
       jobId,
@@ -4850,15 +4910,16 @@
         advanced,
         selectedGroups,
         missingGroups,
-        published,
-        publishAttempted,
+        published: validationOnly ? false : published,
+        publishAttempted: validationOnly ? false : publishAttempted,
         flowIssues,
-        resultUrl: published ? location.href : '',
+        resultUrl: !validationOnly && published ? location.href : '',
         layoutDriftSuspected,
         notFoundFields,
         selectorConfigVersion: selectorHealth.configVersion,
         pageLocale: selectorHealth.pageLocale,
         selectorHealth,
+        ...(draftValidation ? { draftValidation } : {}),
         diagnostics,
       },
     })
