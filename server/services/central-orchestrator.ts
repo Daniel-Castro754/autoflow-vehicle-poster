@@ -2936,9 +2936,9 @@ export function startExecutionCommand(
       }
       const campaignGroups = isRecoveryValidation
         ? {
-            hasCampaignAssignments: false,
+            hasCampaignAssignments: targetGroups.length > 0,
             campaignId: null,
-            targetGroups: [] as string[],
+            targetGroups: targetGroups.slice(0, 20),
             reservedGroupIds: [] as number[],
             skippedLockedGroupIds: [] as number[],
           }
@@ -2952,7 +2952,7 @@ export function startExecutionCommand(
             { groupTarget: deps.groupTarget, now },
           )
       const effectiveTargetGroups = isRecoveryValidation
-        ? []
+        ? targetGroups.slice(0, 20)
         : campaignGroups.hasCampaignAssignments
           ? campaignGroups.targetGroups
           : targetGroups
@@ -2960,7 +2960,7 @@ export function startExecutionCommand(
         !isRecoveryValidation && liveCmd.autonomyMode === 'full' && liveCmd.autoPublish === 1
       const autoAdvance = isRecoveryValidation || Boolean(settings?.autoAdvance) || autoPublish
       const fillGroups = isRecoveryValidation
-        ? false
+        ? effectiveTargetGroups.length > 0
         : campaignGroups.hasCampaignAssignments
           ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
           : Boolean(settings?.fillGroups)
@@ -3196,9 +3196,9 @@ export function startExecutionCommand(
 
     const campaignGroups = startIsDraftValidation
       ? {
-          hasCampaignAssignments: false,
+          hasCampaignAssignments: targetGroups.length > 0,
           campaignId: null,
-          targetGroups: [] as string[],
+          targetGroups: targetGroups.slice(0, 20),
           reservedGroupIds: [] as number[],
           skippedLockedGroupIds: [] as number[],
         }
@@ -3212,14 +3212,14 @@ export function startExecutionCommand(
           { groupTarget: deps.groupTarget, now },
         )
     const effectiveTargetGroups = startIsDraftValidation
-      ? []
+      ? targetGroups.slice(0, 20)
       : campaignGroups.hasCampaignAssignments
         ? campaignGroups.targetGroups
         : targetGroups
     const autoAdvance =
       startIsDraftValidation || Boolean(settings?.autoAdvance) || guardResult.autoPublish
     const fillGroups = startIsDraftValidation
-      ? false
+      ? effectiveTargetGroups.length > 0
       : campaignGroups.hasCampaignAssignments
         ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
         : Boolean(settings?.fillGroups)

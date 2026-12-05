@@ -1908,6 +1908,9 @@ async function acknowledgeResult(entry) {
       pendingJob.commandPurpose === 'draft_validation' &&
       !entry.payload.published &&
       !entry.payload.publishAttempted &&
+      entry.payload.draftValidation?.validationCompleted === true &&
+      (entry.payload.draftValidation?.groupsStageRecognized === true ||
+        entry.payload.draftValidation?.validationTerminal === true) &&
       Number.isInteger(pendingJob.tabId)
     await clearPendingExecution(pendingJob)
     if (closeValidationTab && typeof chrome.tabs?.remove === 'function') {

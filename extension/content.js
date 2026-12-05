@@ -3471,10 +3471,16 @@
     const verified = Boolean(
       expected > 0 && acceptedPhotoCount !== null && acceptedPhotoCount === expected,
     )
+    const evidence = lastPhotoUploadEvidence || {}
     return {
       inputFound: Boolean(input),
       selectedFileCount,
+      currentInputFileCount: selectedFileCount,
       acceptedPhotoCount,
+      cumulativeSelectedCount: Number(evidence.cumulativeSelectedCount) || selectedFileCount,
+      cumulativeAcceptedCount: Number(evidence.cumulativeAcceptedCount) || acceptedPhotoCount || 0,
+      completedImageCount: Number(evidence.completedImageCount) || acceptedPhotoCount || 0,
+      pendingImageCount: Number(evidence.pendingImageCount) || 0,
       expectedCount: expected,
       verified,
     }
@@ -3488,13 +3494,19 @@
   }
 
   const imageUploads = new Map()
-  async function uploadImages(images, trace = () => {}) {
+  let lastPhotoUploadEvidence = null
+  async function uploadImages(images, trace = () => {}, executionContext = {}) {
     if (!Array.isArray(images) || !images.length) {
       trace('photos_empty')
       return 0
     }
     const target = images.slice(0, 20)
-    const key = JSON.stringify(target.map((image) => image.url))
+    const key = JSON.stringify({
+      jobId: executionContext.jobId || null,
+      commandUid: executionContext.commandUid || null,
+      leaseToken: executionContext.leaseToken || null,
+      images: target.map((image) => image.url),
+    })
     let state = imageUploads.get(key)
     const initial = photoCount() || 0
     // After reload, a count alone does not prove the identity of existing photos.
@@ -3510,7 +3522,12 @@
     }
     if (initial >= target.length) return initial
     if (!state) {
-      state = { completed: new Set(), awaiting: null }
+      state = {
+        completed: new Set(),
+        awaiting: null,
+        cumulativeSelectedCount: 0,
+        cumulativeAcceptedCount: 0,
+      }
       imageUploads.set(key, state)
     }
     if (state.awaiting) {
@@ -3569,6 +3586,14 @@
       if (setter) setter.call(input, transfer.files)
       else Object.defineProperty(input, 'files', { configurable: true, value: transfer.files })
       const selectedCount = Math.min(20, Number(input.files?.length) || transfer.files.length || 0)
+      state.cumulativeSelectedCount += selectedCount
+      state.cumulativeAcceptedCount = before
+      lastPhotoUploadEvidence = {
+        cumulativeSelectedCount: state.cumulativeSelectedCount,
+        cumulativeAcceptedCount: state.cumulativeAcceptedCount,
+        completedImageCount: state.completed.size,
+        pendingImageCount: 1,
+      }
       input.dispatchEvent(new Event('input', { bubbles: true }))
       input.dispatchEvent(new Event('change', { bubbles: true }))
       const deadline = Date.now() + 30000
@@ -3578,6 +3603,13 @@
         if (accepted === before + 1) {
           state.completed.add(index)
           state.awaiting = null
+          state.cumulativeAcceptedCount = accepted
+          lastPhotoUploadEvidence = {
+            cumulativeSelectedCount: state.cumulativeSelectedCount,
+            cumulativeAcceptedCount: accepted,
+            completedImageCount: state.completed.size,
+            pendingImageCount: 0,
+          }
           trace('photo_accepted', { index: index + 1, count: accepted, selectedCount })
           break
         }
@@ -4019,7 +4051,7 @@
       groupCheckboxes().length > 0 ||
       /(?:ate|up to|hasta)\s+20\s+(?:grupos|groups|locais|places)/.test(pageText)
     if (urlIsAudience) {
-      const stageMounted = groupsHeading || publishBtn.stateCode > 0 || hasGroupControls
+      const stageMounted = publishBtn.stateCode > 0 || hasGroupControls
       if (stageMounted) {
         return {
           stage: 'groups',
@@ -4047,8 +4079,7 @@
     const isListingCreatePath = /^\/marketplace\/create(?:\/|$)/.test(pathname)
     if (
       isListingCreatePath &&
-      ((groupsHeading &&
-        (publishBtn.stateCode > 0 || hasGroupControls || advanceBtn.stateCode === 0)) ||
+      ((groupsHeading && (publishBtn.stateCode > 0 || hasGroupControls)) ||
         (publishBtn.stateCode === 2 && advanceBtn.stateCode === 0))
     ) {
       return {
@@ -4185,19 +4216,35 @@
         buttonState: 2,
         formInvalidCount: typeof formValidationIssues === 'function' ? formValidationIssues() : 0,
       })
+      if (typeof setExecutionStage === 'function') setExecutionStage('advance_dispatched')
+      traceFn('stage_transition', { stage: 'advance_dispatched', stageStateCode: 2 })
       firePointerClick(current)
-      const advanced = await waitForDom(
-        () => !isChallenge() && marketplaceStage() === 'groups',
-        9000,
-      )
+      const advanced = await waitForDom(() => {
+        if (isChallenge()) return false
+        const stage =
+          typeof inspectMarketplaceStage === 'function'
+            ? inspectMarketplaceStage()
+            : { stage: marketplaceStage() }
+        if (stage.stage === 'groups') return stage
+        if (typeof setExecutionStage === 'function') setExecutionStage('audience_loading')
+        traceFn('stage_transition', { stage: 'audience_loading', stageStateCode: 3 })
+        return false
+      }, 9000)
       if (advanced) {
+        if (typeof setExecutionStage === 'function') setExecutionStage('audience_mounted')
+        traceFn('stage_transition', { stage: 'audience_mounted', stageStateCode: 4 })
+        await waitForDom(() => marketplaceStage() === 'groups', 1500)
+        if (typeof setExecutionStage === 'function') setExecutionStage('audience_ready')
+        traceFn('stage_transition', { stage: 'audience_ready', stageStateCode: 5 })
         if (typeof inspectMarketplaceStage === 'function')
           traceFn('stage_checked', stageDiagnosticFields(inspectMarketplaceStage()))
         return true
       }
       if (isChallenge()) return false
-      if (repair && (await repair(attempt)) === false) return false
-      await sleep(700)
+      traceFn('stage_transition_timeout', { stage: 'audience_loading', stageStateCode: 3 })
+      if (typeof setExecutionStage === 'function') setExecutionStage('audience_loading')
+      if (repair) await repair(attempt)
+      return false
     }
     return false
   }
@@ -4748,9 +4795,7 @@
       rawAutomation.validationOnly ||
       task.centralReservation?.commandPurpose === 'draft_validation',
     )
-    const automation = validationOnly
-      ? { ...rawAutomation, fillGroups: false, autoPublish: false }
-      : rawAutomation
+    const automation = validationOnly ? { ...rawAutomation, autoPublish: false } : rawAutomation
     const diagnostics = []
     task.diagnostics = diagnostics
     const started = Date.now()
@@ -5374,7 +5419,12 @@
 
     const photosStartedAt = Date.now()
     trace('photos_started', { expected: expectedImageCount })
-    let imageCount = await uploadImages(vehicle.images, trace)
+    const photoExecutionContext = {
+      jobId,
+      commandUid: task.commandUid || task.centralReservation?.commandUid || '',
+      leaseToken: task.leaseToken || '',
+    }
+    let imageCount = await uploadImages(vehicle.images, trace, photoExecutionContext)
     let lastVerifiedPhotoState = inspectPhotoUploadState(expectedImageCount)
     let lastVerifiedLocationState = null
     let lastFormInvalidCount = null
@@ -5449,7 +5499,7 @@
           expected: expectedImageCount,
           selectedCount: currentPhotos.selectedFileCount,
         })
-        imageCount = await uploadImages(vehicle.images, trace)
+        imageCount = await uploadImages(vehicle.images, trace, photoExecutionContext)
         const afterRetryPhotos = inspectPhotoUploadState(expectedImageCount)
         lastVerifiedPhotoState = afterRetryPhotos
         resultMap.set('Fotos', [
@@ -5586,6 +5636,7 @@
       flowIssues.push(
         'Localização não confirmada após as tentativas de seleção e validação nativa do Facebook. O avanço foi bloqueado por segurança.',
       )
+    let groupsReady = !validationOnly && !automation.fillGroups
     if (automation.autoAdvance) {
       const recheckTransmission = async () => {
         const control = findTransmissionControl()
@@ -5660,8 +5711,12 @@
         flowIssues.push(
           'O Facebook não liberou a segunda etapa após as tentativas de preenchimento e correção.',
         )
+      const groupsRequired =
+        (typeof validationOnly !== 'undefined' && validationOnly) || automation.fillGroups
       if (advanced && automation.fillGroups) {
         if (typeof setExecutionStage === 'function') setExecutionStage('selecting_groups')
+        if (validationOnly)
+          trace('stage_transition', { stage: 'groups_validating', stageStateCode: 6 })
         const observedGroups = new Map()
         const observedRowIds = new WeakMap()
         const observeGroups = () => collectAudienceGroupsMetadata(observedGroups, observedRowIds)
@@ -5712,8 +5767,9 @@
           }).catch(() => {})
         }
       }
-      const groupsReady =
-        !automation.fillGroups || (selectedGroups.length > 0 && missingGroups.length === 0)
+      if (advanced && validationOnly && !automation.fillGroups)
+        flowIssues.push('Nenhum grupo permitido foi configurado para validar a audiência.')
+      groupsReady = !groupsRequired || (selectedGroups.length > 0 && missingGroups.length === 0)
       const fieldsReady =
         [...resultMap.values()].every((item) => item[1]) &&
         expectedImageCount > 0 &&
@@ -6011,7 +6067,12 @@
           ),
           photoEvidence: {
             expectedCount: expectedImageCount,
-            selectedCount: Number(finalPhotoState?.selectedFileCount) || 0,
+            currentInputFileCount: Number(finalPhotoState?.currentInputFileCount) || 0,
+            cumulativeSelectedCount: Number(finalPhotoState?.cumulativeSelectedCount) || 0,
+            cumulativeAcceptedCount: Number(finalPhotoState?.cumulativeAcceptedCount) || 0,
+            completedImageCount: Number(finalPhotoState?.completedImageCount) || 0,
+            pendingImageCount: Number(finalPhotoState?.pendingImageCount) || 0,
+            selectedCount: Number(finalPhotoState?.currentInputFileCount) || 0,
             acceptedCount:
               finalPhotoState?.acceptedPhotoCount === null ||
               finalPhotoState?.acceptedPhotoCount === undefined
@@ -6028,7 +6089,21 @@
           },
           nativeFormValid: flowIssues.length === 0 && finalFormInvalidCount === 0,
           formInvalidCount: finalFormInvalidCount,
-          groupsStageRecognized: Boolean(advanced),
+          groupsStageRecognized: Boolean(advanced && (!validationOnly || groupsReady)),
+          validationOnly,
+          validationCompleted: true,
+          validationTerminal: Boolean(flowIssues.length > 0 || (advanced && groupsReady)),
+          audienceStage: {
+            state: advanced ? 'audience_ready' : currentExecutionStage,
+            stable: Boolean(advanced),
+            controlsConfirmed: Boolean(advanced),
+            urlMatched: inspectMarketplaceStage().urlMatched ? 1 : 0,
+          },
+          groupsExpected: Array.isArray(automation.targetGroups)
+            ? Math.min(automation.targetGroups.length, MAX_MARKETPLACE_GROUPS)
+            : 0,
+          groupsConfirmed: selectedGroups.length,
+          groupsUnavailable: [...missingGroups],
           missingFields: [...new Set([...missing, ...notFoundFields])],
           unexpectedPublishSignal,
         }

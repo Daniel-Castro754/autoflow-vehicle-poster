@@ -108,7 +108,7 @@ export async function startTestServer(overrides = {}) {
     await rm(dataDir, { recursive: true, force: true })
   }
   try {
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 300; i++) {
       if (child.exitCode !== null) throw new Error(`Test API exited: ${output}`)
       try {
         if ((await fetch(base + '/health')).ok)

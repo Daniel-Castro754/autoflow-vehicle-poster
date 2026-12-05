@@ -40,6 +40,8 @@ const executionCodes = new Set([
   'field_focus_diagnosis',
   'dependency_invalidated',
   'stage_timing',
+  'stage_transition',
+  'stage_transition_timeout',
 ])
 const consumerCodes = new Set([
   'consumer_paused',
@@ -118,6 +120,10 @@ export function sanitizeExecutionDiagnostics(value: unknown) {
         dependentFieldCode: 15,
         retryable: 1,
         stageKind: 4,
+        stageStateCode: 6,
+        groupsExpected: 20,
+        groupsConfirmed: 20,
+        groupsUnavailable: 20,
       }),
     )
     .filter((entry) => entry !== null)

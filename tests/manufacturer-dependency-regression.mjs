@@ -1223,6 +1223,13 @@ const stage2 = (h) => () => {
   h.body.children = []
   const main = new FakeElement('main', { role: 'main' })
   main.append(new FakeElement('h1', {}, { text: 'Anunciar em mais locais' }))
+  main.append(
+    new FakeElement('div', {
+      role: 'button',
+      'aria-label': 'Postar',
+      'aria-disabled': 'true',
+    }),
+  )
   h.body.append(main)
 }
 
@@ -1440,8 +1447,8 @@ console.log(
   ].map((key) => ({ key, name: key, ok: true }))
   const payload = {
     extensionVersion: '0.14.0',
-    selectorConfigVersion: '2026.12.5',
-    workerSelectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
+    workerSelectorConfigVersion: '2026.12.6',
     filledCount: 15,
     totalCount: 15,
     imageCount: 8,
@@ -1454,7 +1461,7 @@ console.log(
     publishAttempted: false,
     fieldDiagnostics: diagnostics,
     selectorHealth: {
-      configVersion: '2026.12.5',
+      configVersion: '2026.12.6',
       criticalTotal: 15,
       missingCount: 0,
       successRate: 1,
@@ -1477,12 +1484,17 @@ console.log(
         listBusy: false,
         nativeValid: 2,
         proofState: 2,
-        geoKind: 1,
+        geoKind: 3,
         matchMode: 2,
       },
       photoEvidence: {
         inputFound: true,
         expectedCount: 8,
+        currentInputFileCount: 1,
+        cumulativeSelectedCount: 8,
+        cumulativeAcceptedCount: 8,
+        completedImageCount: 8,
+        pendingImageCount: 0,
         selectedCount: 8,
         acceptedCount: 8,
         verified: true,
@@ -1498,9 +1510,9 @@ console.log(
     {
       expectedPhotoCount: 8,
       vehicleType: 'Carro/picape',
-      expectedSelectorVersion: '2026.12.5',
-      previousSelectorVersion: '2026.12.4',
-      workerSelectorConfigVersion: '2026.12.5',
+      expectedSelectorVersion: '2026.12.6',
+      previousSelectorVersion: '2026.12.5',
+      workerSelectorConfigVersion: '2026.12.6',
       resultUrl: '',
       unexpectedPublishSignal: false,
     },
@@ -1508,6 +1520,45 @@ console.log(
   assert.equal(verdict.passed, false, 'contradictory make report rejected')
   assert.match(verdict.failureReason, /Fabricante: fabricante indisponível/)
   assert.match(verdict.failureReason, /Contradição: Fabricante/)
+
+  const diagnosticLocationPayload = {
+    ...payload,
+    diagnostics: [
+      {
+        code: 'location_checked',
+        controlFound: 1,
+        matched: 1,
+        locationInvalid: 0,
+        locationNativeValid: 2,
+        locationProofState: 2,
+        locationGeoKind: 3,
+        locationMatchMode: 2,
+      },
+    ],
+    fieldDiagnostics: {
+      ...diagnostics,
+      make: { ...diagnostics.make, confirmed: true, selectionResult: 'confirmed' },
+    },
+    draftValidation: {
+      ...payload.draftValidation,
+      locationEvidence: undefined,
+      photoEvidence: {
+        ...payload.draftValidation.photoEvidence,
+        cumulativeSelectedCount: 8,
+        cumulativeAcceptedCount: 8,
+        completedImageCount: 8,
+        pendingImageCount: 0,
+      },
+    },
+  }
+  const diagnosticLocationVerdict = evaluateDraftValidationReport(
+    diagnosticLocationPayload,
+    sanitizeSelectorHealth(diagnosticLocationPayload.selectorHealth, []),
+    diagnosticLocationPayload.draftValidation,
+    { expectedPhotoCount: 8, vehicleType: 'Carro/picape' },
+  )
+  assert.equal(diagnosticLocationVerdict.locationOk, true)
+  assert.equal(diagnosticLocationVerdict.photosOk, true)
 
   // Historical fill report is read from the job, kept apart from the recovery validation.
   const db = new DatabaseSync(':memory:')
@@ -1520,7 +1571,7 @@ console.log(
     JSON.stringify({
       filledCount: 14,
       totalCount: 15,
-      selectorConfigVersion: '2026.12.4',
+      selectorConfigVersion: '2026.12.5',
       missing: ['Fabricante'],
       fieldDiagnostics: diagnostics,
       fillQuality: quality,
@@ -1530,7 +1581,7 @@ console.log(
   const historical = historicalFillReportForJob(db, 1, 7)
   assert.equal(historical.jobId, 7)
   assert.equal(historical.filledCount, 14)
-  assert.equal(historical.selectorConfigVersion, '2026.12.4')
+  assert.equal(historical.selectorConfigVersion, '2026.12.5')
   assert.match(historical.blockReason, /Caoa Chery/)
   assert.equal(historical.quality.confirmedSelectionRate, 0.9)
   assert.equal(historicalFillReportForJob(db, 2, 7), null, 'organization isolation')

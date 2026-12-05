@@ -258,6 +258,15 @@ export type DraftValidationVerdict = {
   photosOk: boolean
   nativeFormValid: boolean
   groupsStageRecognized: boolean
+  groupsExpected: number
+  groupsConfirmed: number
+  groupsUnavailable: string[]
+  audienceStage: {
+    state: string
+    stable: boolean
+    controlsConfirmed: boolean
+    urlMatched: number
+  } | null
   missingFields: string[]
   failureReason: string
 }
@@ -881,7 +890,11 @@ function extractLocationProofFromDiagnostics(
   for (let i = diagnostics.length - 1; i >= 0; i--) {
     const entry = asRecord(diagnostics[i])
     if (!entry) continue
-    if (entry.step === 'location_checked' || entry.event === 'location_checked') {
+    if (
+      entry.code === 'location_checked' ||
+      entry.step === 'location_checked' ||
+      entry.event === 'location_checked'
+    ) {
       return {
         controlFound: entry.controlFound,
         matched: entry.matched,
@@ -915,9 +928,12 @@ function evaluateLocationProof(proof: Record<string, unknown> | null): {
     typeof proof.nativeValid === 'boolean' ? (proof.nativeValid ? 1 : 0) : Number(proof.nativeValid)
   const proofStateNum = Number(proof.proofState)
   const matchModeNum = Number(proof.matchMode)
-  const geoKindOk =
-    proof.geoKind === 1 ||
-    (typeof proof.geoKind === 'string' && /^(city|cidade|municipality)$/i.test(proof.geoKind))
+  const geoKind =
+    typeof proof.geoKind === 'string' ? proof.geoKind.toLowerCase() : Number(proof.geoKind)
+  const entityKindOk =
+    geoKind === 1 ||
+    geoKind === 3 ||
+    (typeof geoKind === 'string' && /^(city|cidade|municipality)$/i.test(geoKind))
 
   if (!controlFound)
     return { ok: false, reason: 'Controle de localização não foi comprovado no DOM.' }
@@ -933,13 +949,15 @@ function evaluateLocationProof(proof: Record<string, unknown> | null): {
       ok: false,
       reason: 'Localização sem comprovação geográfica de seleção/sugestão (proofState ausente).',
     }
-  if (!geoKindOk)
+  if (!entityKindOk)
     return {
       ok: false,
       reason: 'Tipo geográfico da localização não foi confirmado como cidade/município.',
     }
   if (!Number.isFinite(matchModeNum) || matchModeNum < 1)
     return { ok: false, reason: 'Modo de correspondência da localização não confirmado.' }
+  if (geoKind === 3 && proofStateNum < 2)
+    return { ok: false, reason: 'Comprovação por catálogo oficial da localização está incompleta.' }
   return { ok: true, reason: '' }
 }
 
@@ -976,8 +994,11 @@ function evaluatePhotoEvidence(
     }
   }
   const evExpected = Number(photoEvidence.expectedCount)
-  const evAccepted = Number(photoEvidence.acceptedCount)
-  const evSelected = Number(photoEvidence.selectedCount)
+  const evAccepted = Number(photoEvidence.cumulativeAcceptedCount ?? photoEvidence.acceptedCount)
+  const evSelected = Number(photoEvidence.cumulativeSelectedCount ?? photoEvidence.selectedCount)
+  const evCurrentInput = Number(photoEvidence.currentInputFileCount)
+  const evCompleted = Number(photoEvidence.completedImageCount ?? evAccepted)
+  const evPending = Number(photoEvidence.pendingImageCount ?? 0)
   const uploadCompleted = photoEvidence.uploadCompleted === true
   const verified = photoEvidence.verified === true
   const inputFound = photoEvidence.inputFound !== false
@@ -998,6 +1019,18 @@ function evaluatePhotoEvidence(
     return {
       ok: false,
       reason: `Arquivos selecionados para upload (${photoEvidence.selectedCount ?? 'ausente'}) inconsistentes com ${expectedPhotoCount} foto(s) esperadas.`,
+    }
+  }
+  if (!Number.isSafeInteger(evCompleted) || evCompleted !== expectedPhotoCount || evPending !== 0) {
+    return {
+      ok: false,
+      reason: `Registro cumulativo de fotografias incompleto (${evCompleted}/${expectedPhotoCount} concluídas, ${evPending} pendentes).`,
+    }
+  }
+  if (Number.isSafeInteger(evCurrentInput) && evCurrentInput > 1) {
+    return {
+      ok: false,
+      reason: 'O contador atual do input de fotos não corresponde ao upload individual esperado.',
     }
   }
   if (!inputFound || !verified || !uploadCompleted) {
@@ -1247,6 +1280,20 @@ export function evaluateDraftValidationReport(
 
   // Groups stage recognition must agree positively between report.advanced and draftValidation.
   const groupsStageRecognized = report.advanced === true && raw.groupsStageRecognized === true
+  const groupsExpected = Number(raw.groupsExpected)
+  const groupsConfirmed = Number(raw.groupsConfirmed)
+  const groupsUnavailable = Array.isArray(raw.groupsUnavailable) ? raw.groupsUnavailable : []
+  const audienceStage = asRecord(raw.audienceStage)
+  const groupsValidationComplete =
+    raw.validationOnly !== true ||
+    (Number.isSafeInteger(groupsExpected) &&
+      groupsExpected > 0 &&
+      Number.isSafeInteger(groupsConfirmed) &&
+      groupsConfirmed === groupsExpected &&
+      groupsUnavailable.length === 0 &&
+      audienceStage?.state === 'audience_ready' &&
+      audienceStage.stable === true &&
+      audienceStage.controlsConfirmed === true)
   if (
     (raw.groupsStageRecognized === true && report.advanced !== true) ||
     (raw.groupsStageRecognized === false && report.advanced === true)
@@ -1254,7 +1301,7 @@ export function evaluateDraftValidationReport(
     reasons.push(
       'Contradição entre avanço de etapa (advanced) e reconhecimento da etapa de grupos.',
     )
-  } else if (!groupsStageRecognized) {
+  } else if (!groupsStageRecognized || !groupsValidationComplete) {
     reasons.push('Etapa de grupos/audiência (Avançar) não foi positivamente reconhecida.')
   }
 
@@ -1325,6 +1372,17 @@ export function evaluateDraftValidationReport(
     photosOk,
     nativeFormValid,
     groupsStageRecognized,
+    groupsExpected: Number.isSafeInteger(groupsExpected) ? groupsExpected : 0,
+    groupsConfirmed: Number.isSafeInteger(groupsConfirmed) ? groupsConfirmed : 0,
+    groupsUnavailable: groupsUnavailable.map(String).slice(0, 20),
+    audienceStage: audienceStage
+      ? {
+          state: String(audienceStage.state || '').slice(0, 40),
+          stable: audienceStage.stable === true,
+          controlsConfirmed: audienceStage.controlsConfirmed === true,
+          urlMatched: truthyFlag(audienceStage.urlMatched) ? 1 : 0,
+        }
+      : null,
     missingFields,
     failureReason: reasons.join(' ').slice(0, 500),
   }
