@@ -804,6 +804,7 @@ async function acknowledgeCentralCommand(
   reason = '',
   policyRevision = undefined,
 ) {
+  const { selectorConfigVersion } = loadedRuntimeVersions()
   return authorizedFetch(`${API}/extension/commands/${encodeURIComponent(commandUid)}/ack`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -812,6 +813,7 @@ async function acknowledgeCentralCommand(
       instanceId,
       status,
       ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),
+      ...(selectorConfigVersion ? { selectorConfigVersion } : {}),
       ...(reason ? { reason } : {}),
     }),
   })
@@ -819,6 +821,7 @@ async function acknowledgeCentralCommand(
 async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {}) {
   const accountId = Number(state.activeAccountId) || 0
   const purpose = cmd.commandPurpose === 'draft_validation' ? 'draft_validation' : 'publish'
+  const { selectorConfigVersion } = loadedRuntimeVersions()
   const checkpoint = {
     commandUid: cmd.commandUid,
     accountId,
@@ -851,6 +854,7 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
           document: '/marketplace/create/vehicle',
           reservationToken: cmd.reservationToken,
           policyRevision: cmd.policyRevision,
+          ...(selectorConfigVersion ? { selectorConfigVersion } : {}),
         }),
       },
     )
@@ -2297,6 +2301,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           sendResponse({ ok: false, error: 'A execução não está mais ativa.' })
           return
         }
+        if (
+          pendingJob.commandPurpose === 'draft_validation' ||
+          pendingJob.centralReservation?.commandPurpose === 'draft_validation' ||
+          pendingJob.automation?.validationOnly === true
+        ) {
+          sendResponse({
+            ok: false,
+            error: 'Publicação bloqueada na origem durante validação em rascunho.',
+            draftValidationBlocked: true,
+          })
+          return
+        }
         const commandUid = pendingJob.commandUid || pendingJob.centralReservation?.commandUid
         const resolvedInstanceId = pendingJob.instanceId || instanceId
         const policyRevision = Number.isSafeInteger(pendingJob.policyRevision)
@@ -2340,6 +2356,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           message.documentId !== pendingJob?.documentId
         ) {
           sendResponse({ ok: false, error: 'A publicação foi iniciada em outra aba ou documento.' })
+          return
+        }
+        if (
+          pendingJob.commandPurpose === 'draft_validation' ||
+          pendingJob.centralReservation?.commandPurpose === 'draft_validation' ||
+          pendingJob.automation?.validationOnly === true
+        ) {
+          sendResponse({
+            ok: false,
+            error: 'Publicação bloqueada na origem durante validação em rascunho.',
+            draftValidationBlocked: true,
+          })
           return
         }
         const leaseToken = pendingJob?.jobId === message.jobId ? pendingJob.leaseToken : ''
@@ -2489,7 +2517,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
       const allowPostPublishPath =
         message.type === 'AUTOFLOW_FILL_RESULT' &&
-        Boolean(message.report?.published || message.report?.publishAttempted)
+        Boolean(
+          message.report?.published ||
+          message.report?.publishAttempted ||
+          message.report?.unexpectedPublishSignal ||
+          message.report?.resultUrl,
+        )
       if (
         !senderMatchesExecution(_sender, pendingJob, true, allowPostPublishPath) ||
         message.document !== pendingJob.document
@@ -2520,9 +2553,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         ...(commandUid ? { commandUid } : {}),
         ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
         ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),
-        ...(!report?.selectorConfigVersion && selectorConfigVersion
+        ...(message.type === 'AUTOFLOW_FILL_ERROR' &&
+        !report?.selectorConfigVersion &&
+        selectorConfigVersion
           ? { selectorConfigVersion }
           : {}),
+        ...(selectorConfigVersion ? { workerSelectorConfigVersion: selectorConfigVersion } : {}),
         extensionVersion: chrome.runtime.getManifest().version,
       }
       queueFillResult(message.jobId, token, payload)

@@ -1140,6 +1140,638 @@
     return { status: 'none', matches: [], duplicateCount: 0 }
   }
 
+  // -------------------------------------------------------------------------
+  // Manufacturer equivalence and strict dropdown selection.
+  //
+  // The registered make is never replaced by an approximate or unrelated option. Only the
+  // registered name itself (ignoring case, accents, hyphens and spacing) or a legitimate
+  // equivalent declared in selector-config.js (e.g. "Caoa Chery" -> "Chery",
+  // "VW - Volkswagen" -> "Volkswagen", "GM - Chevrolet" -> "Chevrolet") may be selected, and an
+  // equivalent is used only when the exact registered name is absent from the whole list.
+  // -------------------------------------------------------------------------
+  const SELECTION_CODES = Object.freeze({
+    confirmed: 1,
+    option_unavailable: 2,
+    ambiguous: 3,
+    still_expanded: 4,
+    not_committed: 5,
+    control_not_found: 6,
+    disabled: 7,
+    dependency_unmet: 8,
+    list_not_opened: 9,
+    identity_conflict: 10,
+  })
+  // Failures that a new attempt in the same execution cannot fix (data/catalog mismatch).
+  const TERMINAL_SELECTION_CODES = new Set([
+    SELECTION_CODES.option_unavailable,
+    SELECTION_CODES.ambiguous,
+    SELECTION_CODES.identity_conflict,
+  ])
+  // Verified equivalences only. Every target below is an option actually offered by the real
+  // Marketplace manufacturer list (69 options observed on 2026-12-05) and names the SAME
+  // manufacturer as the registered name. Reverse or speculative aliases ("Chery" -> "CAOA Chery",
+  // "Volkswagen" -> "VW", "Chevrolet" -> "GM", GWM / Great Wall) are NOT verified: those names
+  // do not exist in the observed list, and "GM" is a corporation, not the Chevrolet brand. They
+  // can only be added to selector-config.js together with evidence from a real list.
+  const DEFAULT_MAKE_EQUIVALENCES = {
+    'caoa chery': ['Chery'],
+    vw: ['Volkswagen'],
+    'vw volkswagen': ['Volkswagen'],
+    gm: ['Chevrolet'],
+    'gm chevrolet': ['Chevrolet'],
+    mercedes: ['Mercedes-Benz'],
+    'mb mercedes benz': ['Mercedes-Benz'],
+  }
+  // Leading model tokens that unmistakably identify another manufacturer. Used ONLY as a negative
+  // heuristic to stop an equivalent from being applied to a vehicle whose model text names a
+  // different manufacturer. It can never prove that a model belongs to a make: no make/model
+  // catalog is available to the extension, so a model that is not contradicted is simply
+  // "not proven incompatible" (see assessMakeModelCompatibility).
+  const KNOWN_MAKE_NAMES = [
+    'alfa romeo',
+    'audi',
+    'bmw',
+    'byd',
+    'caoa chery',
+    'chevrolet',
+    'chery',
+    'chrysler',
+    'citroen',
+    'dodge',
+    'fiat',
+    'ford',
+    'gm',
+    'gwm',
+    'honda',
+    'hyundai',
+    'jac',
+    'jaguar',
+    'jeep',
+    'kia',
+    'land rover',
+    'lexus',
+    'mercedes benz',
+    'mercedes',
+    'mini',
+    'mitsubishi',
+    'nissan',
+    'peugeot',
+    'porsche',
+    'ram',
+    'renault',
+    'subaru',
+    'suzuki',
+    'toyota',
+    'volkswagen',
+    'volvo',
+    'vw',
+  ]
+  const compactName = (value) => normalize(value).replace(/ /g, '')
+  const sameName = (a, b) => {
+    const left = compactName(a)
+    return Boolean(left) && left === compactName(b)
+  }
+
+  function makeFormCandidates(registeredMake) {
+    const registered = String(registeredMake ?? '').trim()
+    if (!registered) return []
+    const configured = selectorConfig.makeEquivalences || {}
+    const key = normalize(registered)
+    const equivalents = [
+      ...(Array.isArray(configured[key]) ? configured[key] : []),
+      ...(DEFAULT_MAKE_EQUIVALENCES[key] || []),
+    ]
+    const out = [{ name: registered, kind: 0 }]
+    for (const name of equivalents) {
+      if (!out.some((item) => sameName(item.name, name))) out.push({ name, kind: 1 })
+    }
+    return out
+  }
+
+  // Verified equivalents of one name (registered or offered), in both directions of the
+  // verified table, so a model naming any verified spelling of the same make is accepted.
+  function verifiedMakeSpellings(name) {
+    const key = normalize(name)
+    if (!key) return []
+    const configured = selectorConfig.makeEquivalences || {}
+    const forward = [
+      ...(Array.isArray(configured[key]) ? configured[key] : []),
+      ...(DEFAULT_MAKE_EQUIVALENCES[key] || []),
+    ]
+    const table = { ...DEFAULT_MAKE_EQUIVALENCES, ...configured }
+    const reverse = Object.entries(table)
+      .filter(([, targets]) => Array.isArray(targets) && targets.some((t) => sameName(t, name)))
+      .map(([from]) => from)
+    return [name, ...forward, ...reverse]
+  }
+
+  // Textual make/model check. Limitation (registered in every report): this only detects a model
+  // text that explicitly names ANOTHER known manufacturer ("Chevrolet Onix" for a Volkswagen). It
+  // never proves compatibility: `compatibilityProven` is always false.
+  function assessMakeModelCompatibility(model, acceptedNames) {
+    const base = {
+      contradiction: false,
+      conflictingMake: '',
+      method: 'leading_make_token',
+      compatibilityProven: false,
+      limitation: 'textual_check_only',
+    }
+    const text = normalize(model)
+    if (!text) return { ...base, method: 'none' }
+    const accepted = new Set(
+      (Array.isArray(acceptedNames) ? acceptedNames : [])
+        .flatMap((name) => verifiedMakeSpellings(name))
+        .map(compactName),
+    )
+    const conflicting = KNOWN_MAKE_NAMES.find(
+      (make) => (text === make || text.startsWith(make + ' ')) && !accepted.has(compactName(make)),
+    )
+    return conflicting ? { ...base, contradiction: true, conflictingMake: conflicting } : base
+  }
+
+  function modelContradictsMake(model, acceptedNames) {
+    return assessMakeModelCompatibility(model, acceptedNames).contradiction
+  }
+
+  function optionLabelText(option) {
+    return String(option?.innerText || option?.textContent || '').trim()
+  }
+
+  function dropdownHostFor(trigger) {
+    if (!trigger) return null
+    const ids = String(
+      trigger.getAttribute?.('aria-controls') || trigger.getAttribute?.('aria-owns') || '',
+    )
+      .split(/\s+/)
+      .filter(Boolean)
+    const controlled = ids
+      .map((id) => document.getElementById(id))
+      .filter((el) => el && visible(el))
+    if (controlled.length) return controlled[0]
+    if (trigger.getAttribute?.('aria-expanded') === 'false') return null
+    const lists = [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(visible)
+    return lists.length ? lists[lists.length - 1] : null
+  }
+
+  function dropdownScroller(host) {
+    if (!host) return null
+    return (
+      [host, ...(host.querySelectorAll?.('div') || [])]
+        .filter((element) => element.scrollHeight > element.clientHeight + 8)
+        .sort((a, b) => b.scrollHeight - b.clientHeight - (a.scrollHeight - a.clientHeight))[0] ||
+      null
+    )
+  }
+
+  function dropdownOptions(host) {
+    return dedupeTopLevelOptions(host, '[role="option"],[role="menuitemradio"],[role="menuitem"]')
+  }
+
+  // Committed value of a dropdown, read from the control itself (never from list options).
+  function committedDropdownState(labels, selector, candidates) {
+    const control = findField(labels, selector)
+    if (!control) return { found: false, ok: false, expanded: false, observed: '', candidate: null }
+    const obs = observeControl(control, labels)
+    const observed = obs.observedValues.map((value) => String(value).trim()).filter(Boolean)
+    const candidate = obs.validity.valid
+      ? candidates.find((item) => observed.some((value) => sameName(value, item.name))) || null
+      : null
+    return {
+      found: true,
+      ok: Boolean(candidate),
+      expanded: obs.expanded,
+      falsePositiveCode: obs.falsePositiveCode,
+      controlKind: obs.identity.controlKind,
+      // Observed values are label-stripped and normalized; when one equals a candidate, report
+      // the candidate's catalog spelling so the diagnostic reads like the form.
+      observed: candidate ? candidate.name : observed[0] || '',
+      candidate,
+    }
+  }
+
+  // Explicit identity attributes an option may carry. Identical visible labels are treated as
+  // the same option ONLY when every duplicate carries the same non-empty value for one of them
+  // (e.g. two <option value="chery">). The real Marketplace list exposes only id / role /
+  // aria-selected, so its duplicates can never be proven equivalent.
+  const OPTION_IDENTITY_ATTRIBUTES = [
+    'value',
+    'data-value',
+    'data-key',
+    'data-id',
+    'data-option-value',
+  ]
+  function optionIdentityTokens(option) {
+    const tokens = {}
+    for (const attribute of OPTION_IDENTITY_ATTRIBUTES) {
+      const raw = option?.getAttribute?.(attribute)
+      const value = raw === null || raw === undefined ? '' : String(raw).trim()
+      if (value) tokens[attribute] = value
+    }
+    return tokens
+  }
+  // `tokenList` is a list of token objects, one per duplicate. Duplicates are proven equivalent
+  // ONLY when at least one explicit identity attribute is present and identical across ALL
+  // duplicates AND no explicit identity attribute conflicts or is asymmetrically missing.
+  function duplicatesProvenEquivalent(tokenList) {
+    if (tokenList.length < 2) return true
+    const hasConflict = OPTION_IDENTITY_ATTRIBUTES.some((attribute) => {
+      const values = tokenList.map((tokens) => tokens[attribute]).filter(Boolean)
+      return values.length > 0 && (values.length !== tokenList.length || new Set(values).size > 1)
+    })
+    if (hasConflict) return false
+    return OPTION_IDENTITY_ATTRIBUTES.some(
+      (attribute) =>
+        tokenList.every((tokens) => Boolean(tokens[attribute])) &&
+        new Set(tokenList.map((tokens) => tokens[attribute])).size === 1,
+    )
+  }
+  // Position metrics of a row inside the scrolled list (survives recreated virtual rows).
+  function optionRowMetrics(option, scroller) {
+    const id = String(option?.getAttribute?.('id') || option?.id || '').trim()
+    const rect = option?.getBoundingClientRect?.()
+    if (!rect || !(rect.height > 0)) return { id, pos: null, height: 0 }
+    const base = scroller?.getBoundingClientRect?.()?.top || 0
+    return { id, pos: rect.top - base + (scroller?.scrollTop || 0), height: rect.height }
+  }
+
+  async function selectExactDropdownOption(labels, candidates, options = {}) {
+    const started = Date.now()
+    const selector = options.selector || ALL_FIELD_CONTROLS
+    const result = {
+      ok: false,
+      code: 0,
+      optionCount: 0,
+      scrollCount: 0,
+      equivalenceKind: 0,
+      listOpen: false,
+      controlKind: '',
+      chosenName: '',
+      observed: '',
+      approximateCount: 0,
+      duplicateCount: 0,
+      durationMs: 0,
+    }
+    // The committed value must be the exact option that was intended, with the list closed.
+    const committedClosedIs = (candidate) => {
+      const state = committedDropdownState(labels, selector, candidates)
+      return Boolean(state.ok && !state.expanded && sameName(state.candidate.name, candidate.name))
+    }
+    const finish = (code, patch = {}, intendedCandidate = null) => {
+      const state = committedDropdownState(labels, selector, candidates)
+      let finalCode = code
+      if (
+        finalCode === SELECTION_CODES.confirmed &&
+        (!state.ok ||
+          state.expanded ||
+          (intendedCandidate && !sameName(state.candidate.name, intendedCandidate.name)))
+      ) {
+        finalCode = state.expanded ? SELECTION_CODES.still_expanded : SELECTION_CODES.not_committed
+      }
+      Object.assign(result, patch, {
+        code: finalCode,
+        ok: finalCode === SELECTION_CODES.confirmed,
+        listOpen: Boolean(state.expanded),
+        observed: state.observed,
+        controlKind: state.controlKind || result.controlKind,
+        durationMs: Date.now() - started,
+      })
+      if (result.ok && state.candidate) {
+        result.chosenName = state.candidate.name
+        result.equivalenceKind = state.candidate.kind
+      }
+      return result
+    }
+    if (!candidates.length) return finish(SELECTION_CODES.option_unavailable)
+    const trigger = await waitField(labels, selector, undefined, 12)
+    if (!trigger) {
+      lastFieldNotFound = true
+      return finish(SELECTION_CODES.control_not_found)
+    }
+    if (controlDisabled(trigger)) return finish(SELECTION_CODES.disabled)
+    const already = committedDropdownState(labels, selector, candidates)
+    if (already.ok && !already.expanded) {
+      // An equivalent already showing is still subject to the identity check.
+      if (
+        already.candidate.kind > 0 &&
+        options.identityCheck &&
+        !options.identityCheck(already.candidate)
+      )
+        return finish(SELECTION_CODES.identity_conflict)
+      return finish(SELECTION_CODES.confirmed, {}, already.candidate)
+    }
+
+    const isNativeSelect =
+      (typeof HTMLSelectElement === 'function' && trigger instanceof HTMLSelectElement) ||
+      trigger.tagName === 'SELECT'
+    if (isNativeSelect) {
+      const nativeOptions = trigger.options
+        ? [...trigger.options]
+        : [...(trigger.querySelectorAll?.('option') || [])]
+      result.optionCount = nativeOptions.length
+      const nativeHits = candidates
+        .map((candidate) => ({
+          candidate,
+          matches: nativeOptions.filter(
+            (item) => !item.disabled && sameName(item.textContent, candidate.name),
+          ),
+        }))
+        .filter((hit) => hit.matches.length)
+      // The exact registered name wins; equivalents are considered only when it is absent, and
+      // two different equivalents present at once cannot be told apart.
+      const exactHit = nativeHits.find((hit) => hit.candidate.kind === 0)
+      const pool = exactHit ? [exactHit] : nativeHits
+      if (!pool.length) return finish(SELECTION_CODES.option_unavailable)
+      if (pool.length > 1) return finish(SELECTION_CODES.ambiguous, { duplicateCount: pool.length })
+      const { candidate, matches } = pool[0]
+      // Identical labels are ambiguous unless every duplicate carries the same explicit identity.
+      if (matches.length > 1 && !duplicatesProvenEquivalent(matches.map(optionIdentityTokens)))
+        return finish(SELECTION_CODES.ambiguous, { duplicateCount: matches.length })
+      if (candidate.kind > 0 && options.identityCheck && !options.identityCheck(candidate))
+        return finish(SELECTION_CODES.identity_conflict)
+      result.duplicateCount = matches.length > 1 ? matches.length : 0
+      const chosen = matches[0]
+      trigger.value = chosen.getAttribute?.('value') ?? chosen.value
+      if (Array.isArray(trigger.selectedOptions)) trigger.selectedOptions = [chosen]
+      trigger.dispatchEvent(new Event('input', { bubbles: true }))
+      trigger.dispatchEvent(new Event('change', { bubbles: true }))
+      trigger.dispatchEvent(new Event('blur', { bubbles: true }))
+      const confirmed = await waitForDom(() => committedClosedIs(candidate), 1500)
+      return finish(
+        confirmed ? SELECTION_CODES.confirmed : SELECTION_CODES.not_committed,
+        {},
+        candidate,
+      )
+    }
+
+    const isEditableInput =
+      ((typeof HTMLInputElement === 'function' && trigger instanceof HTMLInputElement) ||
+        trigger.tagName === 'INPUT') &&
+      !trigger.readOnly
+    trigger.scrollIntoView?.({ block: 'center', behavior: 'auto' })
+    const announcesList = (control) =>
+      control.getAttribute?.('role') === 'combobox' ||
+      Boolean(control.getAttribute?.('aria-autocomplete')) ||
+      control.getAttribute?.('aria-haspopup') === 'listbox' ||
+      Boolean(control.getAttribute?.('aria-controls') || control.getAttribute?.('aria-owns'))
+    const previousLists = [...document.querySelectorAll('[role="listbox"],[role="menu"]')].filter(
+      visible,
+    )
+    const currentTrigger = () => findField(labels, selector) || trigger
+    if (isEditableInput) setNative(trigger, candidates[0].name, { blurAfter: false })
+    else firePointerClick(trigger)
+    const freeText = isEditableInput && !announcesList(trigger)
+    const host = await waitForDom(
+      () => {
+        const control = currentTrigger()
+        const found = freeText
+          ? [...document.querySelectorAll('[role="listbox"],[role="menu"]')].find(
+              (el) => visible(el) && !previousLists.includes(el),
+            )
+          : dropdownHostFor(control)
+        return found && !listboxIsBusy(found) ? found : null
+      },
+      freeText ? 900 : 2500,
+    )
+    if (!host) {
+      if (!freeText) return finish(SELECTION_CODES.list_not_opened)
+      // Plain text manufacturer field: the registered name itself is typed (equivalents only
+      // apply to names offered by the form) and confirmed from the control's final value.
+      const control = currentTrigger()
+      control.blur?.()
+      const confirmed = await waitForDom(() => committedClosedIs(candidates[0]), 1500)
+      return finish(
+        confirmed ? SELECTION_CODES.confirmed : SELECTION_CODES.not_committed,
+        {},
+        candidates[0],
+      )
+    }
+
+    const seen = new Set()
+    const approximate = new Set()
+    const closeList = async () => {
+      const control = currentTrigger()
+      if (typeof KeyboardEvent === 'function')
+        control.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }),
+        )
+      await waitForDom(() => currentTrigger().getAttribute?.('aria-expanded') !== 'true', 800)
+    }
+    // Click the option that exactly matches `candidate` and confirm the committed value.
+    const commit = async (option, candidate) => {
+      if (candidate.kind > 0 && options.identityCheck && !options.identityCheck(candidate)) {
+        await closeList()
+        return SELECTION_CODES.identity_conflict
+      }
+      const target = optionClickTarget(option)
+      target.scrollIntoView?.({ block: 'nearest', behavior: 'auto' })
+      firePointerClick(target)
+      const confirmed = await waitForDom(() => committedClosedIs(candidate), 2500)
+      if (confirmed) return SELECTION_CODES.confirmed
+      // The list can stay open when the click landed on a wrapper: one keyboard commit on the
+      // same exact option, then judge only the control's final state. The option is chosen only
+      // when exactly one currently listed option carries the intended label (or every duplicate
+      // is proven to be the same option); a first-match guess among duplicates is never made.
+      const freshMatches = dropdownOptions(dropdownHostFor(currentTrigger())).filter(
+        (item) =>
+          item.getAttribute?.('aria-disabled') !== 'true' &&
+          sameName(optionLabelText(item), candidate.name),
+      )
+      if (
+        freshMatches.length > 1 &&
+        !duplicatesProvenEquivalent(freshMatches.map(optionIdentityTokens))
+      ) {
+        result.duplicateCount = Math.max(result.duplicateCount, freshMatches.length)
+        await closeList()
+        return SELECTION_CODES.ambiguous
+      }
+      const fresh = freshMatches.length >= 1 ? freshMatches[0] : null
+      if (fresh && typeof KeyboardEvent === 'function') {
+        const inner = optionClickTarget(fresh)
+        inner.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+        inner.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
+        if (await waitForDom(() => committedClosedIs(candidate), 1500))
+          return SELECTION_CODES.confirmed
+      }
+      const state = committedDropdownState(labels, selector, candidates)
+      if (state.expanded) await closeList()
+      return state.expanded ? SELECTION_CODES.still_expanded : SELECTION_CODES.not_committed
+    }
+    const resetScroll = () => {
+      const scroller = dropdownScroller(dropdownHostFor(currentTrigger()))
+      if (scroller && scroller.scrollTop > 0) {
+        scroller.scrollTop = 0
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
+      }
+    }
+    // Scan the whole (possibly long, virtualized or progressively loaded) list. Options are
+    // re-queried every window, so recreated or reordered elements are never clicked stale.
+    // `collect` walks the entire list WITHOUT stopping at the first match and reports how many
+    // distinct rows carry a wanted label (so duplicates are never resolved by `find()` luck).
+    const scan = async (wanted, { collect = false } = {}) => {
+      resetScroll()
+      let stalled = 0
+      const scanSeen = new Set()
+      const rows = []
+      let maxSnapshot = 0
+      const rowReport = () => ({
+        exhausted: true,
+        rowCount: Math.max(rows.length, maxSnapshot),
+        tokens: rows.map((entry) => entry.tokens),
+      })
+      for (let windowIndex = 0; windowIndex < 120; windowIndex++) {
+        if (Date.now() - started > 25000) return { timedOut: true }
+        const host = dropdownHostFor(currentTrigger())
+        if (!host) return { closed: true }
+        if (listboxIsBusy(host)) {
+          await waitForDom(() => !listboxIsBusy(dropdownHostFor(currentTrigger())), 1500)
+          continue
+        }
+        const visibleOptions = dropdownOptions(host).filter(
+          (item) => item.getAttribute?.('aria-disabled') !== 'true',
+        )
+        const scroller = dropdownScroller(host)
+        const beforeScan = scanSeen.size
+        for (const item of visibleOptions) {
+          const text = optionLabelText(item)
+          if (!text) continue
+          const compact = compactName(text)
+          seen.add(compact)
+          scanSeen.add(compact)
+          if (fuzzyMatch(text, candidates[0].name)) approximate.add(compact)
+        }
+        if (collect) {
+          const hits = visibleOptions.filter((item) =>
+            wanted.some((candidate) => sameName(optionLabelText(item), candidate.name)),
+          )
+          maxSnapshot = Math.max(maxSnapshot, hits.length)
+          const matchedInWindow = new Set()
+          for (const item of hits) {
+            const metrics = optionRowMetrics(item, scroller)
+            const existing = rows.find((entry) => {
+              if (matchedInWindow.has(entry)) return false
+              if (entry.id && metrics.id) return entry.id === metrics.id
+              if (entry.pos !== null && metrics.pos !== null) {
+                const tol = Math.max(entry.height, metrics.height) * 0.9
+                return Math.abs(entry.pos - metrics.pos) < tol
+              }
+              return false
+            })
+            if (existing) {
+              matchedInWindow.add(existing)
+            } else {
+              const entry = { ...metrics, tokens: optionIdentityTokens(item) }
+              rows.push(entry)
+              matchedInWindow.add(entry)
+            }
+          }
+        } else {
+          for (const candidate of wanted) {
+            const matches = visibleOptions.filter((item) =>
+              sameName(optionLabelText(item), candidate.name),
+            )
+            if (!matches.length) continue
+            if (
+              matches.length > 1 &&
+              !duplicatesProvenEquivalent(matches.map(optionIdentityTokens))
+            ) {
+              return { ambiguous: true, duplicateCount: matches.length, candidate }
+            }
+            return { option: matches[0], candidate }
+          }
+        }
+        const previousTop = scroller ? scroller.scrollTop : 0
+        if (scroller) {
+          scroller.scrollTop = Math.min(
+            scroller.scrollHeight,
+            scroller.scrollTop + Math.max(120, scroller.clientHeight * 0.75),
+          )
+          scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
+          result.scrollCount++
+        }
+        const moved = Boolean(scroller && scroller.scrollTop !== previousTop)
+        // Wait for virtualized rows or lazily loaded options to render, bounded.
+        await waitForDom(() => {
+          const next = dropdownOptions(dropdownHostFor(currentTrigger()) || host)
+          return next.some((item) => !scanSeen.has(compactName(optionLabelText(item))))
+        }, 450)
+        if (!moved && scanSeen.size === beforeScan) {
+          stalled++
+          if (stalled >= 2) return collect ? rowReport() : { exhausted: true }
+        } else stalled = 0
+      }
+      return collect ? rowReport() : { exhausted: true }
+    }
+    // Resolve one wanted candidate to a single, unambiguous option and commit it. Several rows
+    // with the same label are refused unless they are proven to be the same option.
+    const resolveAndCommit = async (wanted) => {
+      const census = await scan(wanted, { collect: true })
+      result.optionCount = Math.max(result.optionCount, seen.size)
+      if (census.timedOut || census.closed) return { census }
+      if (!census.rowCount) return { census }
+      if (census.rowCount > 1 && !duplicatesProvenEquivalent(census.tokens)) {
+        result.duplicateCount = census.rowCount
+        await closeList()
+        return { census, code: SELECTION_CODES.ambiguous }
+      }
+      result.duplicateCount = census.rowCount > 1 ? census.rowCount : 0
+      const located = await scan(wanted)
+      if (located.ambiguous) {
+        result.duplicateCount = Math.max(result.duplicateCount, located.duplicateCount || 0)
+        await closeList()
+        return { census, code: SELECTION_CODES.ambiguous }
+      }
+      if (!located.option) {
+        await closeList()
+        return { census, code: SELECTION_CODES.not_committed }
+      }
+      return {
+        census,
+        candidate: located.candidate,
+        code: await commit(located.option, located.candidate),
+      }
+    }
+
+    // Pass 1: exact registered name anywhere in the list; equivalents only noted.
+    const exact = candidates.filter((item) => item.kind === 0)
+    const equivalents = candidates.filter((item) => item.kind > 0)
+    const first = await resolveAndCommit(exact)
+    const outcome = { optionCount: seen.size, approximateCount: approximate.size }
+    if (first.code)
+      return finish(first.code, { ...outcome, optionCount: seen.size }, first.candidate || null)
+    if (first.census.timedOut || first.census.closed) {
+      if (first.census.timedOut) await closeList()
+      return finish(
+        first.census.closed ? SELECTION_CODES.list_not_opened : SELECTION_CODES.option_unavailable,
+        outcome,
+      )
+    }
+    // Pass 2: a legitimate equivalent that is present in the catalog actually offered. Two
+    // different equivalents present at once cannot be told apart, so that is ambiguous.
+    const presentEquivalents = equivalents.filter((item) => seen.has(compactName(item.name)))
+    if (presentEquivalents.length > 1) {
+      result.duplicateCount = presentEquivalents.length
+      await closeList()
+      return finish(SELECTION_CODES.ambiguous, {
+        optionCount: seen.size,
+        approximateCount: approximate.size,
+      })
+    }
+    if (presentEquivalents.length === 1) {
+      const second = await resolveAndCommit(presentEquivalents)
+      if (second.code)
+        return finish(
+          second.code,
+          { optionCount: seen.size, approximateCount: approximate.size },
+          second.candidate || null,
+        )
+    }
+    await closeList()
+    return finish(
+      approximate.size > 1 ? SELECTION_CODES.ambiguous : SELECTION_CODES.option_unavailable,
+      { optionCount: seen.size, approximateCount: approximate.size },
+    )
+  }
+
   async function selectCustom(
     labels,
     value,
@@ -1443,7 +2075,6 @@
     londrina: 'pr',
     maringa: 'pr',
     'morro da fumaca': 'sc',
-    'nova veneza': 'sc',
     orleans: 'sc',
     palhoca: 'sc',
     'porto alegre': 'rs',
@@ -1462,6 +2093,8 @@
     'cascavel',
     'cruzeiro',
     'itabaiana',
+    'nova veneza',
+    'palmas',
     'palmeira',
     'santa cruz',
     'santa maria',
@@ -1479,8 +2112,40 @@
     (a, b) => b[1].length - a[1].length,
   )
 
+  // Official IBGE municipality catalog (extension/geo-catalog.js): normalized name -> UFs.
+  let officialGeoCatalogRef = undefined
+  let officialGeoIndexCache = null
+  function officialGeoIndex() {
+    const catalog = typeof globalThis !== 'undefined' ? globalThis.AUTOFLOW_GEO_CATALOG : null
+    if (catalog === officialGeoCatalogRef) return officialGeoIndexCache
+    officialGeoCatalogRef = catalog
+    if (!catalog?.byState || typeof catalog.byState !== 'object') {
+      officialGeoIndexCache = null
+      return null
+    }
+    const index = new Map()
+    for (const [uf, names] of Object.entries(catalog.byState)) {
+      for (const name of String(names || '').split('|')) {
+        if (!name) continue
+        if (!index.has(name)) index.set(name, new Set())
+        index.get(name).add(uf)
+      }
+    }
+    officialGeoIndexCache = index.size > 5000 ? index : null
+    return officialGeoIndexCache
+  }
+
+  // null = no official catalog loaded; otherwise the set of UFs where the municipality exists.
+  function officialCityStates(normalizedCity) {
+    const index = officialGeoIndex()
+    if (!index) return null
+    return index.get(normalizedCity) || new Set()
+  }
+
   function knownUniqueBrazilCityState(normalizedCity) {
     if (!normalizedCity) return ''
+    const official = officialCityStates(normalizedCity)
+    if (official) return official.size === 1 ? [...official][0] : ''
     const configured =
       typeof globalThis !== 'undefined'
         ? globalThis.AUTOFLOW_SELECTOR_CONFIG?.locationGeo?.knownUniqueBrazilCities
@@ -1494,6 +2159,8 @@
 
   function isAmbiguousBrazilCity(normalizedCity) {
     if (!normalizedCity) return false
+    const official = officialCityStates(normalizedCity)
+    if (official) return official.size > 1
     const configured =
       typeof globalThis !== 'undefined'
         ? globalThis.AUTOFLOW_SELECTOR_CONFIG?.locationGeo?.ambiguousBrazilCities
@@ -1690,7 +2357,13 @@
     })
   }
 
-  function classifyLocationSuggestion(item, target, context = {}) {
+  // Geographic proof for a city suggestion is derived ONLY from what Facebook shows in the option
+  // itself plus the official IBGE catalog (extension/geo-catalog.js). The text this extension
+  // typed (a query that carries the UF) and the input's previous value are never proof of what
+  // Facebook selected, so a city shown without UF is accepted solely when the official catalog
+  // knows the municipality in exactly one UF and it is the registered one. When the catalog is
+  // absent or does not recognise the municipality the result is a conservative rejection.
+  function classifyLocationSuggestion(item, target) {
     if (!item || !target) {
       return {
         kind: 'other',
@@ -1765,7 +2438,19 @@
         rejectReason: 'wrong_state',
       }
     }
+    const officialStates = officialCityStates(target.city)
     if (explicitMatches) {
+      // Positive evidence also requires the official catalog (when present) to recognise this
+      // municipality in the registered UF; an unknown or wrong-UF city is rejected conservatively.
+      if (officialStates && !officialStates.has(target.code)) {
+        return {
+          kind: 'city',
+          observedState: target.code,
+          matchesTarget: false,
+          geoKind: 0,
+          rejectReason: officialStates.size === 0 ? 'city_not_in_catalog' : 'city_not_in_state',
+        }
+      }
       return {
         kind: 'city',
         observedState: target.code,
@@ -1794,40 +2479,34 @@
         rejectReason: 'wrong_state_inferred',
       }
     }
-    const ambiguousName = isAmbiguousBrazilCity(target.city)
-    if (context.queryCarriesState === true) {
-      return {
-        kind: 'city',
-        observedState: '',
-        matchesTarget: true,
-        geoKind: 2, // state_query_city
-        rejectReason: '',
-      }
-    }
-    if (uniqueUf === target.code && !ambiguousName) {
-      return {
-        kind: 'city',
-        observedState: '',
-        matchesTarget: true,
-        geoKind: 3, // unique_city_uf
-        rejectReason: '',
-      }
-    }
-    if (context.hasContextualGeoProof === true && !ambiguousName) {
-      return {
-        kind: 'city',
-        observedState: '',
-        matchesTarget: true,
-        geoKind: 4, // context_corroborated
-        rejectReason: '',
-      }
-    }
-    return {
+    const reject = (rejectReason) => ({
       kind: 'city',
       observedState: '',
       matchesTarget: false,
       geoKind: 0,
-      rejectReason: ambiguousName ? 'ambiguous_city_without_uf' : 'unverified_uf',
+      rejectReason,
+    })
+    // No official catalog loaded: nothing verifiable exists for a UF-less city. Homonyms known
+    // from the static fallback lists keep their dedicated reason; everything else is simply
+    // unverifiable. Never accepted.
+    if (!officialStates)
+      return reject(
+        isAmbiguousBrazilCity(target.city)
+          ? 'ambiguous_city_without_uf'
+          : 'geo_catalog_unavailable',
+      )
+    // The catalog does not recognise this municipality at all.
+    if (officialStates.size === 0) return reject('city_not_in_catalog')
+    // Homonyms (e.g. Nova Veneza SC/GO, Palmas TO/PR) always need the UF in the selected option
+    // itself; a UF typed in the query is not proof of what Facebook selected.
+    if (officialStates.size > 1) return reject('ambiguous_city_without_uf')
+    if (!officialStates.has(target.code)) return reject('city_not_in_state')
+    return {
+      kind: 'city',
+      observedState: target.code,
+      matchesTarget: true,
+      geoKind: 3, // unique_city_uf (official catalog)
+      rejectReason: '',
     }
   }
 
@@ -1841,7 +2520,7 @@
     )
   }
 
-  function evaluateLocationSuggestions(list, target, context = {}) {
+  function evaluateLocationSuggestions(list, target) {
     if (!list) {
       return {
         listFound: false,
@@ -1871,7 +2550,7 @@
     const rawItems = extractDistinctLocationSuggestions(list)
     const classified = rawItems.map((item) => ({
       ...item,
-      classification: classifyLocationSuggestion(item, target, context),
+      classification: classifyLocationSuggestion(item, target),
     }))
     const cityOptionCount = classified.filter(
       (entry) => entry.classification.kind === 'city',
@@ -1892,10 +2571,18 @@
     let rejectReason = ''
     if (ambiguous) rejectReason = 'ambiguous_options'
     else if (!matched.length) {
-      if (classified.some((e) => e.classification.rejectReason === 'ambiguous_city_without_uf'))
-        rejectReason = 'ambiguous_city_without_uf'
-      else if (classified.some((e) => e.classification.rejectReason === 'unverified_uf'))
-        rejectReason = 'unverified_uf'
+      const geoReasonOrder = [
+        'ambiguous_city_without_uf',
+        'geo_catalog_unavailable',
+        'city_not_in_catalog',
+        'city_not_in_state',
+        'wrong_state_inferred',
+        'unverified_uf',
+      ]
+      const geoReject = geoReasonOrder.find((reason) =>
+        classified.some((e) => e.classification.rejectReason === reason),
+      )
+      if (geoReject) rejectReason = geoReject
       else if (addressOptionCount > 0 && cityOptionCount === 0)
         rejectReason = 'address_only_options'
       else rejectReason = 'no_matching_option'
@@ -1913,8 +2600,24 @@
     }
   }
 
+  // Stale or contradictory bound metadata (e.g. an old aria-valuetext/data-value left by a
+  // previous selection, or one naming another UF/city) invalidates any location evidence.
+  function locationMetadataContradicts(input, target) {
+    if (!input || !target) return false
+    const values = [input.getAttribute?.('aria-valuetext'), input.getAttribute?.('data-value')]
+      .map((value) => String(value ?? '').trim())
+      .filter((value) => /[a-z]/i.test(value))
+    return values.some((value) => {
+      const state = extractBrazilStateFromText(value)
+      if (state && state !== target.code) return true
+      const cityPart = cleanLocationText(value.split(/[,–—/]|\s-\s/)[0] || value)
+      return Boolean(cityPart) && cityPart !== target.city && !locationMatches(value, target)
+    })
+  }
+
   function locationInputMatches(input, target) {
     if (!input || !target) return false
+    if (locationMetadataContradicts(input, target)) return false
     if (locationMatches(input.value, target)) return true
     const rawValue = normalize(input.value)
     if (!rawValue || !(rawValue === target.city || rawValue.startsWith(target.city + ' ')))
@@ -1946,6 +2649,7 @@
   // 3 = pre-populated full city+state preserved without retyping
   function locationDisplayedMatchMode(input, target, selection) {
     if (!input || !target) return 0
+    if (locationMetadataContradicts(input, target)) return 0
     const proofValid = locationProofValid(input, target, selection)
     if (locationInputMatches(input, target)) {
       return proofValid && selection.source === 'prepopulated_full' ? 3 : 1
@@ -2352,6 +3056,8 @@
       !initialNative.invalid &&
       input.getAttribute?.('aria-expanded') !== 'true' &&
       !locationList(input, previous) &&
+      // The visible value itself must carry city + UF: bound attributes alone may be stale.
+      locationMatches(input.value, target) &&
       locationInputMatches(input, target)
     ) {
       const prepopProof = {
@@ -2373,7 +3079,6 @@
       })
       return true
     }
-    const hasContextualGeoProof = Boolean(locationInputMatches(input, target))
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
     if (!setter) {
       recordFailure(2, 'no_setter')
@@ -2405,9 +3110,6 @@
       (normalize(input.value) === normalize(target.query)
         ? target.query + ', ' + target.code.toUpperCase()
         : target.query)
-    const queryCarriesState = Boolean(
-      extractBrazilStateFromText(queryText) === target.code || locationMatches(queryText, target),
-    )
     if (typeCharByChar) {
       let typed = ''
       for (const ch of queryText) {
@@ -2465,11 +3167,10 @@
     let sawBusy = false
     let sawAmbiguous = false
     let lastEval = null
-    const evalContext = { queryCarriesState, hasContextualGeoProof }
     const evaluateCurrent = () => {
       const current = findLocationInput(labels)
       const list = current && locationList(current, previous)
-      const evaluated = evaluateLocationSuggestions(list, target, evalContext)
+      const evaluated = evaluateLocationSuggestions(list, target)
       if (evaluated.listFound) sawListbox = true
       if (evaluated.listBusy) sawBusy = true
       if (evaluated.ambiguous) sawAmbiguous = true
@@ -2528,6 +3229,10 @@
         failReason = 'address_only_options'
       } else if (
         lastEval?.rejectReason === 'ambiguous_city_without_uf' ||
+        lastEval?.rejectReason === 'geo_catalog_unavailable' ||
+        lastEval?.rejectReason === 'city_not_in_catalog' ||
+        lastEval?.rejectReason === 'city_not_in_state' ||
+        lastEval?.rejectReason === 'wrong_state_inferred' ||
         lastEval?.rejectReason === 'unverified_uf'
       ) {
         failCode = 10
@@ -3336,10 +4041,15 @@
         confirmationKind: 0,
       }
     }
+    // The listing audience step only exists inside the Marketplace create flow. A generic
+    // Facebook Groups page (e.g. /groups/feed), an external redirect or the isolated word
+    // "Grupos" is never evidence that the vehicle form advanced.
+    const isListingCreatePath = /^\/marketplace\/create(?:\/|$)/.test(pathname)
     if (
-      (groupsHeading &&
+      isListingCreatePath &&
+      ((groupsHeading &&
         (publishBtn.stateCode > 0 || hasGroupControls || advanceBtn.stateCode === 0)) ||
-      (publishBtn.stateCode === 2 && advanceBtn.stateCode === 0)
+        (publishBtn.stateCode === 2 && advanceBtn.stateCode === 0))
     ) {
       return {
         stage: 'groups',
@@ -3424,12 +4134,39 @@
       return true
     }
     recordAdvanceButton()
+    const preflight = typeof options?.preflight === 'function' ? options.preflight : null
     for (let attempt = 0; attempt < 3; attempt++) {
       if (isChallenge()) return false
-      let button = await waitForDom(findNext, attempt === 0 ? 8000 : 5000)
+      // A disabled "Avançar" with a required field still unconfirmed is never clicked nor
+      // waited on: focus on that field, repair it only if a retry can change the outcome.
+      if (preflight) {
+        let pre = preflight()
+        if (!pre.ready) {
+          if (!pre.retryable || !repair) {
+            recordAdvanceButton()
+            return false
+          }
+          if ((await repair(attempt)) === false) return false
+          pre = preflight()
+          if (!pre.ready) {
+            recordAdvanceButton()
+            if (!pre.retryable) return false
+            continue
+          }
+        }
+      }
+      const buttonState =
+        typeof inspectActionButton === 'function'
+          ? inspectActionButton(names, true).stateCode ||
+            inspectActionButton(names, false).stateCode
+          : 0
+      let button = await waitForDom(
+        findNext,
+        buttonState === 1 && preflight ? 2500 : attempt === 0 ? 8000 : 5000,
+      )
       if (!button && repair) {
         if ((await repair(attempt)) === false) return false
-        button = await waitForDom(findNext, 6000)
+        button = await waitForDom(findNext, preflight ? 2500 : 6000)
       }
       if (!button) {
         recordAdvanceButton()
@@ -3893,6 +4630,16 @@
   }
 
   async function publishListing(beforeClick, checkPermission, jobId, documentId, options = {}) {
+    if (options?.validationOnly) {
+      // Defense in depth: draft validation must never reach the Publish click.
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        validationBlocked: true,
+        error: 'draft_validation_publish_blocked',
+      }
+    }
     const traceFn = typeof options?.trace === 'function' ? options.trace : () => {}
     const executionDocument = options?.executionDocument || location.pathname
     const dispatchKey = jobId ? 'job:' + jobId : documentId ? 'doc:' + documentId : ''
@@ -3974,7 +4721,7 @@
     return { clicked: true, confirmed: confirmationKind > 0, confirmationKind }
   }
 
-  async function step(label, run) {
+  async function step(label, run, options = {}) {
     let notFound = false
     for (let attempt = 0; attempt < 2; attempt++) {
       await randomDelay(attempt ? 420 : 260, attempt ? 760 : 560)
@@ -3985,6 +4732,9 @@
         console.warn(`AutoFlow: falha em ${label}`, error)
       }
       notFound = lastFieldNotFound
+      // A catalog/data mismatch (option absent, ambiguous, identity conflict) cannot be fixed
+      // by repeating the same interaction: do not spend another full list scan on it.
+      if (typeof options.isTerminal === 'function' && options.isTerminal()) break
     }
     return [label, false, notFound]
   }
@@ -4206,6 +4956,75 @@
         matched: info?.matched ? 1 : 0,
       })
 
+    // Manufacturer: registered value, legitimate form names and what the form really shows.
+    const makeCandidates = makeFormCandidates(vehicle.make)
+    let lastMakeModelCheck = assessMakeModelCompatibility(vehicle.model, [vehicle.make])
+    const makeIdentityCheck = (candidate) => {
+      const names = [vehicle.make, candidate.name]
+      lastMakeModelCheck = assessMakeModelCompatibility(vehicle.model, names)
+      return !modelContradictsMake(vehicle.model, names)
+    }
+    const terminalFields = new Set()
+    const confirmedEver = new Set()
+    const fieldTimings = {}
+    const selectionResults = {}
+    const recordSelection = (key, res) => {
+      selectionResults[key] = res
+      if (TERMINAL_SELECTION_CODES.has(res.code)) terminalFields.add(key)
+      else terminalFields.delete(key)
+      trace('field_selection_checked', {
+        fieldCode: FIELD_DIAGNOSTIC_CODES[key] || 0,
+        selectionCode: res.code,
+        matched: res.ok ? 1 : 0,
+        equivalenceKind: res.ok ? (res.equivalenceKind > 0 ? 2 : 1) : 0,
+        optionCount: Math.min(500, res.optionCount || 0),
+        approximateCount: Math.min(50, res.approximateCount || 0),
+        scrollCount: Math.min(200, res.scrollCount || 0),
+        listOpen: res.listOpen ? 1 : 0,
+        durationMs: Math.min(600000, res.durationMs || 0),
+      })
+    }
+    // Last manufacturer state read on the details form; the report is assembled after the page
+    // may already have moved to the next stage, where the control no longer exists.
+    let lastMakeState = null
+    const verifyMakeField = () => {
+      const state = committedDropdownState(makeLabels, ALL_FIELD_CONTROLS, makeCandidates)
+      if (!state.found) return { ok: false, notFound: true, falsePositiveCode: 0 }
+      lastMakeState = state
+      const ok = Boolean(state.ok && !state.expanded)
+      return { ok, notFound: false, falsePositiveCode: ok ? 0 : state.falsePositiveCode || 0 }
+    }
+
+    // Dependency chain enforced by the Marketplace form: Tipo de veículo -> Ano -> Fabricante
+    // -> Modelo. A dependent field is confirmed only while every upstream field is confirmed and
+    // unchanged since the dependent was confirmed; any upstream change invalidates it.
+    const FIELD_DEPENDENCIES = {
+      year: ['vehicleType'],
+      make: ['vehicleType', 'year'],
+      model: ['vehicleType', 'year', 'make'],
+    }
+    const upstreamSignature = (key) => {
+      if (key === 'make') {
+        const state = committedDropdownState(makeLabels, ALL_FIELD_CONTROLS, makeCandidates)
+        return state.expanded ? '' : compactName(state.observed)
+      }
+      const labels = key === 'vehicleType' ? vehicleTypeLabels : yearLabels
+      const control = findField(labels, transmissionSelector)
+      const obs = control ? observeControl(control, labels) : null
+      return obs && obs.validity.valid ? compactName(obs.observedValues[0]) : ''
+    }
+    const dependencySnapshots = new Map()
+    const invalidatedDependents = new Set()
+    const reportedDependencyEvents = new Set()
+    const snapshotDependencies = (key) => {
+      const upstream = FIELD_DEPENDENCIES[key]
+      if (!upstream) return
+      dependencySnapshots.set(
+        key,
+        Object.fromEntries(upstream.map((u) => [u, upstreamSignature(u)])),
+      )
+    }
+
     // Dependency order: Tipo de veículo -> async hydration -> Ano -> Fabricante -> Modelo ->
     // Quilometragem -> demais detalhes -> Localização (preenchida após estabilização dos campos
     // dependentes para evitar reset de re-renderização).
@@ -4240,12 +5059,15 @@
       {
         key: 'make',
         label: 'Fabricante',
-        run: () =>
-          selectOrFill(makeLabels, vehicle.make, {
-            skipIfMatched: true,
-            onDuplicate: traceDuplicateOption,
-          }),
-        verify: () => verifyStandardField(makeLabels, vehicle.make, ALL_FIELD_CONTROLS),
+        run: async () => {
+          const res = await selectExactDropdownOption(makeLabels, makeCandidates, {
+            selector: ALL_FIELD_CONTROLS,
+            identityCheck: makeIdentityCheck,
+          })
+          recordSelection('make', res)
+          return res.ok
+        },
+        verify: verifyMakeField,
         critical: true,
       },
       {
@@ -4380,9 +5202,25 @@
       : 0
     setExecutionStage(validationOnly ? 'validating' : 'filling_fields')
     const resultMap = new Map()
+    const stageStartedAt = Date.now()
+    const traceStage = (stageKind, since) =>
+      trace('stage_timing', { stageKind, durationMs: Math.min(3600000, Date.now() - since) })
+    const runFieldStep = async (field) => {
+      const fieldStarted = Date.now()
+      const res = await step(field.label, field.run, {
+        isTerminal: () => terminalFields.has(field.key),
+      })
+      fieldTimings[field.key] = (fieldTimings[field.key] || 0) + (Date.now() - fieldStarted)
+      if (res[1]) {
+        snapshotDependencies(field.key)
+        invalidatedDependents.delete(field.key)
+        confirmedEver.add(field.key)
+      }
+      return res
+    }
     for (const field of fieldSteps) {
       if (hasHumanChallenge()) break
-      const res = await step(field.label, field.run)
+      const res = await runFieldStep(field)
       resultMap.set(field.label, res)
       if (field.key === 'vehicleType' && res[1]) await waitForVehicleDetailsForm()
       else if (field.key === 'year' && res[1])
@@ -4394,12 +5232,60 @@
       count: [...resultMap.values()].filter((item) => item[1]).length,
       expected: fieldSteps.length,
     })
+    traceStage(1, stageStartedAt)
+
+    // Verification of one field including its upstream dependencies (see FIELD_DEPENDENCIES).
+    const checkField = (field, liveChecks) => {
+      const check = field.verify()
+      const upstream = FIELD_DEPENDENCIES[field.key]
+      if (!upstream) return check
+      const fieldCode = FIELD_DIAGNOSTIC_CODES[field.key] || 0
+      const unmet = upstream.find((key) => !liveChecks.get(key)?.ok)
+      if (unmet) {
+        const eventKey = `unmet:${field.key}:${unmet}`
+        if (check.ok && !reportedDependencyEvents.has(eventKey)) {
+          reportedDependencyEvents.add(eventKey)
+          trace('dependency_invalidated', {
+            fieldCode,
+            dependentFieldCode: FIELD_DIAGNOSTIC_CODES[unmet] || 0,
+            selectionCode: SELECTION_CODES.dependency_unmet,
+          })
+        }
+        return { ...check, ok: false, dependencyUnmet: unmet }
+      }
+      if (!check.ok) return check
+      const snapshot = dependencySnapshots.get(field.key)
+      if (!snapshot) {
+        snapshotDependencies(field.key)
+        return check
+      }
+      const changed = upstream.find((key) => snapshot[key] !== upstreamSignature(key))
+      if (changed) {
+        invalidatedDependents.add(field.key)
+        dependencySnapshots.delete(field.key)
+        const eventKey = `changed:${field.key}:${changed}`
+        if (!reportedDependencyEvents.has(eventKey)) {
+          reportedDependencyEvents.add(eventKey)
+          trace('dependency_invalidated', {
+            fieldCode,
+            dependentFieldCode: FIELD_DIAGNOSTIC_CODES[changed] || 0,
+            selectionCode: 0,
+          })
+        }
+        return { ...check, ok: false, dependencyChanged: changed }
+      }
+      return check
+    }
 
     const reportedFalsePositives = new Set()
+    let revalidationPasses = 0
     const revalidateAllFields = () => {
+      revalidationPasses++
+      const liveChecks = new Map()
       for (const field of fieldSteps) {
         if (!field.verify) continue
-        const check = field.verify()
+        const check = checkField(field, liveChecks)
+        liveChecks.set(field.key, check)
         resultMap.set(field.label, [field.label, check.ok, check.notFound])
         if (!check.ok && check.falsePositiveCode > 0) {
           const fieldCode = FIELD_DIAGNOSTIC_CODES[field.key] || 0
@@ -4436,19 +5322,28 @@
       formInvalidCount: formValidationIssues(),
     })
 
+    // A field is worth retrying only when it is not a terminal catalog/data mismatch.
+    // A field cannot be fixed by retrying when it, or a field it depends on, failed terminally
+    // (e.g. Modelo while the registered Fabricante is absent from the form's catalog).
+    const retryableField = (field) =>
+      !terminalFields.has(field.key) &&
+      !(FIELD_DEPENDENCIES[field.key] || []).some((key) => terminalFields.has(key))
+
     // Bounded automatic recovery in dependency order: when Tipo de veículo, Ano or Fabricante
     // changes, immediately re-hydrate and revalidate downstream dependent fields in the same pass.
+    const recoveryStartedAt = Date.now()
     for (let round = 1; round <= MAX_FIELD_RECOVERY_ROUNDS; round++) {
       if (hasHumanChallenge()) break
-      const hasMissingCritical = fieldSteps.some(
-        (field) => field.critical && !resultMap.get(field.label)?.[1],
+      const hasRetryableMissingCritical = fieldSteps.some(
+        (field) => field.critical && !resultMap.get(field.label)?.[1] && retryableField(field),
       )
-      if (!hasMissingCritical) break
+      if (!hasRetryableMissingCritical) break
       await sleep(550)
       let attemptedAny = false
       for (const field of fieldSteps) {
         if (hasHumanChallenge()) break
         if (!field.critical || resultMap.get(field.label)?.[1]) continue
+        if (!retryableField(field)) continue
         if (field.key === 'location') {
           if (
             locationAttempts < MAX_LOCATION_ATTEMPTS &&
@@ -4462,7 +5357,7 @@
           continue
         }
         attemptedAny = true
-        const retried = await step(field.label, field.run)
+        const retried = await runFieldStep(field)
         resultMap.set(field.label, retried)
         if (retried[1]) await handleDependentFieldCascade(field.key)
       }
@@ -4475,18 +5370,26 @@
         formInvalidCount: formValidationIssues(),
       })
     }
+    traceStage(2, recoveryStartedAt)
 
+    const photosStartedAt = Date.now()
     trace('photos_started', { expected: expectedImageCount })
     let imageCount = await uploadImages(vehicle.images, trace)
-    const initialPhotoState = inspectPhotoUploadState(expectedImageCount)
+    let lastVerifiedPhotoState = inspectPhotoUploadState(expectedImageCount)
+    let lastVerifiedLocationState = null
+    let lastFormInvalidCount = null
     resultMap.set('Fotos', [
       'Fotos',
-      expectedImageCount > 0 && imageCount === expectedImageCount && initialPhotoState.verified,
+      expectedImageCount > 0 &&
+        imageCount === expectedImageCount &&
+        lastVerifiedPhotoState.verified,
     ])
     // Revalidate live DOM after photo upload in case Facebook re-rendered controls.
     revalidateAllFields()
+    traceStage(3, photosStartedAt)
 
-    const repairFields = async (attempt) => {
+    let photosRetried = false
+    const repairFields = async () => {
       if (hasHumanChallenge()) return false
       if (!recheckLocation()) {
         if (
@@ -4529,7 +5432,8 @@
           }
           continue
         }
-        const retried = await step(field.label, field.run)
+        if (!retryableField(field)) continue
+        const retried = await runFieldStep(field)
         if (retried[1]) {
           resultMap.set(field.label, retried)
           await handleDependentFieldCascade(field.key)
@@ -4537,7 +5441,9 @@
       }
       revalidateAllFields()
       const currentPhotos = inspectPhotoUploadState(expectedImageCount)
-      if ((imageCount < expectedImageCount || !currentPhotos.verified) && attempt === 0) {
+      lastVerifiedPhotoState = currentPhotos
+      if ((imageCount < expectedImageCount || !currentPhotos.verified) && !photosRetried) {
+        photosRetried = true
         trace('photos_retry', {
           count: currentPhotos.acceptedPhotoCount ?? imageCount,
           expected: expectedImageCount,
@@ -4545,6 +5451,7 @@
         })
         imageCount = await uploadImages(vehicle.images, trace)
         const afterRetryPhotos = inspectPhotoUploadState(expectedImageCount)
+        lastVerifiedPhotoState = afterRetryPhotos
         resultMap.set('Fotos', [
           'Fotos',
           expectedImageCount > 0 && imageCount === expectedImageCount && afterRetryPhotos.verified,
@@ -4568,10 +5475,14 @@
         typeof inspectPhotoUploadState === 'function'
           ? inspectPhotoUploadState(expectedImageCount)
           : {
+              inputFound: false,
               selectedFileCount: 0,
               acceptedPhotoCount: imageCount,
+              expectedCount: expectedImageCount,
               verified: expectedImageCount > 0 && imageCount === expectedImageCount,
             }
+      lastVerifiedPhotoState = photoState
+      lastFormInvalidCount = typeof formValidationIssues === 'function' ? formValidationIssues() : 0
       const liveAccepted =
         photoState.acceptedPhotoCount !== null ? photoState.acceptedPhotoCount : imageCount
       // Strictly separate selected files in <input type="file"> from photos actually accepted by Facebook.
@@ -4610,6 +5521,7 @@
     }
     const verifyLocation = () => {
       const state = inspectCurrentLocation()
+      lastVerifiedLocationState = state
       resultMap.set('Localização', ['Localização', state.ok, !state.controlFound])
       trace('location_checked', {
         controlFound: state.controlFound,
@@ -4622,6 +5534,44 @@
         locationFailureCode: state.ok ? 0 : state.invalid ? 8 : lastLocationFailure.code || 0,
       })
       return state.ok
+    }
+    // Readiness before touching "Avançar": every critical field confirmed in the live DOM and
+    // every expected photo accepted. `retryable` says whether a repair pass can still change
+    // the outcome; a terminal field (e.g. manufacturer absent from the form) cannot.
+    const focusedDiagnoses = new Set()
+    const advancePreflight = () => {
+      const ready = verifyCriticalFieldsBeforeAdvance()
+      const missingCritical = fieldSteps.filter(
+        (field) => field.critical && !resultMap.get(field.label)?.[1],
+      )
+      const photosOk = Boolean(resultMap.get('Fotos')?.[1])
+      const locationRetryAvailable =
+        locationAttempts < MAX_LOCATION_ATTEMPTS &&
+        lastLocationFailure.code !== 6 &&
+        lastLocationFailure.code !== 3
+      const retryable =
+        missingCritical.some((field) =>
+          field.key === 'location' ? locationRetryAvailable : retryableField(field),
+        ) ||
+        (!photosOk && !photosRetried)
+      const focus = missingCritical[0]
+      if (focus) {
+        const res = selectionResults[focus.key]
+        const control = focus.verify ? focus.verify() : null
+        const diagnosisKey = `${focus.key}:${res?.code || 0}:${retryable ? 1 : 0}`
+        if (!focusedDiagnoses.has(diagnosisKey)) {
+          focusedDiagnoses.add(diagnosisKey)
+          trace('field_focus_diagnosis', {
+            fieldCode: FIELD_DIAGNOSTIC_CODES[focus.key] || 0,
+            selectionCode: res?.code || 0,
+            falsePositiveCode: Math.min(6, control?.falsePositiveCode || 0),
+            optionCount: Math.min(500, res?.optionCount || 0),
+            listOpen: res?.listOpen ? 1 : 0,
+            retryable: retryable ? 1 : 0,
+          })
+        }
+      }
+      return { ready, retryable }
     }
     if (
       !recheckLocation() &&
@@ -4667,6 +5617,7 @@
         })
       }
       if (typeof setExecutionStage === 'function') setExecutionStage('advancing_stage')
+      const advanceStartedAt = Date.now()
       advanced =
         locationReady &&
         (await advanceToGroups(
@@ -4681,8 +5632,12 @@
               return false
             return true
           },
-          { trace },
+          {
+            trace,
+            preflight: typeof advancePreflight === 'function' ? advancePreflight : undefined,
+          },
         ))
+      if (typeof traceStage === 'function') traceStage(4, advanceStartedAt)
       // Navigation may have been skipped or no Next button found. Inspect
       // the current control without changing it; do not invent a missing
       // selector merely because beforeAdvance was never invoked.
@@ -4865,6 +5820,120 @@
     const layoutDriftSuspected =
       notFoundFields.length >= 2 ||
       (automation.autoAdvance && !advanced && notFoundFields.length >= 1)
+
+    // Manufacturer: keep registered, expected-in-form and observed values apart, with the
+    // exact reason for a block (never a generic "fill incomplete").
+    const makeConfirmed = Boolean(resultMap.get('Fabricante')?.[1])
+    const makeResult = selectionResults.make || null
+    const liveMakeState = committedDropdownState(makeLabels, ALL_FIELD_CONTROLS, makeCandidates)
+    const makeState = liveMakeState.found || !lastMakeState ? liveMakeState : lastMakeState
+    const selectionCodeName = (code) =>
+      Object.keys(SELECTION_CODES).find((name) => SELECTION_CODES[name] === code) || 'not_attempted'
+    const makeFailureReason = makeConfirmed
+      ? ''
+      : !makeState.found
+        ? 'control_not_found'
+        : makeResult && makeResult.code !== SELECTION_CODES.confirmed
+          ? selectionCodeName(makeResult.code)
+          : makeState.expanded
+            ? 'still_expanded'
+            : invalidatedDependents.has('make')
+              ? 'dependency_changed'
+              : 'not_committed'
+    if (!makeConfirmed) {
+      const reasonText = {
+        option_unavailable: `não está disponível na lista do formulário (${makeResult?.optionCount || 0} opções verificadas); nenhuma marca aproximada foi selecionada`,
+        ambiguous:
+          (makeResult?.duplicateCount || 0) > 1
+            ? `possui ${makeResult.duplicateCount} opções duplicadas sem comprovação de equivalência; nenhuma foi selecionada`
+            : 'corresponde apenas a opções aproximadas ou ambíguas; nenhuma foi selecionada',
+        identity_conflict:
+          'tem equivalência que contradiz o nome de marca presente no modelo cadastrado (verificação textual)',
+        still_expanded: 'não foi confirmado: a lista permaneceu aberta sem seleção',
+        list_not_opened: 'não foi confirmado: a lista de opções não abriu',
+        control_not_found: 'não foi localizado no formulário',
+        disabled: 'não pôde ser alterado: o controle está desabilitado',
+        dependency_changed: 'foi invalidado por alteração de Tipo de veículo ou Ano',
+      }[makeFailureReason]
+      flowIssues.push(
+        `Fabricante "${String(vehicle.make || '').slice(0, 60)}" ${
+          reasonText || 'não foi confirmado no controle do formulário'
+        }. O avanço permanece bloqueado.`,
+      )
+      if (vehicle.model)
+        flowIssues.push(
+          'Modelo não é considerado confirmado enquanto o Fabricante obrigatório estiver vazio ou incorreto.',
+        )
+    }
+    const fieldDiagnostics = {
+      make: {
+        registered: String(vehicle.make || '').slice(0, 60),
+        expected: makeCandidates.map((item) => item.name.slice(0, 60)).slice(0, 5),
+        observed: String(makeState.observed || '').slice(0, 60),
+        confirmed: makeConfirmed,
+        equivalence: makeConfirmed
+          ? makeResult?.equivalenceKind > 0
+            ? 'equivalent'
+            : 'exact'
+          : 'none',
+        chosen: makeConfirmed
+          ? String(makeResult?.chosenName || makeState.observed).slice(0, 60)
+          : '',
+        selectionResult: makeResult ? selectionCodeName(makeResult.code) : 'not_attempted',
+        controlFound: Boolean(makeState.found),
+        controlKind: String(makeState.controlKind || makeResult?.controlKind || '').slice(0, 30),
+        optionCount: Math.min(500, makeResult?.optionCount || 0),
+        approximateCount: Math.min(50, makeResult?.approximateCount || 0),
+        duplicateCount: Math.min(50, makeResult?.duplicateCount || 0),
+        listOpen: Boolean(makeState.expanded),
+        failureReason: makeFailureReason,
+        durationMs: Math.min(3600000, fieldTimings.make || 0),
+        modelCheck: {
+          method: lastMakeModelCheck.method,
+          contradiction: Boolean(lastMakeModelCheck.contradiction),
+          compatibilityProven: false,
+          limitation: lastMakeModelCheck.limitation,
+        },
+      },
+      dependencies: {
+        invalidated: [...invalidatedDependents].slice(0, 5),
+        unmet: makeConfirmed ? [] : ['model'],
+      },
+    }
+    const SELECTION_FIELD_KEYS = new Set([
+      'vehicleType',
+      'year',
+      'make',
+      'transmission',
+      'fuelType',
+      'bodyType',
+      'condition',
+      'exteriorColor',
+      'interiorColor',
+      'location',
+    ])
+    const fieldOk = (field) => Boolean(resultMap.get(field.label)?.[1])
+    const selectionFields = fieldSteps.filter((field) => SELECTION_FIELD_KEYS.has(field.key))
+    const fillFields = fieldSteps.filter((field) => !SELECTION_FIELD_KEYS.has(field.key))
+    const fillQuality = {
+      controlsLocated: fieldSteps.filter((field) => !resultMap.get(field.label)?.[2]).length,
+      controlsTotal: fieldSteps.length,
+      filledConfirmed: fillFields.filter(fieldOk).length,
+      filledTotal: fillFields.length,
+      selectionsConfirmed: selectionFields.filter(fieldOk).length,
+      selectionsTotal: selectionFields.length,
+      revalidatedConfirmed: fieldSteps.filter(
+        (field) => confirmedEver.has(field.key) && fieldOk(field),
+      ).length,
+      revalidatedTotal: confirmedEver.size,
+      revalidationPasses: Math.min(100, revalidationPasses),
+      nativeFormValid: false,
+      formInvalidCount: 0,
+      nextStageRecognized: Boolean(advanced),
+    }
+    const fieldTimingReport = Object.fromEntries(
+      Object.entries(fieldTimings).map(([key, ms]) => [key, Math.min(3600000, Math.round(ms))]),
+    )
     showNotice(results, vehicle, {
       automation,
       advanced,
@@ -4875,25 +5944,93 @@
     })
     if (!jobId) return true
     trace('form_finished', { count: imageCount, expected: expectedImageCount })
+    const labelToKey = new Map([
+      ...fieldSteps.map((field) => [field.label, field.key]),
+      ['Fotos', 'photos'],
+    ])
+    const currentPath = String(location?.pathname || '')
+      .replace(/\/+$/, '')
+      .toLowerCase()
+    const offCreateFormUrl =
+      Boolean(currentPath) &&
+      currentPath !== '/marketplace/create/vehicle' &&
+      currentPath !== '/marketplace/create'
+    const unexpectedPublishUrl =
+      validationOnly &&
+      offCreateFormUrl &&
+      /\/marketplace\/(?:item\/|you\/selling|selling|you\/dashboard)/i.test(currentPath)
+    const unexpectedPublishSignal =
+      validationOnly && Boolean(published || publishAttempted || unexpectedPublishUrl)
+    if (unexpectedPublishSignal) {
+      flowIssues.push(
+        'Sinal inesperado de publicação detectado durante validação em rascunho; evidências preservadas integralmente para reconciliação.',
+      )
+    }
+    const finalLocationState = lastVerifiedLocationState || inspectCurrentLocation()
+    const finalPhotoState = lastVerifiedPhotoState || inspectPhotoUploadState(expectedImageCount)
+    const finalFormInvalidCount =
+      lastFormInvalidCount !== null
+        ? lastFormInvalidCount
+        : typeof formValidationIssues === 'function'
+          ? formValidationIssues()
+          : 0
+    fillQuality.formInvalidCount = Math.min(20, finalFormInvalidCount)
+    fillQuality.nativeFormValid = finalFormInvalidCount === 0 && missing.length === 0
     const draftValidation = validationOnly
       ? {
           fieldsConfirmed: results.length - missing.length,
           fieldsTotal: results.length,
           locationOk:
+            Boolean(finalLocationState?.ok) &&
             !missing.some((item) => /localiz|location/i.test(String(item))) &&
             !flowIssues.some((issue) => /localiz|location/i.test(String(issue))),
+          locationEvidence: finalLocationState
+            ? {
+                controlFound: Boolean(finalLocationState.controlFound),
+                matched: Boolean(finalLocationState.ok),
+                invalid: Boolean(finalLocationState.invalid),
+                nativeValid: Number(finalLocationState.nativeValid) || 0,
+                proofState: Number(finalLocationState.proofState) || 0,
+                geoKind: Number(finalLocationState.geoKind) || 0,
+                matchMode: Number(finalLocationState.matchMode) || 0,
+                listOpen: Boolean(finalLocationState.listOpen),
+                listBusy: Boolean(finalLocationState.listBusy),
+              }
+            : null,
           optionsOk:
             notFoundFields.length === 0 &&
             !missing.some((item) =>
-              /tipo|ano|fabricante|combust|câmbio|cambio|condi/i.test(String(item)),
+              /tipo|ano|fabricante|combust|câmbio|cambio|carrocer|condi/i.test(String(item)),
             ),
           dependenciesOk: !missing.some((item) => /tipo|ano|fabricante|modelo/i.test(String(item))),
-          photosOk: expectedImageCount > 0 ? imageCount >= expectedImageCount : imageCount >= 0,
-          nativeFormValid:
-            flowIssues.length === 0 &&
-            (typeof formValidationIssues !== 'function' || formValidationIssues() === 0),
+          photosOk: Boolean(
+            expectedImageCount > 0 &&
+            imageCount === expectedImageCount &&
+            finalPhotoState?.verified &&
+            finalPhotoState?.acceptedPhotoCount === expectedImageCount,
+          ),
+          photoEvidence: {
+            expectedCount: expectedImageCount,
+            selectedCount: Number(finalPhotoState?.selectedFileCount) || 0,
+            acceptedCount:
+              finalPhotoState?.acceptedPhotoCount === null ||
+              finalPhotoState?.acceptedPhotoCount === undefined
+                ? null
+                : Number(finalPhotoState.acceptedPhotoCount),
+            verified: Boolean(finalPhotoState?.verified),
+            uploadCompleted: Boolean(
+              expectedImageCount > 0 &&
+              imageCount === expectedImageCount &&
+              finalPhotoState?.verified &&
+              finalPhotoState?.acceptedPhotoCount === expectedImageCount,
+            ),
+            inputFound: Boolean(finalPhotoState?.inputFound),
+          },
+          nativeFormValid: flowIssues.length === 0 && finalFormInvalidCount === 0,
+          formInvalidCount: finalFormInvalidCount,
           groupsStageRecognized: Boolean(advanced),
           missingFields: [...new Set([...missing, ...notFoundFields])],
+          unexpectedPublishSignal,
         }
       : undefined
     return reportResult({
@@ -4906,19 +6043,30 @@
         totalCount: results.length,
         imageCount,
         missing,
-        fields: results.map((item) => ({ name: item[0], ok: Boolean(item[1]) })),
+        fields: results.map((item) => ({
+          key: labelToKey.get(item[0]) || item[0],
+          name: item[0],
+          ok: Boolean(item[1]),
+          ...(item[2] ? { notFound: true } : {}),
+        })),
         advanced,
         selectedGroups,
         missingGroups,
-        published: validationOnly ? false : published,
-        publishAttempted: validationOnly ? false : publishAttempted,
+        // Never mask unexpected publication signals in draft_validation: preserve true observed
+        // values so the server fences and reconciles instead of hiding real external side effects.
+        published,
+        publishAttempted,
         flowIssues,
-        resultUrl: !validationOnly && published ? location.href : '',
+        resultUrl: published || publishAttempted || unexpectedPublishUrl ? location.href : '',
+        ...(unexpectedPublishSignal ? { unexpectedPublishSignal: true } : {}),
         layoutDriftSuspected,
         notFoundFields,
         selectorConfigVersion: selectorHealth.configVersion,
         pageLocale: selectorHealth.pageLocale,
         selectorHealth,
+        fieldDiagnostics,
+        fillQuality,
+        fieldTimings: fieldTimingReport,
         ...(draftValidation ? { draftValidation } : {}),
         diagnostics,
       },

@@ -806,6 +806,13 @@ export function CentralAutonomyPanel({
                     </div>
                   )}
 
+                  {(card.lastValidationReason || card.historicalFillReason) && (
+                    <div className="sa-profile-block">
+                      <strong>Motivo atualizado:</strong>{' '}
+                      {card.lastValidationReason || card.historicalFillReason}
+                    </div>
+                  )}
+
                   <p className="sa-profile-next">
                     <strong>Próxima ação:</strong> {card.nextRelevantAction}
                   </p>
@@ -920,9 +927,35 @@ export function CentralAutonomyPanel({
                           <dd>{formatShortDateTime(lastContact)}</dd>
                         </div>
                         <div>
-                          <dt>Última validação:</dt>
+                          <dt>Versões dos seletores:</dt>
+                          <dd>{card.selectorVersionsLabel}</dd>
+                        </div>
+                        <div>
+                          <dt>Relatório histórico de preenchimento:</dt>
+                          <dd>{card.historicalFillLabel ?? 'Nenhum relatório registrado'}</dd>
+                        </div>
+                        {card.historicalFillReason && (
+                          <div>
+                            <dt>Motivo no relatório histórico:</dt>
+                            <dd>{card.historicalFillReason}</dd>
+                          </div>
+                        )}
+                        {card.fillQualityLabel && (
+                          <div>
+                            <dt>Indicadores do preenchimento:</dt>
+                            <dd>{card.fillQualityLabel}</dd>
+                          </div>
+                        )}
+                        <div>
+                          <dt>Última validação de recuperação:</dt>
                           <dd>{card.lastValidationLabel}</dd>
                         </div>
+                        {card.lastValidationReason && (
+                          <div>
+                            <dt>Motivo da última validação:</dt>
+                            <dd>{card.lastValidationReason}</dd>
+                          </div>
+                        )}
                         <div>
                           <dt>Próxima tentativa elegível:</dt>
                           <dd>{card.nextEligibleLabel}</dd>

@@ -54,6 +54,29 @@ export type ExecutorRecoveryDiagnostics = {
   blockingJobId: number | null
   classification: string | null
   lastValidation: SelectorValidationSummary | null
+  historicalFill?: HistoricalFillSummary | null
+}
+
+// Indicators kept apart on purpose: locating controls (selectorHealth) is not filling them,
+// and filling them is not the form accepting them or the next step opening.
+export type FillQualityRates = {
+  controlLocationRate: number
+  fillRate: number
+  confirmedSelectionRate: number
+  revalidationRate: number
+  nativeFormValid: boolean
+  nextStageRecognized: boolean
+}
+
+export type HistoricalFillSummary = {
+  jobId: number
+  filledCount: number
+  totalCount: number
+  selectorConfigVersion: string
+  missing: string[]
+  blockReason: string
+  quality: FillQualityRates | null
+  updatedAt: string | null
 }
 
 export type ExecutorDiagnostics = {
@@ -315,8 +338,27 @@ export type ProfileCardSummary = {
   recoveryTone: Tone
   executionElapsedLabel: string | null
   lastValidationLabel: string
+  lastValidationReason: string | null
+  historicalFillLabel: string | null
+  historicalFillReason: string | null
+  fillQualityLabel: string | null
+  selectorVersionsLabel: string
   nextEligibleLabel: string
   evidenceSummaryLabel: string | null
+}
+
+const percent = (value: number) => `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`
+
+export function formatFillQuality(quality: FillQualityRates | null | undefined): string | null {
+  if (!quality) return null
+  return [
+    `controles localizados ${percent(quality.controlLocationRate)}`,
+    `preenchimento ${percent(quality.fillRate)}`,
+    `seleções confirmadas ${percent(quality.confirmedSelectionRate)}`,
+    `revalidação ${percent(quality.revalidationRate)}`,
+    `validação nativa ${quality.nativeFormValid ? 'ok' : 'pendente'}`,
+    `etapa seguinte ${quality.nextStageRecognized ? 'reconhecida' : 'não reconhecida'}`,
+  ].join(' · ')
 }
 
 export type PendingSeverity = 'blocker' | 'attention' | 'info'
@@ -781,6 +823,20 @@ export function summarizeProfileCard(
   const lastValidationLabel = lastVal
     ? `${lastVal.status === 'passed' ? 'Aprovada' : lastVal.status === 'pending' ? 'Em andamento' : 'Falhou'} (${lastVal.fieldsConfirmed}/${lastVal.fieldsTotal} campos · sel. ${lastVal.loadedSelectorVersion || '—'} · ${formatShortDateTime(lastVal.completedAt || lastVal.startedAt)})`
     : 'Nenhuma validação registrada'
+  const lastValidationReason =
+    lastVal && lastVal.status !== 'passed' && lastVal.failureReason
+      ? lastVal.failureReason.slice(0, 240)
+      : null
+
+  const hist = rec?.historicalFill ?? null
+  const historicalFillLabel = hist
+    ? `Trabalho #${hist.jobId}: ${hist.filledCount}/${hist.totalCount} campos · sel. ${hist.selectorConfigVersion || '—'}${hist.updatedAt ? ` · ${formatShortDateTime(hist.updatedAt)}` : ''}`
+    : null
+  const historicalFillReason = hist?.blockReason || null
+  const fillQualityLabel = formatFillQuality(hist?.quality)
+  const compiledSelectorVersion = rec?.compiledSelectorVersion || compiledSel
+  const loadedSelectorVersion = rec?.loadedSelectorVersion || loadedSel
+  const selectorVersionsLabel = `Carregada ${loadedSelectorVersion || 'não reportada'} · compilada ${compiledSelectorVersion || 'não reportada'}`
 
   const nextEligibleLabel = exec?.nextEligibleAt
     ? formatShortDateTime(exec.nextEligibleAt)
@@ -832,6 +888,11 @@ export function summarizeProfileCard(
       ? `${elapsedFormatted}${exec?.currentJob?.stage ? ` (${exec.currentJob.stage})` : ''}`
       : null,
     lastValidationLabel,
+    lastValidationReason,
+    historicalFillLabel,
+    historicalFillReason,
+    fillQualityLabel,
+    selectorVersionsLabel,
     nextEligibleLabel,
     evidenceSummaryLabel,
   }

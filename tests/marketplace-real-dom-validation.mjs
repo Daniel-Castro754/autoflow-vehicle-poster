@@ -6,6 +6,10 @@ const selectorConfigSource = await readFile(
   new URL('../extension/selector-config.js', import.meta.url),
   'utf8',
 )
+const geoCatalogSource = await readFile(
+  new URL('../extension/geo-catalog.js', import.meta.url),
+  'utf8',
+)
 const contentSource = await readFile(new URL('../extension/content.js', import.meta.url), 'utf8')
 const realLocationFixture = await readFile(
   new URL('./fixtures/marketplace-real-location-pt-BR.html', import.meta.url),
@@ -47,6 +51,15 @@ const realVehicleFormFixture = await readFile(
   assert.match(realVehicleFormFixture, /Transmissão manual/)
   assert.match(realVehicleFormFixture, /Transmissão automática/)
   assert.equal((realVehicleFormFixture.match(/>Gasolina</g) || []).length, 2)
+  const makeListboxMatch = realVehicleFormFixture.match(
+    /<div id="lb-make"[\s\S]*?<\/div>\s*\n\s*<label>/,
+  )
+  assert.ok(makeListboxMatch, 'real vehicle form fixture must contain lb-make')
+  assert.equal(
+    (makeListboxMatch[0].match(/role="option"/g) || []).length,
+    69,
+    'real vehicle form fixture must contain all 69 observed manufacturer options',
+  )
   console.log('✓ Cenário 1: Fixtures sanitizadas baseadas no DOM real (02/12/2026) validadas.')
 }
 
@@ -413,6 +426,7 @@ function createRealDomHarness(initialUrl = 'https://www.facebook.com/marketplace
   }
   context.globalThis = context
   vm.runInNewContext(selectorConfigSource, context)
+  vm.runInNewContext(geoCatalogSource, context)
   const patched = contentSource
     .replace(
       'const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))',
@@ -829,19 +843,20 @@ function makeNestedLocationOption(title, subtitle, onSelect = null) {
   assert.equal(unqualified.matched.length, 0)
   assert.equal(unqualified.rejectReason, 'ambiguous_city_without_uf')
 
-  // State-qualified query "Cascavel, Paraná" -> single Cidade result confirmed by state-qualified query!
+  // State-qualified query "Cascavel, Paraná" is NOT proof: the selected option itself shows no
+  // UF and Cascavel exists in PR and CE (IBGE). A UF typed in the query never substitutes the
+  // UF of the option Facebook actually selects (homonym hardening, selectors 2026.12.5).
   const qualified = h.api.evaluateLocationSuggestions(ul, targetCascavelPR, {
     queryCarriesState: true,
   })
-  assert.equal(qualified.matched.length, 1)
-  assert.equal(qualified.matched[0].classification.geoKind, 2)
+  assert.equal(qualified.matched.length, 0)
+  assert.equal(qualified.rejectReason, 'ambiguous_city_without_uf')
 
-  // Two "Cidade" options with same name -> strictly ambiguous EVEN with state-qualified query!
+  // Two "Cidade" options with same name -> never selected, even with a state-qualified query.
   ul.append(makeNestedLocationOption('Cascavel', 'Cidade').li)
   const dupCities = h.api.evaluateLocationSuggestions(ul, targetCascavelPR, {
     queryCarriesState: true,
   })
-  assert.equal(dupCities.ambiguous, true)
   assert.equal(dupCities.matched.length, 0)
   console.log(
     '✓ Cenário 5: Localidades ambíguas (homônimos sem UF e cidades duplicadas) bloqueadas com segurança.',

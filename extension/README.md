@@ -21,4 +21,8 @@ A extensão usa um service worker do Manifest V3. O heartbeat da reserva é reat
 
 Os labels do formulário ficam em `selector-config.js`, com versão própria e aliases para PT-BR, inglês e espanhol. O content script registra a saúde dos campos críticos em cada execução. Quando vários controles deixam de existir no DOM ao mesmo tempo, o servidor abre um circuit breaker somente para o perfil afetado e impede novas tentativas até um administrador revisar o Marketplace e clicar em **Retomar** no painel.
 
+O **Fabricante** é selecionado somente por nome exato na lista do formulário. Quando o nome cadastrado não existe na lista, uma equivalência explícita de `makeEquivalences` (por exemplo, `Caoa Chery` → `Chery`, `VW - Volkswagen` → `Volkswagen`) pode ser usada, nunca uma opção aproximada ou ambígua. O estoque mantém o fabricante original, e o relatório separa o valor cadastrado, o esperado e o observado no controle.
+
+A localização usa `geo-catalog.js`, gerado a partir do catálogo oficial de municípios do IBGE por `node scripts/generate-geo-catalog.mjs <municipios.json>`. Municípios homônimos (como Nova Veneza SC/GO e Palmas TO/PR) só são aceitos quando a própria opção selecionada mostra a UF.
+
 Use `npm run build:extension` na raiz do projeto para gerar a pasta e o ZIP de distribuição.

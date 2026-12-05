@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { jpegBase64 } from './helpers/images.mjs'
@@ -6,24 +7,496 @@ import { startTestServer, createApiClient } from './helpers/server.mjs'
 import { registerSqliteFunctions } from '../server/database/schema.ts'
 import { expireStaleExecutionCommands } from '../server/services/central-orchestrator.ts'
 import { runHealthCheck } from '../server/services/health-monitor.ts'
-import { classifyJobReconciliation } from '../server/services/execution-reconciliation.ts'
+import {
+  classifyJobReconciliation,
+  isPublicationResultUrl,
+} from '../server/services/execution-reconciliation.ts'
 import {
   compareSelectorVersions,
   isNewerSelectorVersion,
   getCompiledSelectorConfigVersion,
+  sanitizeSelectorHealth,
 } from '../server/services/selector-health.ts'
-import { MAX_VALIDATION_ATTEMPTS_PER_VERSION } from '../server/services/selector-recovery.ts'
+import {
+  AUTOMOBILE_REQUIRED_FIELDS,
+  evaluateDraftValidationReport,
+  MAX_VALIDATION_ATTEMPTS_PER_VERSION,
+} from '../server/services/selector-recovery.ts'
 import { summarizeProfileCard } from '../src/central-autonomy-view-model.ts'
 
-// Pure selector version comparison checks.
-assert.equal(compareSelectorVersions('2026.12.4', '2026.12.1'), 1)
-assert.equal(compareSelectorVersions('2026.12.1', '2026.12.4'), -1)
-assert.equal(compareSelectorVersions('2026.12.4', '2026.12.4'), 0)
+const CANONICAL_AUTOMOBILE_FIELDS = [
+  { key: 'vehicleType', name: 'Tipo de veículo', ok: true },
+  { key: 'year', name: 'Ano', ok: true },
+  { key: 'make', name: 'Fabricante', ok: true },
+  { key: 'model', name: 'Modelo', ok: true },
+  { key: 'mileage', name: 'Quilometragem', ok: true },
+  { key: 'price', name: 'Preço', ok: true },
+  { key: 'transmission', name: 'Câmbio', ok: true },
+  { key: 'fuelType', name: 'Combustível', ok: true },
+  { key: 'bodyType', name: 'Carroceria', ok: true },
+  { key: 'condition', name: 'Condição', ok: true },
+  { key: 'exteriorColor', name: 'Cor externa', ok: true },
+  { key: 'interiorColor', name: 'Cor interna', ok: true },
+  { key: 'description', name: 'Descrição', ok: true },
+  { key: 'location', name: 'Localização', ok: true },
+  { key: 'photos', name: 'Fotos', ok: true },
+]
+
+function buildValidAutomobileDraftPayload({
+  photoCount = 1,
+  selectorConfigVersion = '2026.12.5',
+  overrides = {},
+} = {}) {
+  const fields = CANONICAL_AUTOMOBILE_FIELDS.map((item) => ({ ...item }))
+  const base = {
+    extensionVersion: '0.14.0',
+    selectorConfigVersion,
+    workerSelectorConfigVersion: selectorConfigVersion,
+    pageLocale: 'pt-BR',
+    filledCount: fields.length,
+    totalCount: fields.length,
+    imageCount: photoCount,
+    fields,
+    missing: [],
+    notFoundFields: [],
+    flowIssues: [],
+    advanced: true,
+    published: false,
+    publishAttempted: false,
+    layoutDriftSuspected: false,
+    selectorHealth: {
+      configVersion: selectorConfigVersion,
+      pageLocale: 'pt-BR',
+      criticalTotal: fields.length,
+      missingCount: 0,
+      successRate: 1,
+      missingFields: [],
+      severe: false,
+    },
+    draftValidation: {
+      fieldsConfirmed: fields.length,
+      fieldsTotal: fields.length,
+      locationOk: true,
+      optionsOk: true,
+      dependenciesOk: true,
+      photosOk: true,
+      nativeFormValid: true,
+      groupsStageRecognized: true,
+      formInvalidCount: 0,
+      unexpectedPublishSignal: false,
+      locationEvidence: {
+        controlFound: true,
+        matched: true,
+        invalid: false,
+        listOpen: false,
+        listBusy: false,
+        nativeValid: 2,
+        proofState: 2,
+        geoKind: 1,
+        matchMode: 2,
+      },
+      photoEvidence: {
+        inputFound: true,
+        expectedCount: photoCount,
+        selectedCount: photoCount,
+        acceptedCount: photoCount,
+        verified: true,
+        uploadCompleted: true,
+      },
+      missingFields: [],
+    },
+  }
+  return {
+    ...base,
+    ...overrides,
+    draftValidation: {
+      ...base.draftValidation,
+      ...(overrides.draftValidation || {}),
+    },
+  }
+}
+
+function evalUnitDraft(payload, ctx = {}) {
+  const health = sanitizeSelectorHealth(payload.selectorHealth, payload.notFoundFields || [])
+  return evaluateDraftValidationReport(payload, health, payload.draftValidation, {
+    expectedPhotoCount: payload.imageCount,
+    vehicleType: 'Carro/picape',
+    expectedSelectorVersion: '2026.12.5',
+    previousSelectorVersion: '2026.12.1',
+    workerSelectorConfigVersion:
+      payload.workerSelectorConfigVersion ?? payload.selectorConfigVersion,
+    resultUrl: payload.resultUrl || '',
+    unexpectedPublishSignal: payload.unexpectedPublishSignal === true,
+    ...ctx,
+  })
+}
+
+// =========================================================================
+// PURE HARDENING UNIT CHECKS (Contract, Fields, Photos, Location, Evidence, URLs)
+// =========================================================================
+assert.equal(AUTOMOBILE_REQUIRED_FIELDS.length, 15)
+assert.equal(compareSelectorVersions('2026.12.5', '2026.12.1'), 1)
+assert.equal(compareSelectorVersions('2026.12.1', '2026.12.5'), -1)
+assert.equal(compareSelectorVersions('2026.12.5', '2026.12.5'), 0)
 assert.equal(compareSelectorVersions('unknown', '2026.12.1'), null)
-assert.equal(isNewerSelectorVersion('2026.12.4', '2026.12.1'), true)
+assert.equal(isNewerSelectorVersion('2026.12.5', '2026.12.1'), true)
 assert.equal(isNewerSelectorVersion('2026.12.1', '2026.12.1'), false)
 assert.equal(isNewerSelectorVersion('', '2026.12.1'), false)
-assert.equal(getCompiledSelectorConfigVersion(), '2026.12.4')
+assert.equal(getCompiledSelectorConfigVersion(), '2026.12.5')
+assert.equal(isPublicationResultUrl('https://www.facebook.com/marketplace/item/123456789'), true)
+assert.equal(isPublicationResultUrl('https://www.facebook.com/marketplace/you/selling'), true)
+assert.equal(isPublicationResultUrl('https://www.facebook.com/marketplace/create/vehicle'), false)
+assert.equal(isPublicationResultUrl(''), false)
+
+// Baseline valid 15/15 automobile draft report passes strictly.
+assert.equal(evalUnitDraft(buildValidAutomobileDraftPayload({ photoCount: 8 })).passed, true)
+
+// H1: Truncated 1/1 field report MUST be rejected even when fieldsConfirmed >= fieldsTotal.
+{
+  const truncated = buildValidAutomobileDraftPayload({
+    overrides: {
+      filledCount: 1,
+      totalCount: 1,
+      fields: [{ key: 'vehicleType', name: 'Tipo de veículo', ok: true }],
+      draftValidation: { fieldsConfirmed: 1, fieldsTotal: 1 },
+    },
+  })
+  const v = evalUnitDraft(truncated)
+  assert.equal(v.passed, false)
+  assert.equal(v.fieldsConfirmed, 1)
+  assert.equal(v.fieldsTotal, 15)
+}
+
+// H2: Duplicate fields MUST be rejected (even if entry count == 15).
+{
+  const dupFields = CANONICAL_AUTOMOBILE_FIELDS.filter((f) => f.key !== 'location')
+  dupFields.push({ key: 'year', name: 'Ano', ok: true })
+  const dupReport = buildValidAutomobileDraftPayload({
+    overrides: { fields: dupFields },
+  })
+  const v = evalUnitDraft(dupReport)
+  assert.equal(v.passed, false)
+  assert.match(v.failureReason, /duplicad/i)
+}
+
+// H3: Inconsistent totals, missing field array, contradictory flags, silence != proof.
+{
+  // Missing fields array
+  assert.equal(
+    evalUnitDraft(buildValidAutomobileDraftPayload({ overrides: { fields: [] } })).passed,
+    false,
+  )
+  // Inconsistent totalCount
+  assert.equal(
+    evalUnitDraft(buildValidAutomobileDraftPayload({ overrides: { totalCount: 14 } })).passed,
+    false,
+  )
+  // Inconsistent draftValidation.fieldsTotal
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({ overrides: { draftValidation: { fieldsTotal: 14 } } }),
+    ).passed,
+    false,
+  )
+  // Contradictory ok: true + notFound: true
+  const contraFields = CANONICAL_AUTOMOBILE_FIELDS.map((f) =>
+    f.key === 'make' ? { ...f, ok: true, notFound: true } : { ...f },
+  )
+  assert.equal(
+    evalUnitDraft(buildValidAutomobileDraftPayload({ overrides: { fields: contraFields } })).passed,
+    false,
+  )
+  // Contradictory ok: true + listed in missing
+  assert.equal(
+    evalUnitDraft(buildValidAutomobileDraftPayload({ overrides: { missing: ['Modelo'] } })).passed,
+    false,
+  )
+  // Silence on nativeFormValid (undefined) is NOT positive confirmation
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        overrides: { draftValidation: { nativeFormValid: undefined } },
+      }),
+    ).passed,
+    false,
+  )
+  // Non-zero formInvalidCount fails native validation even with flowIssues: []
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        overrides: { draftValidation: { formInvalidCount: 1 } },
+      }),
+    ).passed,
+    false,
+  )
+  // Contradictory advanced vs groupsStageRecognized
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        overrides: { advanced: false, draftValidation: { groupsStageRecognized: true } },
+      }),
+    ).passed,
+    false,
+  )
+}
+
+// H4 & H5: Strict photo count & upload evidence validation (NEVER Math.min(expected, 1)!).
+{
+  // 1 photo accepted when 8 expected -> REJECTED!
+  const oneOfEight = buildValidAutomobileDraftPayload({
+    photoCount: 1,
+    overrides: {
+      draftValidation: {
+        photosOk: true,
+        photoEvidence: {
+          inputFound: true,
+          expectedCount: 1,
+          selectedCount: 1,
+          acceptedCount: 1,
+          verified: true,
+          uploadCompleted: true,
+        },
+      },
+    },
+  })
+  const vOne = evalUnitDraft(oneOfEight, { expectedPhotoCount: 8 })
+  assert.equal(vOne.passed, false)
+  assert.equal(vOne.photosOk, false)
+
+  // Missing photoEvidence -> REJECTED!
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        photoCount: 8,
+        overrides: { draftValidation: { photoEvidence: undefined } },
+      }),
+      { expectedPhotoCount: 8 },
+    ).passed,
+    false,
+  )
+  // Incomplete upload (uploadCompleted: false) -> REJECTED!
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        photoCount: 8,
+        overrides: {
+          draftValidation: {
+            photoEvidence: {
+              inputFound: true,
+              expectedCount: 8,
+              selectedCount: 8,
+              acceptedCount: 8,
+              verified: true,
+              uploadCompleted: false,
+            },
+          },
+        },
+      }),
+      { expectedPhotoCount: 8 },
+    ).passed,
+    false,
+  )
+  // Partial acceptance (acceptedCount: 5 of 8) -> REJECTED!
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        photoCount: 8,
+        overrides: {
+          draftValidation: {
+            photoEvidence: {
+              inputFound: true,
+              expectedCount: 8,
+              selectedCount: 8,
+              acceptedCount: 5,
+              verified: true,
+              uploadCompleted: true,
+            },
+          },
+        },
+      }),
+      { expectedPhotoCount: 8 },
+    ).passed,
+    false,
+  )
+  // Unverified upload (verified: false) -> REJECTED!
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        photoCount: 8,
+        overrides: {
+          draftValidation: {
+            photoEvidence: {
+              inputFound: true,
+              expectedCount: 8,
+              selectedCount: 8,
+              acceptedCount: 8,
+              verified: false,
+              uploadCompleted: true,
+            },
+          },
+        },
+      }),
+      { expectedPhotoCount: 8 },
+    ).passed,
+    false,
+  )
+  // Fail closed when expectedPhotoCount == 0
+  assert.equal(
+    evalUnitDraft(buildValidAutomobileDraftPayload({ photoCount: 0 }), { expectedPhotoCount: 0 })
+      .passed,
+    false,
+  )
+}
+
+// H6: Location without geographical proof MUST be rejected even when 15/15 fields are ok & no errors!
+{
+  // Missing locationEvidence completely
+  const noLocProof = evalUnitDraft(
+    buildValidAutomobileDraftPayload({
+      overrides: { draftValidation: { locationEvidence: undefined } },
+    }),
+  )
+  assert.equal(noLocProof.passed, false)
+  assert.equal(noLocProof.locationOk, false)
+
+  // proofState == 0 (unproven typed text)
+  const noProofState = evalUnitDraft(
+    buildValidAutomobileDraftPayload({
+      overrides: {
+        draftValidation: {
+          locationEvidence: {
+            controlFound: true,
+            matched: true,
+            invalid: false,
+            nativeValid: 2,
+            proofState: 0,
+            geoKind: 1,
+            matchMode: 2,
+          },
+        },
+      },
+    }),
+  )
+  assert.equal(noProofState.passed, false)
+  assert.equal(noProofState.locationOk, false)
+
+  // geoKind == 2 (street address instead of city)
+  const streetAddress = evalUnitDraft(
+    buildValidAutomobileDraftPayload({
+      overrides: {
+        draftValidation: {
+          locationEvidence: {
+            controlFound: true,
+            matched: true,
+            invalid: false,
+            nativeValid: 2,
+            proofState: 2,
+            geoKind: 2,
+            matchMode: 2,
+          },
+        },
+      },
+    }),
+  )
+  assert.equal(streetAddress.passed, false)
+  assert.equal(streetAddress.locationOk, false)
+
+  // Native invalid == true or listOpen == true
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        overrides: {
+          draftValidation: {
+            locationEvidence: {
+              controlFound: true,
+              matched: true,
+              invalid: true,
+              nativeValid: 2,
+              proofState: 2,
+              geoKind: 1,
+              matchMode: 2,
+            },
+          },
+        },
+      }),
+    ).passed,
+    false,
+  )
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        overrides: {
+          draftValidation: {
+            locationEvidence: {
+              controlFound: true,
+              matched: true,
+              invalid: false,
+              listOpen: true,
+              nativeValid: 2,
+              proofState: 2,
+              geoKind: 1,
+              matchMode: 2,
+            },
+          },
+        },
+      }),
+    ).passed,
+    false,
+  )
+}
+
+// H7 (static source guard): extension/content.js & extension/background.js MUST NOT mask real publish signals.
+{
+  const contentSrc = readFileSync(join(process.cwd(), 'extension', 'content.js'), 'utf8')
+  const bgSrc = readFileSync(join(process.cwd(), 'extension', 'background.js'), 'utf8')
+  assert.doesNotMatch(contentSrc, /published:\s*validationOnly\s*\?\s*false/)
+  assert.doesNotMatch(contentSrc, /publishAttempted:\s*validationOnly\s*\?\s*false/)
+  assert.match(contentSrc, /validationOnly\s*\)\s*\{[\s\S]{0,300}draft_validation_publish_blocked/)
+  assert.match(bgSrc, /draftValidationBlocked/)
+}
+
+// H10 (unit): wrong, missing, or skewed selector version rejected.
+{
+  assert.equal(
+    evalUnitDraft(buildValidAutomobileDraftPayload({ selectorConfigVersion: '2026.12.1' })).passed,
+    false,
+  )
+  assert.equal(
+    evalUnitDraft(buildValidAutomobileDraftPayload({ selectorConfigVersion: '' })).passed,
+    false,
+  )
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        selectorConfigVersion: '2026.12.5',
+        overrides: { workerSelectorConfigVersion: '2026.12.1' },
+      }),
+    ).passed,
+    false,
+  )
+  assert.equal(
+    evalUnitDraft(
+      buildValidAutomobileDraftPayload({
+        selectorConfigVersion: '2026.12.5',
+        overrides: {
+          selectorHealth: {
+            configVersion: '2026.12.1',
+            pageLocale: 'pt-BR',
+            criticalTotal: 15,
+            missingCount: 0,
+            successRate: 1,
+            missingFields: [],
+            severe: false,
+          },
+        },
+      }),
+    ).passed,
+    false,
+  )
+}
+console.log(
+  '✓ Hardening unit checks (H1-H7, H10): 15-field contract, duplicates, totals, 8-photo upload, geo location proof, non-masking & version binding verified',
+)
 
 const server = await startTestServer()
 const db = new DatabaseSync(join(server.dataDir, 'autoflow.db'))
@@ -65,7 +538,7 @@ try {
   ).run(owner.org)
 
   let seedCounter = 1
-  async function createReadyVehicle(model) {
+  async function createReadyVehicle(model, { totalPhotos = 1, selectedPhotos = totalPhotos } = {}) {
     const seed = seedCounter++
     const v = await api('/vehicles', {
       method: 'POST',
@@ -88,19 +561,27 @@ try {
         status: 'Pronto',
       }),
     })
-    await api(`/vehicles/${v.id}/images`, {
-      method: 'POST',
-      body: JSON.stringify({
-        name: `foto-${seed}.jpg`,
-        mimeType: 'image/jpeg',
-        dataBase64: jpegBase64(`selector-recovery-photo-${seed}`),
-      }),
-    })
+    const uploadedIds = []
+    for (let i = 0; i < totalPhotos; i++) {
+      const img = await api(`/vehicles/${v.id}/images`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name: `foto-${seed}-${i + 1}.jpg`,
+          mimeType: 'image/jpeg',
+          dataBase64: jpegBase64(`selector-recovery-photo-${seed}-${i + 1}`),
+        }),
+      })
+      if (img?.id) uploadedIds.push(img.id)
+    }
     const curation = await api(`/vehicles/${v.id}/photos/curation`)
+    const chosenIds =
+      selectedPhotos < totalPhotos && uploadedIds.length >= selectedPhotos
+        ? uploadedIds.slice(0, selectedPhotos)
+        : curation.recommendation.slice(0, selectedPhotos)
     await api(`/vehicles/${v.id}/photos/selection`, {
       method: 'POST',
       body: JSON.stringify({
-        photoIds: curation.recommendation,
+        photoIds: chosenIds,
         fingerprint: curation.fingerprint,
       }),
     })
@@ -181,17 +662,24 @@ try {
   assert.equal(policy.enabled, true)
 
   // Helper to run ack -> start -> bind-document -> heartbeat on any dispatched command.
-  async function startBoundCommand(cmd, instanceId, tabId, documentId) {
-    await api(`/extension/commands/${cmd.commandUid}/ack`, {
+  async function startBoundCommand(
+    cmd,
+    instanceId,
+    tabId,
+    documentId,
+    { selectorConfigVersion = '2026.12.5', client = api } = {},
+  ) {
+    await client(`/extension/commands/${cmd.commandUid}/ack`, {
       method: 'POST',
       body: JSON.stringify({
         accountId: cmd.accountId,
         instanceId,
         status: 'accepted',
         policyRevision: cmd.policyRevision,
+        selectorConfigVersion,
       }),
     })
-    const started = await api(`/extension/commands/${cmd.commandUid}/start`, {
+    const started = await client(`/extension/commands/${cmd.commandUid}/start`, {
       method: 'POST',
       body: JSON.stringify({
         accountId: cmd.accountId,
@@ -200,9 +688,10 @@ try {
         document: '/marketplace/create/vehicle',
         reservationToken: cmd.reservationToken,
         policyRevision: cmd.policyRevision,
+        selectorConfigVersion,
       }),
     })
-    await api(`/extension/jobs/${cmd.jobId}/bind-document`, {
+    await client(`/extension/jobs/${cmd.jobId}/bind-document`, {
       method: 'POST',
       body: JSON.stringify({
         leaseToken: started.leaseToken,
@@ -248,7 +737,7 @@ try {
   assert.equal(danielAssessment?.safeForSelectorRecovery, true)
   assert.equal(danielAssessment?.failedSelectorVersion, '2026.12.1')
 
-  // 1a. Compiled repo has 2026.12.4, but Daniel's executor still reports 2026.12.1 -> MUST stay blocked!
+  // 1a. Compiled repo has 2026.12.5, but Daniel's executor still reports 2026.12.1 -> MUST stay blocked!
   const danielOldPoll = await poll(danielAcc.id, 'executor_daniel_001', policy.revision, {
     selectorConfigVersion: '2026.12.1',
   })
@@ -261,19 +750,19 @@ try {
     (p) => p.accountId === danielAcc.id,
   )
   assert.equal(danielOutdatedProfile.executor.loadedSelectorVersion, '2026.12.1')
-  assert.equal(danielOutdatedProfile.executor.compiledSelectorVersion, '2026.12.4')
+  assert.equal(danielOutdatedProfile.executor.compiledSelectorVersion, '2026.12.5')
   assert.equal(danielOutdatedProfile.executor.selectorVersionOutdated, true)
   assert.equal(danielOutdatedProfile.executor.recovery.state, 'outdated_extension')
   assert.equal(danielOutdatedProfile.executor.exactBlockCode, 'blocked_extension_outdated')
   const outdatedCard = summarizeProfileCard(danielOutdatedProfile, reportWhileOutdated)
   assert.equal(outdatedCard.selectorOutdated, true)
   assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.1/)
-  assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.4/)
+  assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.5/)
   assert.match(outdatedCard.evidenceSummaryLabel || '', /Falha pré-publicação/)
 
-  // 1b. Daniel reloads extension -> executor effectively reports 2026.12.4 -> dispatches draft_validation!
+  // 1b. Daniel reloads extension -> executor effectively reports 2026.12.5 -> dispatches draft_validation!
   const danielNewPoll = await poll(danielAcc.id, 'executor_daniel_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(danielNewPoll.decision, 'selector_recovery_dispatched')
   assert(danielNewPoll.command)
@@ -284,7 +773,7 @@ try {
 
   // Concurrent poll from another instance cannot duplicate the validation command!
   const danielConcurrent = await poll(danielAcc.id, 'executor_daniel_other', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(danielConcurrent.command, null)
   assert.equal(danielConcurrent.decision, 'blocked_other_instance')
@@ -360,28 +849,7 @@ try {
       commandUid: danielNewPoll.command.commandUid,
       instanceId: 'executor_daniel_001',
       policyRevision: policy.revision,
-      extensionVersion: '0.14.0',
-      selectorConfigVersion: '2026.12.4',
-      filledCount: 15,
-      totalCount: 15,
-      imageCount: 1,
-      missing: [],
-      notFoundFields: [],
-      flowIssues: [],
-      advanced: true,
-      published: false,
-      publishAttempted: false,
-      draftValidation: {
-        fieldsConfirmed: 15,
-        fieldsTotal: 15,
-        locationOk: true,
-        optionsOk: true,
-        dependenciesOk: true,
-        photosOk: true,
-        nativeFormValid: true,
-        groupsStageRecognized: true,
-        missingFields: [],
-      },
+      ...buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.5' }),
     }),
   })
   assert.equal(danielValResult.ok, true)
@@ -391,7 +859,7 @@ try {
 
   // Verify Daniel's Job #7 is now automatically dispatched in normal Full autonomy mode!
   const danielResumePoll = await poll(danielAcc.id, 'executor_daniel_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(danielResumePoll.decision, 'dispatched')
   assert.equal(danielResumePoll.command.jobId, danielJobId)
@@ -402,7 +870,7 @@ try {
     "UPDATE central_execution_commands SET delivery_state='completed' WHERE command_uid=?",
   ).run(danielResumePoll.command.commandUid)
   console.log(
-    '✓ Scenario 1 (Daniel): outdated 2026.12.1 blocked -> 2026.12.4 draft validation -> automatic Full recovery',
+    '✓ Scenario 1 (Daniel): outdated 2026.12.1 blocked -> 2026.12.5 draft validation -> automatic Full recovery',
   )
 
   // =========================================================================
@@ -446,7 +914,7 @@ try {
   assert.equal(paiOldPoll.command, null)
 
   const paiNewPoll = await poll(paiAcc.id, 'executor_pai_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(paiNewPoll.decision, 'selector_recovery_dispatched')
   assert.equal(paiNewPoll.command.jobId, paiJobId)
@@ -469,28 +937,7 @@ try {
       commandUid: paiNewPoll.command.commandUid,
       instanceId: 'executor_pai_001',
       policyRevision: policy.revision,
-      extensionVersion: '0.14.0',
-      selectorConfigVersion: '2026.12.4',
-      filledCount: 15,
-      totalCount: 15,
-      imageCount: 1,
-      missing: [],
-      notFoundFields: [],
-      flowIssues: [],
-      advanced: true,
-      published: false,
-      publishAttempted: false,
-      draftValidation: {
-        fieldsConfirmed: 15,
-        fieldsTotal: 15,
-        locationOk: true,
-        optionsOk: true,
-        dependenciesOk: true,
-        photosOk: true,
-        nativeFormValid: true,
-        groupsStageRecognized: true,
-        missingFields: [],
-      },
+      ...buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.5' }),
     }),
   })
   assert.equal(paiValResult.draftValidation.passed, true)
@@ -501,7 +948,7 @@ try {
     .get(paiAcc.id)
   assert.equal(paiAccountRow.paused, 0)
   const paiResumePoll = await poll(paiAcc.id, 'executor_pai_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(paiResumePoll.decision, 'dispatched')
   assert.equal(paiResumePoll.command.jobId, paiJobId)
@@ -536,7 +983,7 @@ try {
   ).run(owner.org, maeAcc.id, maeJobId)
 
   const maePoll = await poll(maeAcc.id, 'executor_mae_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(maePoll.decision, 'selector_recovery_dispatched')
   assert.equal(maePoll.command.jobId, maeJobId)
@@ -559,28 +1006,7 @@ try {
       commandUid: maePoll.command.commandUid,
       instanceId: 'executor_mae_001',
       policyRevision: policy.revision,
-      extensionVersion: '0.14.0',
-      selectorConfigVersion: '2026.12.4',
-      filledCount: 15,
-      totalCount: 15,
-      imageCount: 1,
-      missing: [],
-      notFoundFields: [],
-      flowIssues: [],
-      advanced: true,
-      published: false,
-      publishAttempted: false,
-      draftValidation: {
-        fieldsConfirmed: 15,
-        fieldsTotal: 15,
-        locationOk: true,
-        optionsOk: true,
-        dependenciesOk: true,
-        photosOk: true,
-        nativeFormValid: true,
-        groupsStageRecognized: true,
-        missingFields: [],
-      },
+      ...buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.5' }),
     }),
   })
   assert.equal(maeVal.draftValidation.passed, true)
@@ -604,7 +1030,7 @@ try {
     body: JSON.stringify({ paused: true, reason: 'Pausa administrativa de rotina.' }),
   })
   const manualPausePoll = await poll(manualPauseAcc.id, 'executor_manual_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(manualPausePoll.decision, 'blocked_pause')
   assert.equal(manualPausePoll.command, null)
@@ -651,7 +1077,7 @@ try {
   assert.equal(uncertainAssessment?.safeForSelectorRecovery, false)
 
   const fencePoll = await poll(fenceAcc.id, 'executor_fence_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(fencePoll.decision, 'blocked_unresolved_work')
   assert.equal(fencePoll.command, null)
@@ -688,7 +1114,7 @@ try {
   const vStall = await createReadyVehicle('Onix Travado 6h50')
   const stallJobId = enqueueJob(vStall, stallAcc.id, 1)
   const stallPoll = await poll(stallAcc.id, 'executor_stall_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(stallPoll.decision, 'dispatched')
   const stallStarted = await startBoundCommand(
@@ -780,7 +1206,7 @@ try {
   const stallUncertainId = enqueueJob(vStallUncertain, stallAcc.id, 1)
   db.prepare("UPDATE publication_jobs SET status='canceled' WHERE id=?").run(stallJobId)
   const stallPoll2 = await poll(stallAcc.id, 'executor_stall_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   await startBoundCommand(stallPoll2.command, 'executor_stall_001', 105, 'doc_stall_02')
   db.prepare(
@@ -824,9 +1250,9 @@ try {
     failJobId,
   )
 
-  // Attempt 1 on 2026.12.4 fails location validation -> job remains awaiting_confirmation, backoff starts!
+  // Attempt 1 on 2026.12.5 fails location validation -> job remains awaiting_confirmation, backoff starts!
   const failPoll1 = await poll(failAcc.id, 'executor_fail_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(failPoll1.decision, 'selector_recovery_dispatched')
   const failStart1 = await startBoundCommand(
@@ -846,7 +1272,7 @@ try {
       instanceId: 'executor_fail_001',
       policyRevision: policy.revision,
       extensionVersion: '0.14.0',
-      selectorConfigVersion: '2026.12.4',
+      selectorConfigVersion: '2026.12.5',
       filledCount: 14,
       totalCount: 15,
       imageCount: 1,
@@ -874,7 +1300,7 @@ try {
 
   // Immediate re-poll must respect backoff (no infinite loop!).
   const failBackoffPoll = await poll(failAcc.id, 'executor_fail_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(failBackoffPoll.command, null)
   assert.equal(failBackoffPoll.decision, 'blocked_unresolved_work')
@@ -884,7 +1310,7 @@ try {
     `UPDATE selector_recovery_validations SET completed_at=datetime('now','-10 minutes') WHERE social_account_id=?`,
   ).run(failAcc.id)
   const failPoll2 = await poll(failAcc.id, 'executor_fail_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(failPoll2.decision, 'selector_recovery_dispatched')
   await startBoundCommand(failPoll2.command, 'executor_fail_001', 107, 'doc_fail_02')
@@ -898,17 +1324,17 @@ try {
     'awaiting_confirmation',
   )
 
-  // Now attempts == MAX_VALIDATION_ATTEMPTS_PER_VERSION (2) on 2026.12.4 -> stopped until 2026.12.5!
+  // Now attempts == MAX_VALIDATION_ATTEMPTS_PER_VERSION (2) on 2026.12.5 -> stopped until 2026.12.6!
   assert.equal(MAX_VALIDATION_ATTEMPTS_PER_VERSION, 2)
   const failExhaustedPoll = await poll(failAcc.id, 'executor_fail_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(failExhaustedPoll.command, null)
   assert.equal(failExhaustedPoll.decision, 'blocked_unresolved_work')
 
-  // Loading an even newer selector version (2026.12.5) grants a fresh validation budget!
+  // Loading an even newer selector version (2026.12.6) grants a fresh validation budget!
   const failNextVersionPoll = await poll(failAcc.id, 'executor_fail_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(failNextVersionPoll.decision, 'selector_recovery_dispatched')
   assert.equal(failNextVersionPoll.command.commandPurpose, 'draft_validation')
@@ -930,7 +1356,7 @@ try {
      VALUES (?,?,'filling_started',?)`,
   ).run(owner.org, limitDoneId, JSON.stringify({ accountId: maeAcc.id }))
   const maeCapacityPoll = await poll(maeAcc.id, 'executor_mae_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(maeCapacityPoll.command, null)
   assert.equal(maeCapacityPoll.decision, 'blocked_capacity')
@@ -940,7 +1366,7 @@ try {
     owner.org,
   )
   const maeIntervalPoll = await poll(maeAcc.id, 'executor_mae_001', policy.revision, {
-    selectorConfigVersion: '2026.12.4',
+    selectorConfigVersion: '2026.12.5',
   })
   assert.equal(maeIntervalPoll.command, null)
   assert.equal(maeIntervalPoll.decision, 'blocked_interval')
@@ -948,7 +1374,7 @@ try {
   // Final observability verification on /api/operations/autonomy.
   const finalReport = await api('/operations/autonomy')
   const danielFinal = finalReport.profiles.find((p) => p.accountId === danielAcc.id)
-  assert.equal(danielFinal.executor.loadedSelectorVersion, '2026.12.4')
+  assert.equal(danielFinal.executor.loadedSelectorVersion, '2026.12.5')
   assert.equal(danielFinal.executor.selectorVersionOutdated, false)
   assert.equal(danielFinal.executor.recovery.lastValidation.status, 'passed')
   assert.equal(danielFinal.executor.recovery.lastValidation.fieldsConfirmed, 15)
