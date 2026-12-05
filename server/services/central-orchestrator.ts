@@ -33,6 +33,7 @@ import {
   abortDraftValidationInTx,
   evaluateSelectorRecoveryCandidate,
   recordDraftValidationStartedInTx,
+  updateDraftValidationExpectedPhotosInTx,
 } from './selector-recovery.ts'
 import { profileCapacity, parseSqliteTimestamp } from './profile-capacity.ts'
 import { calculateBackoff } from '../lib/retry.ts'
@@ -677,7 +678,9 @@ export function reconcileOrphanExecutionCommandsInTx(
       const restored = db
         .prepare(
           `UPDATE publication_jobs
-           SET status=?,started_at=NULL,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+           SET status=?,started_at=NULL,
+               last_lease_token=COALESCE(lease_token,last_lease_token),
+               lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
                execution_stage='',execution_stage_updated_at=NULL,
                recovery_state='validation_failed',recovery_attempts=COALESCE(recovery_attempts,0)+1,
                last_recovery_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
@@ -1561,7 +1564,7 @@ export function pollExecutionCommand(
             .prepare(
               `SELECT j.id,j.status,j.lease_token leaseToken,j.lease_expires_at leaseExpiresAt,
                j.execution_document_id executionDocumentId,j.publish_attempt_at publishAttemptAt,
-               j.fill_report fillReport,j.retry_count retryCount,
+               j.fill_report fillReport,j.recovery_state recoveryState,j.retry_count retryCount,
                COALESCE(j.max_retries,s.max_retries,3) maxRetries,
                v.status vehicleStatus,v.sold_at soldAt
                FROM publication_jobs j
@@ -1578,6 +1581,7 @@ export function pollExecutionCommand(
                 executionDocumentId: string | null
                 publishAttemptAt: string | null
                 fillReport: string | null
+                recoveryState: string | null
                 retryCount: number
                 maxRetries: number
                 vehicleStatus: string
@@ -1644,6 +1648,42 @@ export function pollExecutionCommand(
                   'fenced_uncertain',
                   `Veículo vendido durante perda de resposta de /start do trabalho #${startedJob.id}; trabalho bloqueado.`,
                   account.mode,
+                )
+              }
+              if (existingForAccount.commandPurpose === 'draft_validation') {
+                const restoreStatus =
+                  startedJob.recoveryState === 'validating_pending'
+                    ? 'pending'
+                    : 'awaiting_confirmation'
+                db.prepare(
+                  `UPDATE publication_jobs
+                   SET status=?,started_at=NULL,
+                       last_lease_token=COALESCE(lease_token,last_lease_token),
+                       lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+                       execution_stage='',execution_stage_updated_at=NULL,
+                       recovery_state='validation_failed',recovery_attempts=COALESCE(recovery_attempts,0)+1,
+                       last_recovery_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
+                     AND publish_attempt_at IS NULL`,
+                ).run(restoreStatus, startedJob.id, auth.organizationId, existingForAccount.reservationToken)
+                db.prepare(
+                  `UPDATE central_execution_commands
+                   SET delivery_state='revoked',completed_at=CURRENT_TIMESTAMP,
+                       decision_reason='start_response_lost_tab_closed',updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND delivery_state='started'`,
+                ).run(existingForAccount.id)
+                abortDraftValidationInTx(
+                  db,
+                  auth.organizationId,
+                  accountId,
+                  existingForAccount.commandUid,
+                  'start_response_lost_tab_closed',
+                )
+                return finishNoCommand(
+                  'selector_recovery_aborted',
+                  `Aba ${existingForAccount.tabId} encerrada durante validação em rascunho do trabalho #${startedJob.id}; estado original (${restoreStatus}) preservado.`,
+                  account.mode,
+                  { jobId: startedJob.id, restoreStatus },
                 )
               }
               const exhausted = startedJob.retryCount >= Math.max(1, startedJob.maxRetries)
@@ -2181,6 +2221,29 @@ export function acknowledgeExecutionCommand(
         )
       }
       const isDraftValidation = cmd.commandPurpose === 'draft_validation'
+      if (isDraftValidation && body.selectorConfigVersion !== undefined) {
+        const reportedAckVer = sanitizeVersionToken(body.selectorConfigVersion)
+        if (!reportedAckVer || reportedAckVer !== cmd.selectorConfigVersion) {
+          db.prepare(
+            `UPDATE central_execution_commands SET delivery_state='revoked',decision_reason='selector_version_mismatch_before_ack',updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+          ).run(cmd.id)
+          abortDraftValidationInTx(
+            db,
+            auth.organizationId,
+            accountId,
+            commandUid,
+            'selector_version_mismatch_before_ack',
+          )
+          db.exec('COMMIT')
+          inTx = false
+          throw new CentralCommandError(
+            409,
+            'Versão dos seletores reportada na confirmação diverge da versão autorizada para validação.',
+            'selector_version_mismatch',
+            { centralBlock: 'selector_version_mismatch' },
+          )
+        }
+      }
       const account = db
         .prepare(
           `SELECT a.automation_paused paused,a.automation_pause_source pauseSource,
@@ -2468,6 +2531,17 @@ export function startExecutionCommand(
     throw new CentralCommandError(404, 'Comando de execução não encontrado.', 'command_not_found')
 
   const isDraftValidation = cmd.commandPurpose === 'draft_validation'
+  if (isDraftValidation && body.selectorConfigVersion !== undefined) {
+    const reportedStartVer = sanitizeVersionToken(body.selectorConfigVersion)
+    if (!reportedStartVer || reportedStartVer !== cmd.selectorConfigVersion) {
+      throw new CentralCommandError(
+        409,
+        'Versão dos seletores reportada ao iniciar diverge da versão autorizada para validação.',
+        'selector_version_mismatch',
+        { centralBlock: 'selector_version_mismatch' },
+      )
+    }
+  }
   if (extensionAccount.automationPaused) {
     const pauseRow = db
       .prepare(
@@ -2852,6 +2926,9 @@ export function startExecutionCommand(
         )
 
       const isRecoveryValidation = liveCmd.commandPurpose === 'draft_validation'
+      if (isRecoveryValidation) {
+        updateDraftValidationExpectedPhotosInTx(db, auth.organizationId, commandUid, images.length)
+      }
       const campaignGroups = isRecoveryValidation
         ? {
             hasCampaignAssignments: false,
@@ -3141,6 +3218,9 @@ export function startExecutionCommand(
       : campaignGroups.hasCampaignAssignments
         ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
         : Boolean(settings?.fillGroups)
+    if (startIsDraftValidation) {
+      updateDraftValidationExpectedPhotosInTx(db, auth.organizationId, commandUid, images.length)
+    }
     deps.recordJobEvent(
       auth.organizationId,
       job.id,
@@ -3158,6 +3238,7 @@ export function startExecutionCommand(
           ? {
               commandPurpose: 'draft_validation',
               selectorConfigVersion: cmd.selectorConfigVersion,
+              expectedPhotoCount: images.length,
             }
           : {}),
         ...(campaignGroups.campaignId
@@ -3534,7 +3615,7 @@ export function completeExecutionCommand(
   org: number,
   jobId: number,
   leaseToken: string,
-  outcome: 'completed' | 'awaiting_confirmation' | 'retry_scheduled' | 'error' | 'fenced',
+  outcome: 'completed' | 'awaiting_confirmation' | 'retry_scheduled' | 'error' | 'fenced' | 'expired',
   reason = '',
 ): { updated: boolean; commandUid: string | null } {
   if (!leaseToken || !hasCentralCommandsTable(db)) return { updated: false, commandUid: null }
@@ -3555,7 +3636,8 @@ export function completeExecutionCommand(
       }
     | undefined
   if (!row) return { updated: false, commandUid: null }
-  const nextState = outcome === 'fenced' ? 'revoked' : 'completed'
+  const nextState =
+    outcome === 'fenced' ? 'revoked' : outcome === 'expired' ? 'expired' : 'completed'
   const cleanReason = reason.slice(0, 200)
   const result = db
     .prepare(

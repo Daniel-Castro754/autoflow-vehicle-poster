@@ -3893,6 +3893,16 @@
   }
 
   async function publishListing(beforeClick, checkPermission, jobId, documentId, options = {}) {
+    if (options?.validationOnly) {
+      // Defense in depth: draft validation must never reach the Publish click.
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        validationBlocked: true,
+        error: 'draft_validation_publish_blocked',
+      }
+    }
     const traceFn = typeof options?.trace === 'function' ? options.trace : () => {}
     const executionDocument = options?.executionDocument || location.pathname
     const dispatchKey = jobId ? 'job:' + jobId : documentId ? 'doc:' + documentId : ''
@@ -4478,10 +4488,12 @@
 
     trace('photos_started', { expected: expectedImageCount })
     let imageCount = await uploadImages(vehicle.images, trace)
-    const initialPhotoState = inspectPhotoUploadState(expectedImageCount)
+    let lastVerifiedPhotoState = inspectPhotoUploadState(expectedImageCount)
+    let lastVerifiedLocationState = null
+    let lastFormInvalidCount = null
     resultMap.set('Fotos', [
       'Fotos',
-      expectedImageCount > 0 && imageCount === expectedImageCount && initialPhotoState.verified,
+      expectedImageCount > 0 && imageCount === expectedImageCount && lastVerifiedPhotoState.verified,
     ])
     // Revalidate live DOM after photo upload in case Facebook re-rendered controls.
     revalidateAllFields()
@@ -4537,6 +4549,7 @@
       }
       revalidateAllFields()
       const currentPhotos = inspectPhotoUploadState(expectedImageCount)
+      lastVerifiedPhotoState = currentPhotos
       if ((imageCount < expectedImageCount || !currentPhotos.verified) && attempt === 0) {
         trace('photos_retry', {
           count: currentPhotos.acceptedPhotoCount ?? imageCount,
@@ -4545,6 +4558,7 @@
         })
         imageCount = await uploadImages(vehicle.images, trace)
         const afterRetryPhotos = inspectPhotoUploadState(expectedImageCount)
+        lastVerifiedPhotoState = afterRetryPhotos
         resultMap.set('Fotos', [
           'Fotos',
           expectedImageCount > 0 && imageCount === expectedImageCount && afterRetryPhotos.verified,
@@ -4568,10 +4582,14 @@
         typeof inspectPhotoUploadState === 'function'
           ? inspectPhotoUploadState(expectedImageCount)
           : {
+              inputFound: false,
               selectedFileCount: 0,
               acceptedPhotoCount: imageCount,
+              expectedCount: expectedImageCount,
               verified: expectedImageCount > 0 && imageCount === expectedImageCount,
             }
+      lastVerifiedPhotoState = photoState
+      lastFormInvalidCount = typeof formValidationIssues === 'function' ? formValidationIssues() : 0
       const liveAccepted =
         photoState.acceptedPhotoCount !== null ? photoState.acceptedPhotoCount : imageCount
       // Strictly separate selected files in <input type="file"> from photos actually accepted by Facebook.
@@ -4610,6 +4628,7 @@
     }
     const verifyLocation = () => {
       const state = inspectCurrentLocation()
+      lastVerifiedLocationState = state
       resultMap.set('Localização', ['Localização', state.ok, !state.controlFound])
       trace('location_checked', {
         controlFound: state.controlFound,
@@ -4875,25 +4894,91 @@
     })
     if (!jobId) return true
     trace('form_finished', { count: imageCount, expected: expectedImageCount })
+    const labelToKey = new Map([
+      ...fieldSteps.map((field) => [field.label, field.key]),
+      ['Fotos', 'photos'],
+    ])
+    const currentPath = String(location?.pathname || '')
+      .replace(/\/+$/, '')
+      .toLowerCase()
+    const offCreateFormUrl =
+      Boolean(currentPath) &&
+      currentPath !== '/marketplace/create/vehicle' &&
+      currentPath !== '/marketplace/create'
+    const unexpectedPublishUrl =
+      validationOnly &&
+      offCreateFormUrl &&
+      /\/marketplace\/(?:item\/|you\/selling|selling|you\/dashboard)/i.test(currentPath)
+    const unexpectedPublishSignal =
+      validationOnly && Boolean(published || publishAttempted || unexpectedPublishUrl)
+    if (unexpectedPublishSignal) {
+      flowIssues.push(
+        'Sinal inesperado de publicação detectado durante validação em rascunho; evidências preservadas integralmente para reconciliação.',
+      )
+    }
+    const finalLocationState = lastVerifiedLocationState || inspectCurrentLocation()
+    const finalPhotoState = lastVerifiedPhotoState || inspectPhotoUploadState(expectedImageCount)
+    const finalFormInvalidCount =
+      lastFormInvalidCount !== null
+        ? lastFormInvalidCount
+        : typeof formValidationIssues === 'function'
+          ? formValidationIssues()
+          : 0
     const draftValidation = validationOnly
       ? {
           fieldsConfirmed: results.length - missing.length,
           fieldsTotal: results.length,
           locationOk:
+            Boolean(finalLocationState?.ok) &&
             !missing.some((item) => /localiz|location/i.test(String(item))) &&
             !flowIssues.some((issue) => /localiz|location/i.test(String(issue))),
+          locationEvidence: finalLocationState
+            ? {
+                controlFound: Boolean(finalLocationState.controlFound),
+                matched: Boolean(finalLocationState.ok),
+                invalid: Boolean(finalLocationState.invalid),
+                nativeValid: Number(finalLocationState.nativeValid) || 0,
+                proofState: Number(finalLocationState.proofState) || 0,
+                geoKind: Number(finalLocationState.geoKind) || 0,
+                matchMode: Number(finalLocationState.matchMode) || 0,
+                listOpen: Boolean(finalLocationState.listOpen),
+                listBusy: Boolean(finalLocationState.listBusy),
+              }
+            : null,
           optionsOk:
             notFoundFields.length === 0 &&
             !missing.some((item) =>
-              /tipo|ano|fabricante|combust|câmbio|cambio|condi/i.test(String(item)),
+              /tipo|ano|fabricante|combust|câmbio|cambio|carrocer|condi/i.test(String(item)),
             ),
           dependenciesOk: !missing.some((item) => /tipo|ano|fabricante|modelo/i.test(String(item))),
-          photosOk: expectedImageCount > 0 ? imageCount >= expectedImageCount : imageCount >= 0,
-          nativeFormValid:
-            flowIssues.length === 0 &&
-            (typeof formValidationIssues !== 'function' || formValidationIssues() === 0),
+          photosOk: Boolean(
+            expectedImageCount > 0 &&
+              imageCount === expectedImageCount &&
+              finalPhotoState?.verified &&
+              finalPhotoState?.acceptedPhotoCount === expectedImageCount,
+          ),
+          photoEvidence: {
+            expectedCount: expectedImageCount,
+            selectedCount: Number(finalPhotoState?.selectedFileCount) || 0,
+            acceptedCount:
+              finalPhotoState?.acceptedPhotoCount === null ||
+              finalPhotoState?.acceptedPhotoCount === undefined
+                ? null
+                : Number(finalPhotoState.acceptedPhotoCount),
+            verified: Boolean(finalPhotoState?.verified),
+            uploadCompleted: Boolean(
+              expectedImageCount > 0 &&
+                imageCount === expectedImageCount &&
+                finalPhotoState?.verified &&
+                finalPhotoState?.acceptedPhotoCount === expectedImageCount,
+            ),
+            inputFound: Boolean(finalPhotoState?.inputFound),
+          },
+          nativeFormValid: flowIssues.length === 0 && finalFormInvalidCount === 0,
+          formInvalidCount: finalFormInvalidCount,
           groupsStageRecognized: Boolean(advanced),
           missingFields: [...new Set([...missing, ...notFoundFields])],
+          unexpectedPublishSignal,
         }
       : undefined
     return reportResult({
@@ -4906,14 +4991,22 @@
         totalCount: results.length,
         imageCount,
         missing,
-        fields: results.map((item) => ({ name: item[0], ok: Boolean(item[1]) })),
+        fields: results.map((item) => ({
+          key: labelToKey.get(item[0]) || item[0],
+          name: item[0],
+          ok: Boolean(item[1]),
+          ...(item[2] ? { notFound: true } : {}),
+        })),
         advanced,
         selectedGroups,
         missingGroups,
-        published: validationOnly ? false : published,
-        publishAttempted: validationOnly ? false : publishAttempted,
+        // Never mask unexpected publication signals in draft_validation: preserve true observed
+        // values so the server fences and reconciles instead of hiding real external side effects.
+        published,
+        publishAttempted,
         flowIssues,
-        resultUrl: !validationOnly && published ? location.href : '',
+        resultUrl: published || publishAttempted || unexpectedPublishUrl ? location.href : '',
+        ...(unexpectedPublishSignal ? { unexpectedPublishSignal: true } : {}),
         layoutDriftSuspected,
         notFoundFields,
         selectorConfigVersion: selectorHealth.configVersion,

@@ -2,8 +2,10 @@ import type { DatabaseSync } from 'node:sqlite'
 import {
   classifyJobReconciliation,
   fullHistoryPublicationMayExist,
+  isPublicationResultUrl,
   type JobReconciliationAssessment,
 } from './execution-reconciliation.ts'
+import { selectedPublicationPhotoIds } from './photo-curation.ts'
 import { openResultConflict } from './result-conflicts.ts'
 import {
   closeSelectorCircuitBreaker,
@@ -20,6 +22,192 @@ import { parseSqliteTimestamp } from './profile-capacity.ts'
 
 export const MAX_VALIDATION_ATTEMPTS_PER_VERSION = 2
 export const VALIDATION_BACKOFF_MS = [0, 5 * 60 * 1000] as const
+
+export type CanonicalFormFieldKey =
+  | 'vehicleType'
+  | 'year'
+  | 'make'
+  | 'model'
+  | 'mileage'
+  | 'price'
+  | 'transmission'
+  | 'fuelType'
+  | 'bodyType'
+  | 'condition'
+  | 'exteriorColor'
+  | 'interiorColor'
+  | 'description'
+  | 'location'
+  | 'photos'
+
+export const AUTOMOBILE_REQUIRED_FIELDS: readonly CanonicalFormFieldKey[] = [
+  'vehicleType',
+  'year',
+  'make',
+  'model',
+  'mileage',
+  'price',
+  'transmission',
+  'fuelType',
+  'bodyType',
+  'condition',
+  'exteriorColor',
+  'interiorColor',
+  'description',
+  'location',
+  'photos',
+] as const
+
+const NON_AUTOMOBILE_REQUIRED_FIELDS: readonly CanonicalFormFieldKey[] = [
+  'vehicleType',
+  'year',
+  'make',
+  'model',
+  'mileage',
+  'price',
+  'condition',
+  'description',
+  'location',
+  'photos',
+] as const
+
+const AUTOMOBILE_OPTION_FIELDS: readonly CanonicalFormFieldKey[] = [
+  'vehicleType',
+  'year',
+  'make',
+  'transmission',
+  'fuelType',
+  'bodyType',
+  'condition',
+] as const
+
+const NON_AUTOMOBILE_OPTION_FIELDS: readonly CanonicalFormFieldKey[] = [
+  'vehicleType',
+  'year',
+  'make',
+  'condition',
+] as const
+
+const DEPENDENCY_FIELDS: readonly CanonicalFormFieldKey[] = [
+  'vehicleType',
+  'year',
+  'make',
+  'model',
+] as const
+
+const FIELD_LABELS_PT: Record<CanonicalFormFieldKey, string> = {
+  vehicleType: 'Tipo de veículo',
+  year: 'Ano',
+  make: 'Fabricante',
+  model: 'Modelo',
+  mileage: 'Quilometragem',
+  price: 'Preço',
+  transmission: 'Câmbio',
+  fuelType: 'Combustível',
+  bodyType: 'Carroceria',
+  condition: 'Condição do veículo',
+  exteriorColor: 'Cor externa',
+  interiorColor: 'Cor interna',
+  description: 'Descrição',
+  location: 'Localização',
+  photos: 'Fotos',
+}
+
+const FIELD_ALIAS_MAP: Record<string, CanonicalFormFieldKey> = {
+  vehicletype: 'vehicleType',
+  'vehicle type': 'vehicleType',
+  'tipo de veiculo': 'vehicleType',
+  tipo: 'vehicleType',
+  year: 'year',
+  ano: 'year',
+  make: 'make',
+  fabricante: 'make',
+  marca: 'make',
+  model: 'model',
+  modelo: 'model',
+  mileage: 'mileage',
+  km: 'mileage',
+  quilometragem: 'mileage',
+  price: 'price',
+  preco: 'price',
+  transmission: 'transmission',
+  cambio: 'transmission',
+  transmissao: 'transmission',
+  fueltype: 'fuelType',
+  fuel: 'fuelType',
+  combustivel: 'fuelType',
+  'tipo de combustivel': 'fuelType',
+  bodytype: 'bodyType',
+  'body style': 'bodyType',
+  carroceria: 'bodyType',
+  'estilo da carroceria': 'bodyType',
+  condition: 'condition',
+  vehiclecondition: 'condition',
+  'vehicle condition': 'condition',
+  condicao: 'condition',
+  'condicao do veiculo': 'condition',
+  exteriorcolor: 'exteriorColor',
+  'exterior color': 'exteriorColor',
+  'cor externa': 'exteriorColor',
+  interiorcolor: 'interiorColor',
+  'interior color': 'interiorColor',
+  'cor interna': 'interiorColor',
+  description: 'description',
+  descricao: 'description',
+  location: 'location',
+  localizacao: 'location',
+  photos: 'photos',
+  photo: 'photos',
+  fotos: 'photos',
+  fotografias: 'photos',
+  images: 'photos',
+  imagens: 'photos',
+}
+
+function normalizeToken(value: unknown): string {
+  return String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+export function canonicalizeFormField(value: unknown): CanonicalFormFieldKey | null {
+  const normalized = normalizeToken(value)
+  if (!normalized) return null
+  return FIELD_ALIAS_MAP[normalized] ?? null
+}
+
+export function expectedFormContractForVehicle(vehicleType?: string | null): {
+  kind: 'automobile' | 'other_vehicle'
+  requiredFields: readonly CanonicalFormFieldKey[]
+  optionFields: readonly CanonicalFormFieldKey[]
+  dependencyFields: readonly CanonicalFormFieldKey[]
+} {
+  const norm = normalizeToken(vehicleType)
+  const isNonAutomobile =
+    Boolean(norm) &&
+    /(moto|motociclet|quadriciclo|barco|lancha|jet\s*ski|trailer|reboque|motorhome|camper|powersport)/i.test(
+      norm,
+    ) &&
+    !/(carro|picape|automov|caminhonet|suv|seda|hatch|van|utilitario)/i.test(norm)
+
+  if (isNonAutomobile) {
+    return {
+      kind: 'other_vehicle',
+      requiredFields: NON_AUTOMOBILE_REQUIRED_FIELDS,
+      optionFields: NON_AUTOMOBILE_OPTION_FIELDS,
+      dependencyFields: DEPENDENCY_FIELDS,
+    }
+  }
+  return {
+    kind: 'automobile',
+    requiredFields: AUTOMOBILE_REQUIRED_FIELDS,
+    optionFields: AUTOMOBILE_OPTION_FIELDS,
+    dependencyFields: DEPENDENCY_FIELDS,
+  }
+}
 
 export type SelectorRecoveryDecision =
   | {
@@ -67,6 +255,17 @@ export type DraftValidationVerdict = {
   failureReason: string
 }
 
+export type DraftValidationEvaluationContext = {
+  expectedPhotoCount: number
+  vehicleType?: string | null
+  expectedSelectorVersion?: string | null
+  previousSelectorVersion?: string | null
+  workerSelectorConfigVersion?: string | null
+  resultUrl?: string | null
+  unexpectedPublishSignal?: boolean
+  diagnostics?: unknown[]
+}
+
 export type LatestValidationRecord = {
   id: number
   jobId: number | null
@@ -108,6 +307,65 @@ function hasRecoveryColumns(db: DatabaseSync): boolean {
     return cols.some((c) => c.name === 'recovery_state')
   } catch {
     return false
+  }
+}
+
+export function resolveExpectedJobPhotoCount(
+  db: DatabaseSync,
+  organizationId: number,
+  jobId: number,
+  vehicleId: number,
+  commandUid?: string,
+): number {
+  if (commandUid && hasValidationTable(db)) {
+    try {
+      const row = db
+        .prepare(
+          `SELECT evidence_json evidenceJson
+           FROM selector_recovery_validations
+           WHERE organization_id=? AND command_uid=?
+           ORDER BY id DESC LIMIT 1`,
+        )
+        .get(organizationId, commandUid) as { evidenceJson?: string } | undefined
+      if (row?.evidenceJson) {
+        const parsed = JSON.parse(row.evidenceJson) as Record<string, unknown>
+        const recorded = Number(parsed.expectedPhotoCount)
+        if (Number.isSafeInteger(recorded) && recorded >= 1 && recorded <= 20) {
+          return recorded
+        }
+      }
+    } catch {
+      // Fall through to event/selection resolution.
+    }
+  }
+  if (commandUid) {
+    try {
+      const evt = db
+        .prepare(
+          `SELECT details FROM publication_job_events
+           WHERE organization_id=? AND publication_job_id=? AND event_type='draft_validation_started'
+           ORDER BY id DESC LIMIT 5`,
+        )
+        .all(organizationId, jobId) as Array<{ details: string }>
+      for (const item of evt) {
+        const parsed = JSON.parse(item.details || '{}') as Record<string, unknown>
+        if (parsed.commandUid === commandUid) {
+          const recorded = Number(parsed.expectedPhotoCount)
+          if (Number.isSafeInteger(recorded) && recorded >= 1 && recorded <= 20) {
+            return recorded
+          }
+        }
+      }
+    } catch {
+      // Fall through to authoritative curated selection.
+    }
+  }
+  try {
+    const selected = selectedPublicationPhotoIds(db, organizationId, vehicleId)
+    return Math.min(20, Math.max(0, selected.length))
+  } catch {
+    // Fail closed on photo curation conflict or empty inventory (0 fails validation).
+    return 0
   }
 }
 
@@ -248,6 +506,27 @@ export function evaluateSelectorRecoveryCandidate(
       blockingJobId: uncertain.job.id,
       classification: 'publication_uncertain',
       reason: uncertain.assessment.reason,
+    }
+  }
+
+  // Hard fence: ANY unresolved account-level platform restriction (checkpoint, auth, account
+  // restriction, Facebook publish limit) blocks selector recovery on this profile.
+  const platformRestricted = reviewAssessments.find(
+    (entry) =>
+      entry.assessment.classification === 'platform_restriction' &&
+      !entry.assessment.evidence.vehicleSold,
+  )
+  if (platformRestricted) {
+    return {
+      eligible: false,
+      state: 'not_recoverable',
+      previousSelectorVersion: platformRestricted.assessment.failedSelectorVersion,
+      loadedSelectorVersion: loadedSelectorVersion || null,
+      attemptsSoFar: 0,
+      nextEligibleAt: null,
+      blockingJobId: platformRestricted.job.id,
+      classification: 'platform_restriction',
+      reason: platformRestricted.assessment.reason,
     }
   }
 
@@ -574,6 +853,154 @@ export function evaluateSelectorRecoveryCandidate(
   }
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function truthyFlag(value: unknown): boolean {
+  return value === true || value === 1
+}
+
+function falsyFlag(value: unknown): boolean {
+  return value === false || value === 0
+}
+
+function extractLocationProofFromDiagnostics(
+  diagnostics: unknown[] | undefined,
+): Record<string, unknown> | null {
+  if (!Array.isArray(diagnostics)) return null
+  for (let i = diagnostics.length - 1; i >= 0; i--) {
+    const entry = asRecord(diagnostics[i])
+    if (!entry) continue
+    if (entry.step === 'location_checked' || entry.event === 'location_checked') {
+      return {
+        controlFound: entry.controlFound,
+        matched: entry.matched,
+        invalid: entry.locationInvalid,
+        nativeValid: entry.locationNativeValid,
+        proofState: entry.locationProofState,
+        geoKind: entry.locationGeoKind,
+        matchMode: entry.locationMatchMode,
+      }
+    }
+  }
+  return null
+}
+
+function evaluateLocationProof(proof: Record<string, unknown> | null): {
+  ok: boolean
+  reason: string
+} {
+  if (!proof) {
+    return {
+      ok: false,
+      reason: 'Evidência geográfica de localização ausente no relatório de validação.',
+    }
+  }
+  const controlFound = truthyFlag(proof.controlFound)
+  const matched = truthyFlag(proof.matched) || truthyFlag(proof.ok)
+  const invalid = truthyFlag(proof.invalid)
+  const listOpen = truthyFlag(proof.listOpen)
+  const listBusy = truthyFlag(proof.listBusy)
+  const nativeValidNum =
+    typeof proof.nativeValid === 'boolean' ? (proof.nativeValid ? 1 : 0) : Number(proof.nativeValid)
+  const proofStateNum = Number(proof.proofState)
+  const matchModeNum = Number(proof.matchMode)
+  const geoKindOk =
+    proof.geoKind === 1 ||
+    (typeof proof.geoKind === 'string' && /^(city|cidade|municipality)$/i.test(proof.geoKind))
+
+  if (!controlFound)
+    return { ok: false, reason: 'Controle de localização não foi comprovado no DOM.' }
+  if (invalid)
+    return { ok: false, reason: 'Validação nativa do Facebook marcou a localização como inválida.' }
+  if (listOpen || listBusy)
+    return { ok: false, reason: 'Lista de sugestões de localização permaneceu aberta ou ocupada.' }
+  if (!matched) return { ok: false, reason: 'Valor da localização não foi confirmado.' }
+  if (!Number.isFinite(nativeValidNum) || nativeValidNum < 1)
+    return { ok: false, reason: 'Validação nativa da localização não foi comprovada.' }
+  if (!Number.isFinite(proofStateNum) || proofStateNum < 1)
+    return {
+      ok: false,
+      reason: 'Localização sem comprovação geográfica de seleção/sugestão (proofState ausente).',
+    }
+  if (!geoKindOk)
+    return {
+      ok: false,
+      reason: 'Tipo geográfico da localização não foi confirmado como cidade/município.',
+    }
+  if (!Number.isFinite(matchModeNum) || matchModeNum < 1)
+    return { ok: false, reason: 'Modo de correspondência da localização não confirmado.' }
+  return { ok: true, reason: '' }
+}
+
+function evaluatePhotoEvidence(
+  photoEvidence: Record<string, unknown> | null,
+  reportedImageCount: number,
+  expectedPhotoCount: number,
+  photosFieldConfirmed: boolean,
+  rawPhotosOk: unknown,
+): { ok: boolean; reason: string } {
+  if (!Number.isSafeInteger(expectedPhotoCount) || expectedPhotoCount < 1) {
+    return {
+      ok: false,
+      reason: 'Seleção esperada de fotografias do trabalho não foi comprovada (>= 1 foto obrigatória).',
+    }
+  }
+  if (rawPhotosOk === false) {
+    return { ok: false, reason: 'Executor reportou falha no upload/aceitação das fotografias.' }
+  }
+  if (!photosFieldConfirmed) {
+    return { ok: false, reason: 'Campo Fotos não foi positivamente confirmado no relatório.' }
+  }
+  if (!Number.isSafeInteger(reportedImageCount) || reportedImageCount !== expectedPhotoCount) {
+    return {
+      ok: false,
+      reason: `Quantidade de fotos confirmadas (${reportedImageCount}) diverge da seleção atribuída ao trabalho (${expectedPhotoCount}).`,
+    }
+  }
+  if (!photoEvidence) {
+    return {
+      ok: false,
+      reason: 'Evidência detalhada de upload/aceitação de fotografias ausente no relatório.',
+    }
+  }
+  const evExpected = Number(photoEvidence.expectedCount)
+  const evAccepted = Number(photoEvidence.acceptedCount)
+  const evSelected = Number(photoEvidence.selectedCount)
+  const uploadCompleted = photoEvidence.uploadCompleted === true
+  const verified = photoEvidence.verified === true
+  const inputFound = photoEvidence.inputFound !== false
+
+  if (!Number.isSafeInteger(evExpected) || evExpected !== expectedPhotoCount) {
+    return {
+      ok: false,
+      reason: `Total de fotos esperado reportado (${photoEvidence.expectedCount ?? 'ausente'}) diverge do atribuído ao trabalho (${expectedPhotoCount}).`,
+    }
+  }
+  if (!Number.isSafeInteger(evAccepted) || evAccepted !== expectedPhotoCount) {
+    return {
+      ok: false,
+      reason: `Fotos aceitas pelo Facebook (${photoEvidence.acceptedCount ?? 'ausente'}) inferiores ao esperado (${expectedPhotoCount}).`,
+    }
+  }
+  if (!Number.isSafeInteger(evSelected) || evSelected < expectedPhotoCount) {
+    return {
+      ok: false,
+      reason: `Arquivos selecionados para upload (${photoEvidence.selectedCount ?? 'ausente'}) inconsistentes com ${expectedPhotoCount} foto(s) esperadas.`,
+    }
+  }
+  if (!inputFound || !verified || !uploadCompleted) {
+    return {
+      ok: false,
+      reason: 'Conclusão e verificação do upload das fotografias no Marketplace não confirmadas.',
+    }
+  }
+  return { ok: true, reason: '' }
+}
+
 export function evaluateDraftValidationReport(
   report: {
     filledCount: number
@@ -587,97 +1014,267 @@ export function evaluateDraftValidationReport(
     publishAttempted: boolean
     layoutDriftSuspected: boolean
     fields: unknown[]
+    selectorConfigVersion?: string
+    resultUrl?: string
+    diagnostics?: unknown[]
   },
   selectorHealth: SelectorHealthReport,
   rawDraftValidation: unknown,
-  expectedPhotoCount = 0,
+  expectedPhotoOrContext: number | DraftValidationEvaluationContext = 0,
 ): DraftValidationVerdict {
-  const raw =
-    rawDraftValidation &&
-    typeof rawDraftValidation === 'object' &&
-    !Array.isArray(rawDraftValidation)
-      ? (rawDraftValidation as Record<string, unknown>)
-      : {}
+  const ctx: DraftValidationEvaluationContext =
+    typeof expectedPhotoOrContext === 'number'
+      ? { expectedPhotoCount: expectedPhotoOrContext }
+      : expectedPhotoOrContext
 
-  const fieldsConfirmed = Math.max(0, Number(raw.fieldsConfirmed ?? report.filledCount) || 0)
-  const fieldsTotal = Math.max(0, Number(raw.fieldsTotal ?? report.totalCount) || 0)
-  const missingFields = Array.from(
-    new Set([
-      ...(Array.isArray(raw.missingFields) ? raw.missingFields.map(String) : []),
-      ...report.missing,
-      ...report.notFoundFields,
-    ]),
-  ).slice(0, 30)
-
-  const fieldEntries = Array.isArray(report.fields)
-    ? (report.fields as Array<Record<string, unknown>>)
-    : []
-  const fieldFilled = (key: string) => {
-    const entry = fieldEntries.find(
-      (f) => String(f?.key || f?.field || f?.name || '').toLowerCase() === key.toLowerCase(),
-    )
-    return entry ? entry.status === 'filled' || entry.ok === true || entry.confirmed === true : null
-  }
-
-  const locationMissing = missingFields.some((f) => /localiz|location/i.test(f))
-  const locationFlowIssue = report.flowIssues.some((issue) => /localiz|location/i.test(issue))
-  const locationOk =
-    typeof raw.locationOk === 'boolean'
-      ? raw.locationOk
-      : !locationMissing && !locationFlowIssue && fieldFilled('location') !== false
-
-  const optionsOk =
-    typeof raw.optionsOk === 'boolean'
-      ? raw.optionsOk
-      : !report.notFoundFields.length &&
-        !missingFields.some((f) =>
-          /tipo|vehicleType|ano|year|fabricante|make|combust|fuel|câmbio|cambio|transmission|condi/i.test(
-            f,
-          ),
-        )
-
-  const dependenciesOk =
-    typeof raw.dependenciesOk === 'boolean'
-      ? raw.dependenciesOk
-      : !missingFields.some((f) =>
-          /tipo|vehicleType|ano|year|fabricante|make|modelo|model/i.test(f),
-        )
-
-  const photosOk =
-    typeof raw.photosOk === 'boolean'
-      ? raw.photosOk
-      : expectedPhotoCount > 0
-        ? report.imageCount >= Math.min(expectedPhotoCount, 1)
-        : report.imageCount >= 0
-
-  const nativeFormValid =
-    typeof raw.nativeFormValid === 'boolean' ? raw.nativeFormValid : report.flowIssues.length === 0
-
-  const groupsStageRecognized =
-    typeof raw.groupsStageRecognized === 'boolean'
-      ? raw.groupsStageRecognized
-      : report.advanced === true
+  const raw = asRecord(rawDraftValidation) ?? {}
+  const contract = expectedFormContractForVehicle(ctx.vehicleType)
+  const expectedFieldCount = contract.requiredFields.length
+  const expectedFieldSet = new Set<CanonicalFormFieldKey>(contract.requiredFields)
 
   const reasons: string[] = []
-  if (report.published || report.publishAttempted)
-    reasons.push('Publicação foi tentada durante modo de validação em rascunho.')
-  if (fieldsTotal <= 0 || fieldsConfirmed < fieldsTotal)
-    reasons.push(`Campos confirmados insuficientes (${fieldsConfirmed}/${fieldsTotal}).`)
-  if (missingFields.length > 0)
-    reasons.push(`Campos pendentes ou não encontrados: ${missingFields.join(', ')}.`)
-  if (!locationOk) reasons.push('Localização não foi confirmada como geograficamente válida.')
-  if (!optionsOk) reasons.push('Seleção efetiva das opções do formulário não foi confirmada.')
-  if (!dependenciesOk)
-    reasons.push('Dependência entre tipo de veículo, ano, fabricante e modelo falhou.')
-  if (!photosOk) reasons.push('Upload/aceitação de fotos não confirmado.')
-  if (!nativeFormValid)
+  const contradictions: string[] = []
+
+  const reportedMissingCanonical = new Set<CanonicalFormFieldKey>()
+  const reportedMissingRaw = [
+    ...(Array.isArray(raw.missingFields) ? raw.missingFields.map(String) : []),
+    ...report.missing,
+    ...report.notFoundFields,
+  ]
+  for (const label of reportedMissingRaw) {
+    const canon = canonicalizeFormField(label)
+    if (canon) reportedMissingCanonical.add(canon)
+  }
+
+  const fieldEntries = Array.isArray(report.fields) ? report.fields : []
+  const seenCanonical = new Set<CanonicalFormFieldKey>()
+  const duplicateFields: string[] = []
+  const invalidFieldEntries: string[] = []
+  const confirmedCanonical = new Set<CanonicalFormFieldKey>()
+
+  if (fieldEntries.length === 0) {
+    reasons.push('Relatório detalhado dos campos preenchidos ausente.')
+  } else {
+    for (const rawEntry of fieldEntries) {
+      const entry = asRecord(rawEntry)
+      if (!entry) {
+        invalidFieldEntries.push('(entrada inválida)')
+        continue
+      }
+      const rawName = entry.key ?? entry.field ?? entry.name
+      const canon = canonicalizeFormField(rawName)
+      if (!canon) {
+        invalidFieldEntries.push(String(rawName || '(vazio)').slice(0, 40))
+        continue
+      }
+      if (seenCanonical.has(canon)) {
+        duplicateFields.push(FIELD_LABELS_PT[canon])
+        continue
+      }
+      seenCanonical.add(canon)
+
+      const positiveFlag =
+        entry.ok === true || entry.confirmed === true || entry.status === 'filled'
+      const negativeFlag =
+        entry.ok === false ||
+        entry.confirmed === false ||
+        entry.notFound === true ||
+        entry.status === 'missing' ||
+        entry.status === 'failed'
+
+      if (positiveFlag && negativeFlag) {
+        contradictions.push(`Campo "${FIELD_LABELS_PT[canon]}" com sinal positivo e negativo simultâneo.`)
+        continue
+      }
+      if (positiveFlag && reportedMissingCanonical.has(canon)) {
+        contradictions.push(
+          `Campo "${FIELD_LABELS_PT[canon]}" marcado como confirmado mas listado como ausente.`,
+        )
+        continue
+      }
+      if (positiveFlag && expectedFieldSet.has(canon)) {
+        confirmedCanonical.add(canon)
+      }
+    }
+  }
+
+  const missingRequired = contract.requiredFields
+    .filter((key) => !confirmedCanonical.has(key))
+    .map((key) => FIELD_LABELS_PT[key])
+
+  const missingFields = Array.from(new Set([...reportedMissingRaw, ...missingRequired])).slice(0, 30)
+
+  const fieldsConfirmed = confirmedCanonical.size
+  const fieldsTotal = expectedFieldCount
+
+  const unexpectedPublishUrl =
+    isPublicationResultUrl(ctx.resultUrl) || isPublicationResultUrl(report.resultUrl)
+  if (
+    report.published ||
+    report.publishAttempted ||
+    ctx.unexpectedPublishSignal === true ||
+    unexpectedPublishUrl
+  ) {
+    reasons.push('Sinal inesperado de publicação ou tentativa de publicação durante validação em rascunho.')
+  }
+
+  if (duplicateFields.length > 0) {
+    reasons.push(`Campos duplicados no relatório: ${Array.from(new Set(duplicateFields)).join(', ')}.`)
+  }
+  if (invalidFieldEntries.length > 0) {
+    reasons.push(`Entradas de campo inválidas ou desconhecidas: ${invalidFieldEntries.slice(0, 5).join(', ')}.`)
+  }
+  if (contradictions.length > 0) {
+    reasons.push(`Evidências contraditórias: ${contradictions.join(' ')}`)
+  }
+
+  // Strict cross-check of totals: reject truncated reports (e.g. 1/1), mismatched totals,
+  // or inconsistent filled counts.
+  const reportedTotalCount = Number(report.totalCount)
+  const reportedFilledCount = Number(report.filledCount)
+  const rawFieldsTotal = raw.fieldsTotal !== undefined ? Number(raw.fieldsTotal) : null
+  const rawFieldsConfirmed = raw.fieldsConfirmed !== undefined ? Number(raw.fieldsConfirmed) : null
+
+  if (
+    fieldEntries.length !== expectedFieldCount ||
+    reportedTotalCount !== expectedFieldCount ||
+    (rawFieldsTotal !== null && rawFieldsTotal !== expectedFieldCount)
+  ) {
     reasons.push(
-      `Validação nativa do formulário acusou pendências (${report.flowIssues.join('; ') || 'erro de validação'}).`,
+      `Total de campos inconsistente com o contrato (${reportedTotalCount}/${expectedFieldCount} esperados; entradas=${fieldEntries.length}).`,
     )
-  if (!groupsStageRecognized)
-    reasons.push('Etapa de grupos/audiência (Avançar) não foi reconhecida.')
-  if (report.layoutDriftSuspected || selectorHealth.severe)
+  }
+  if (
+    reportedFilledCount !== fieldsConfirmed ||
+    (rawFieldsConfirmed !== null && rawFieldsConfirmed !== fieldsConfirmed)
+  ) {
+    reasons.push(
+      `Contagem de campos confirmados inconsistente (reportado=${reportedFilledCount}, comprovado=${fieldsConfirmed}).`,
+    )
+  }
+  if (fieldsConfirmed < expectedFieldCount) {
+    reasons.push(`Campos obrigatórios confirmados insuficientes (${fieldsConfirmed}/${expectedFieldCount}).`)
+  }
+  if (missingFields.length > 0) {
+    reasons.push(`Campos pendentes ou não encontrados: ${missingFields.join(', ')}.`)
+  }
+
+  // Independent geographical location verification (never accept absence of error alone).
+  const locationMissing =
+    !confirmedCanonical.has('location') ||
+    reportedMissingCanonical.has('location') ||
+    missingFields.some((f) => /localiz|location/i.test(f))
+  const locationFlowIssue = report.flowIssues.some((issue) => /localiz|location/i.test(issue))
+  const rawLocationProof =
+    asRecord(raw.locationEvidence) ??
+    extractLocationProofFromDiagnostics(ctx.diagnostics ?? report.diagnostics)
+  const locationProofEval = evaluateLocationProof(rawLocationProof)
+  const locationOk =
+    raw.locationOk !== false && !locationMissing && !locationFlowIssue && locationProofEval.ok
+  if (!locationOk) {
+    reasons.push(
+      locationProofEval.reason || 'Localização não foi confirmada como geograficamente válida.',
+    )
+  }
+
+  // Independent verification of combobox/option fields.
+  const allOptionsConfirmed = contract.optionFields.every((key) => confirmedCanonical.has(key))
+  const optionsOk =
+    raw.optionsOk !== false && report.notFoundFields.length === 0 && allOptionsConfirmed
+  if (!optionsOk) {
+    reasons.push('Seleção efetiva de todas as opções obrigatórias do formulário não foi comprovada.')
+  }
+
+  // Independent verification of dependent vehicle fields (vehicleType -> year -> make -> model).
+  const allDependenciesConfirmed = contract.dependencyFields.every((key) =>
+    confirmedCanonical.has(key),
+  )
+  const dependenciesOk = raw.dependenciesOk !== false && allDependenciesConfirmed
+  if (!dependenciesOk) {
+    reasons.push('Dependência entre tipo de veículo, ano, fabricante e modelo não foi confirmada.')
+  }
+
+  // Strict photo selection and upload completion verification (NEVER fallback to 1 photo!).
+  const photoEval = evaluatePhotoEvidence(
+    asRecord(raw.photoEvidence),
+    Number(report.imageCount),
+    ctx.expectedPhotoCount,
+    confirmedCanonical.has('photos') && !reportedMissingCanonical.has('photos'),
+    raw.photosOk,
+  )
+  const photosOk = photoEval.ok
+  if (!photosOk) {
+    reasons.push(photoEval.reason)
+  }
+
+  // Native form validation requires explicit positive confirmation (never default to true on silence).
+  const rawFormInvalidCount =
+    raw.formInvalidCount !== undefined ? Number(raw.formInvalidCount) : null
+  const formInvalidCountBad =
+    rawFormInvalidCount !== null &&
+    (!Number.isFinite(rawFormInvalidCount) || rawFormInvalidCount > 0)
+  const nativeFormValid =
+    raw.nativeFormValid === true && report.flowIssues.length === 0 && !formInvalidCountBad
+  if (!nativeFormValid) {
+    reasons.push(
+      `Validação nativa do formulário não confirmada positivamente (${report.flowIssues.join('; ') || 'sem comprovação positiva de validade nativa'}).`,
+    )
+  }
+
+  // Groups stage recognition must agree positively between report.advanced and draftValidation.
+  const groupsStageRecognized =
+    report.advanced === true && raw.groupsStageRecognized === true
+  if (
+    (raw.groupsStageRecognized === true && report.advanced !== true) ||
+    (raw.groupsStageRecognized === false && report.advanced === true)
+  ) {
+    reasons.push('Contradição entre avanço de etapa (advanced) e reconhecimento da etapa de grupos.')
+  } else if (!groupsStageRecognized) {
+    reasons.push('Etapa de grupos/audiência (Avançar) não foi positivamente reconhecida.')
+  }
+
+  if (report.layoutDriftSuspected || selectorHealth.severe) {
     reasons.push('Sinal de deriva severa de seletores ainda presente.')
+  }
+
+  // Strict selector version binding when validation context is provided.
+  const executedVersion = sanitizeVersionToken(report.selectorConfigVersion)
+  const healthVersion = sanitizeVersionToken(selectorHealth.configVersion)
+  const expectedVersion = sanitizeVersionToken(ctx.expectedSelectorVersion)
+  const previousVersion = sanitizeVersionToken(ctx.previousSelectorVersion)
+  const workerVersion = sanitizeVersionToken(ctx.workerSelectorConfigVersion)
+
+  if (expectedVersion) {
+    if (!executedVersion || !parseSelectorVersion(executedVersion)) {
+      reasons.push(
+        `Versão dos seletores efetivamente executada ausente ou inválida (esperada: ${expectedVersion}).`,
+      )
+    } else if (executedVersion !== expectedVersion) {
+      reasons.push(
+        `Versão dos seletores executada (${executedVersion}) diverge da versão autorizada para a validação (${expectedVersion}).`,
+      )
+    }
+    if (healthVersion && executedVersion && healthVersion !== executedVersion) {
+      reasons.push(
+        `Contradição de versão de seletores entre relatório (${executedVersion}) e telemetria (${healthVersion}).`,
+      )
+    }
+    if (workerVersion && executedVersion && workerVersion !== executedVersion) {
+      reasons.push(
+        `Divergência entre versão do service worker (${workerVersion}) e do content script (${executedVersion}).`,
+      )
+    }
+  }
+  if (previousVersion && (!executedVersion || !isNewerSelectorVersion(executedVersion, previousVersion))) {
+    reasons.push(
+      `Versão executada (${executedVersion || 'ausente'}) não é superior à versão da falha anterior (${previousVersion}).`,
+    )
+  }
+
+  // Reject contradictory false flag explicitly set on boolean fields
+  if (falsyFlag(raw.locationOk) && locationOk) {
+    reasons.push('Contradição no estado de localização.')
+  }
 
   return {
     passed: reasons.length === 0,
@@ -704,14 +1301,19 @@ export function recordDraftValidationStartedInTx(
     previousSelectorVersion: string
     loadedSelectorVersion: string
     extensionVersion: string
+    expectedPhotoCount?: number
   },
 ) {
   if (!hasValidationTable(db)) return
+  const initialEvidence =
+    Number.isSafeInteger(input.expectedPhotoCount) && (input.expectedPhotoCount ?? 0) > 0
+      ? JSON.stringify({ expectedPhotoCount: input.expectedPhotoCount })
+      : '{}'
   db.prepare(
     `INSERT INTO selector_recovery_validations
       (organization_id,social_account_id,publication_job_id,command_uid,
-       previous_selector_version,loaded_selector_version,extension_version,status)
-     VALUES (?,?,?,?,?,?,?,'pending')`,
+       previous_selector_version,loaded_selector_version,extension_version,status,evidence_json)
+     VALUES (?,?,?,?,?,?,?,'pending',?)`,
   ).run(
     input.organizationId,
     input.accountId,
@@ -720,6 +1322,7 @@ export function recordDraftValidationStartedInTx(
     sanitizeVersionToken(input.previousSelectorVersion),
     sanitizeVersionToken(input.loadedSelectorVersion),
     sanitizeVersionToken(input.extensionVersion),
+    initialEvidence,
   )
   recordExecutorValidationResult(db, input.organizationId, input.accountId, {
     status: 'pending',
@@ -727,6 +1330,73 @@ export function recordDraftValidationStartedInTx(
     extensionVersion: input.extensionVersion,
     summary: `Validando rascunho do trabalho #${input.jobId} com seletores ${input.loadedSelectorVersion}...`,
   })
+}
+
+export function updateDraftValidationExpectedPhotosInTx(
+  db: DatabaseSync,
+  organizationId: number,
+  commandUid: string,
+  expectedPhotoCount: number,
+) {
+  if (!hasValidationTable(db) || !commandUid) return
+  if (!Number.isSafeInteger(expectedPhotoCount) || expectedPhotoCount < 1) return
+  const row = db
+    .prepare(
+      `SELECT id, evidence_json evidenceJson
+       FROM selector_recovery_validations
+       WHERE organization_id=? AND command_uid=? AND status='pending'
+       ORDER BY id DESC LIMIT 1`,
+    )
+    .get(organizationId, commandUid) as { id: number; evidenceJson: string } | undefined
+  if (!row) return
+  let existing: Record<string, unknown> = {}
+  try {
+    const parsed = JSON.parse(row.evidenceJson || '{}')
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      existing = parsed as Record<string, unknown>
+    }
+  } catch {
+    existing = {}
+  }
+  existing.expectedPhotoCount = expectedPhotoCount
+  db.prepare(`UPDATE selector_recovery_validations SET evidence_json=? WHERE id=?`).run(
+    JSON.stringify(existing).slice(0, 8000),
+    row.id,
+  )
+}
+
+export function readPendingValidationRecord(
+  db: DatabaseSync,
+  organizationId: number,
+  commandUid: string,
+): {
+  id: number
+  previousSelectorVersion: string
+  loadedSelectorVersion: string
+  status: string
+} | null {
+  if (!hasValidationTable(db) || !commandUid) return null
+  try {
+    const row = db
+      .prepare(
+        `SELECT id, previous_selector_version previousSelectorVersion,
+           loaded_selector_version loadedSelectorVersion, status
+         FROM selector_recovery_validations
+         WHERE organization_id=? AND command_uid=?
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(organizationId, commandUid) as
+      | {
+          id: number
+          previousSelectorVersion: string
+          loadedSelectorVersion: string
+          status: string
+        }
+      | undefined
+    return row ?? null
+  } catch {
+    return null
+  }
 }
 
 export function abortDraftValidationInTx(
@@ -773,6 +1443,12 @@ export function completeDraftValidationInTx(
     verdict: DraftValidationVerdict
     report: Record<string, unknown>
     preValidationStatus: 'pending' | 'awaiting_confirmation'
+    expectedPolicyRevision?: number
+    publicationDuplicateRisk?: (
+      organizationId: number,
+      vehicleId: number,
+      excludeJobId?: number,
+    ) => (Record<string, unknown> & { message: string }) | null
     recordJobEvent: (
       organizationId: number,
       jobId: number,
@@ -783,6 +1459,7 @@ export function completeDraftValidationInTx(
   },
 ): {
   passed: boolean
+  aborted?: boolean
   nextJobStatus: 'pending' | 'awaiting_confirmation'
   recoveredJobIds: number[]
   circuitBreakerClosed: boolean
@@ -790,8 +1467,116 @@ export function completeDraftValidationInTx(
 } {
   const cleanSelectorVersion = sanitizeVersionToken(input.loadedSelectorVersion)
   const cleanExtVersion = sanitizeVersionToken(input.extensionVersion)
+
+  // Re-check live administrative pause / policy state inside the write transaction before
+  // ever approving or requeuing: a manual pause or policy change applied mid-validation
+  // MUST abort recovery and remain strictly intact.
+  if (input.verdict.passed) {
+    const acc = db
+      .prepare(
+        `SELECT a.automation_paused paused, a.automation_pause_source pauseSource,
+          a.automation_pause_reason pauseReason, a.status, COALESCE(u.active, 0) ownerActive,
+          COALESCE(ap.mode,'disabled') mode
+         FROM social_accounts a
+         LEFT JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
+         LEFT JOIN autonomy_profile_policies ap ON ap.account_id=a.id AND ap.organization_id=a.organization_id
+           AND ap.owner_user_id=a.user_id AND ap.browser_profile=a.browser_profile
+         WHERE a.id=? AND a.organization_id=?`,
+      )
+      .get(input.accountId, input.organizationId) as
+      | {
+          paused: number
+          pauseSource?: string
+          pauseReason?: string
+          status?: string
+          ownerActive?: number
+          mode?: string
+        }
+      | undefined
+    const policyRow = db
+      .prepare(
+        'SELECT central_managed managed, enabled, revision FROM autonomy_policies WHERE organization_id=?',
+      )
+      .get(input.organizationId) as
+      | { managed?: number; enabled?: number; revision?: number }
+      | undefined
+
+    const manualPauseApplied = Boolean(acc && acc.paused !== 0 && !isSelectorCircuitBreakerPause(acc))
+    const policyDisabled = Boolean(policyRow && (policyRow.managed !== 1 || policyRow.enabled !== 1))
+    const policyRevisionChanged = Boolean(
+      typeof input.expectedPolicyRevision === 'number' &&
+        policyRow &&
+        policyRow.revision !== input.expectedPolicyRevision,
+    )
+    const accountUnavailable = Boolean(
+      !acc || acc.status !== 'connected' || acc.ownerActive !== 1,
+    )
+    const modeDisabled = Boolean(acc && !['supervised', 'full'].includes(String(acc.mode || '')))
+
+    if (
+      accountUnavailable ||
+      manualPauseApplied ||
+      policyDisabled ||
+      policyRevisionChanged ||
+      modeDisabled
+    ) {
+      const abortReason = manualPauseApplied
+        ? 'admin_manual_pause_during_validation'
+        : policyDisabled
+          ? 'central_policy_disabled_during_validation'
+          : policyRevisionChanged
+            ? 'policy_revision_changed_during_validation'
+            : accountUnavailable
+              ? 'profile_unavailable_during_validation'
+              : 'profile_mode_changed_during_validation'
+      const restoreStatus: 'pending' | 'awaiting_confirmation' =
+        input.preValidationStatus === 'pending' ? 'pending' : 'awaiting_confirmation'
+      abortDraftValidationInTx(
+        db,
+        input.organizationId,
+        input.accountId,
+        input.commandUid,
+        abortReason,
+      )
+      if (hasRecoveryColumns(db)) {
+        db.prepare(
+          `UPDATE publication_jobs
+           SET status=?,started_at=NULL,
+               last_lease_token=COALESCE(lease_token,last_lease_token),
+               lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+               execution_stage='',execution_stage_updated_at=NULL,
+               recovery_state='validation_aborted',last_recovery_at=CURRENT_TIMESTAMP,
+               updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND organization_id=?`,
+        ).run(restoreStatus, input.jobId, input.organizationId)
+      } else {
+        db.prepare(
+          `UPDATE publication_jobs
+           SET status=?,started_at=NULL,
+               last_lease_token=COALESCE(lease_token,last_lease_token),
+               lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+               updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND organization_id=?`,
+        ).run(restoreStatus, input.jobId, input.organizationId)
+      }
+      input.recordJobEvent(input.organizationId, input.jobId, 'selector_recovery_aborted', null, {
+        commandUid: input.commandUid,
+        reason: abortReason,
+        preservedStatus: restoreStatus,
+      })
+      return {
+        passed: false,
+        aborted: true,
+        nextJobStatus: restoreStatus,
+        recoveredJobIds: [],
+        circuitBreakerClosed: false,
+        summary: `Recuperação abortada (${abortReason}); pausa administrativa ou política vigente preservada.`,
+      }
+    }
+  }
+
   const summary = input.verdict.passed
-    ? `Validação aprovada (${input.verdict.fieldsConfirmed}/${input.verdict.fieldsTotal} campos, localização e etapa de grupos OK em ${cleanSelectorVersion || 'nova versão'}).`
+    ? `Validação aprovada (${input.verdict.fieldsConfirmed}/${input.verdict.fieldsTotal} campos, localização, fotos e etapa de grupos OK em ${cleanSelectorVersion || 'nova versão'}).`
     : `Validação falhou (${input.verdict.fieldsConfirmed}/${input.verdict.fieldsTotal}): ${input.verdict.failureReason}`
 
   if (hasValidationTable(db)) {
@@ -805,7 +1590,7 @@ export function completeDraftValidationInTx(
     if (existing) {
       db.prepare(
         `UPDATE selector_recovery_validations
-         SET status=?,loaded_selector_version=CASE WHEN ?!='' THEN ? ELSE loaded_selector_version END,
+         SET status=?,loaded_selector_version=CASE WHEN ?!=0 AND ?!='' THEN ? ELSE loaded_selector_version END,
              extension_version=CASE WHEN ?!='' THEN ? ELSE extension_version END,
              fields_confirmed=?,fields_total=?,location_ok=?,options_ok=?,dependencies_ok=?,
              photos_ok=?,native_form_valid=?,groups_stage_recognized=?,missing_fields=?,
@@ -813,6 +1598,7 @@ export function completeDraftValidationInTx(
          WHERE id=?`,
       ).run(
         input.verdict.passed ? 'passed' : 'failed',
+        input.verdict.passed ? 1 : 0,
         cleanSelectorVersion,
         cleanSelectorVersion,
         cleanExtVersion,
@@ -910,7 +1696,7 @@ export function completeDraftValidationInTx(
     // proves safe pre-publish selector failure on an older selector version.
     const otherReviews = db
       .prepare(
-        `SELECT j.id, v.status vehicleStatus, v.sold_at soldAt
+        `SELECT j.id, j.vehicle_id vehicleId, v.status vehicleStatus, v.sold_at soldAt
          FROM publication_jobs j
          JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
          WHERE j.organization_id=? AND j.social_account_id=? AND j.status='awaiting_confirmation'
@@ -918,11 +1704,14 @@ export function completeDraftValidationInTx(
       )
       .all(input.organizationId, input.accountId, input.jobId) as Array<{
       id: number
+      vehicleId: number
       vehicleStatus: string
       soldAt: string | null
     }>
     for (const other of otherReviews) {
       if (other.vehicleStatus === 'Vendido' || other.soldAt !== null) continue
+      if (input.publicationDuplicateRisk?.(input.organizationId, other.vehicleId, other.id))
+        continue
       const assessment = classifyJobReconciliation(db, input.organizationId, other.id)
       if (
         !assessment ||

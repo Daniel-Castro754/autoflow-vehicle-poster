@@ -19,6 +19,7 @@ import {
   STAGE_TIMEOUT_MAX_SECONDS,
 } from './central-orchestrator.ts'
 import { fullHistoryPublicationMayExist } from './execution-reconciliation.ts'
+import { abortDraftValidationInTx } from './selector-recovery.ts'
 import { centralManagedIfConfigured } from './autonomy-guard.ts'
 import { calculateBackoff } from '../lib/retry.ts'
 import {
@@ -52,6 +53,7 @@ export interface HealthStatusReport {
 
 let monitorTimer: NodeJS.Timeout | null = null
 const stageColumnsCache = new WeakMap<DatabaseSync, boolean>()
+const recoveryStateColumnCache = new WeakMap<DatabaseSync, boolean>()
 
 function hasStageColumns(db: DatabaseSync): boolean {
   const cached = stageColumnsCache.get(db)
@@ -65,6 +67,42 @@ function hasStageColumns(db: DatabaseSync): boolean {
     return ok
   } catch {
     return false
+  }
+}
+
+function hasRecoveryStateColumn(db: DatabaseSync): boolean {
+  const cached = recoveryStateColumnCache.get(db)
+  if (cached !== undefined) return cached
+  try {
+    const cols = db.prepare('PRAGMA table_info(publication_jobs)').all() as Array<{ name: string }>
+    const ok = cols.some((c) => c.name === 'recovery_state')
+    recoveryStateColumnCache.set(db, ok)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+function findActiveDraftValidationCommand(
+  db: DatabaseSync,
+  organizationId: number,
+  jobId: number,
+  leaseToken: string | null,
+): { commandUid: string } | undefined {
+  if (!leaseToken) return undefined
+  try {
+    return db
+      .prepare(
+        `SELECT command_uid commandUid
+         FROM central_execution_commands
+         WHERE organization_id=? AND publication_job_id=? AND reservation_token=?
+           AND command_purpose='draft_validation'
+           AND delivery_state IN ('issued','delivered','acknowledged','started')
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(organizationId, jobId, leaseToken) as { commandUid: string } | undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -98,6 +136,10 @@ export async function runHealthCheck(
   //    (b) prazo máximo absoluto excedido (mesmo com heartbeats zumbis renovando lease), ou
   //    (c) etapa travada sem progresso além do stage timeout com lease expirado.
   const stageTracking = hasStageColumns(db)
+  const recoveryStateTracking = hasRecoveryStateColumn(db)
+  const recoveryStateSelect = recoveryStateTracking
+    ? "COALESCE(j.recovery_state, '') recoveryState,"
+    : "'' recoveryState,"
   const stageClause = stageTracking
     ? `OR (
           (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at) <= CURRENT_TIMESTAMP)
@@ -112,6 +154,7 @@ export async function runHealthCheck(
       `
       SELECT j.id, j.organization_id organizationId, j.social_account_id accountId, j.started_at startedAt,
         j.publish_attempt_at publishAttemptAt, j.fill_report fillReport, j.lease_token leaseToken, j.attempt_count attemptCount, j.retry_count retryCount,
+        ${recoveryStateSelect}
         COALESCE(j.max_retries, s.max_retries, 3) maxRetries,
         COALESCE(s.stuck_timeout_minutes, 15) timeoutMinutes,
         COALESCE(a.label, 'Sistema') accountLabel,
@@ -142,6 +185,7 @@ export async function runHealthCheck(
     fillReport: string
     attemptCount: number
     retryCount: number
+    recoveryState: string
     maxRetries: number
     timeoutMinutes: number
     accountLabel: string
@@ -237,7 +281,22 @@ export async function runHealthCheck(
               }),
             )
             recordOperationalSignal(db, job.organizationId, job.id, 'stalled_publish_ambiguous')
-            if (job.leaseToken)
+            if (job.leaseToken) {
+              const activeDraftCmd = findActiveDraftValidationCommand(
+                db,
+                job.organizationId,
+                job.id,
+                job.leaseToken,
+              )
+              if (activeDraftCmd) {
+                abortDraftValidationInTx(
+                  db,
+                  job.organizationId,
+                  job.accountId,
+                  activeDraftCmd.commandUid,
+                  conflictingResult ? 'open_result_conflict' : 'publication_uncertain',
+                )
+              }
               completeExecutionCommand(
                 db,
                 job.organizationId,
@@ -246,6 +305,7 @@ export async function runHealthCheck(
                 'fenced',
                 conflictingResult ? 'open_result_conflict' : 'publication_uncertain',
               )
+            }
             recordOrchestratorDecision(db, {
               organizationId: job.organizationId,
               accountId: job.accountId,
@@ -335,7 +395,22 @@ export async function runHealthCheck(
               job.id,
               JSON.stringify({ elapsedMinutes, recoveredBy: 'health_monitor' }),
             )
-            if (job.leaseToken)
+            if (job.leaseToken) {
+              const activeDraftCmd = findActiveDraftValidationCommand(
+                db,
+                job.organizationId,
+                job.id,
+                job.leaseToken,
+              )
+              if (activeDraftCmd) {
+                abortDraftValidationInTx(
+                  db,
+                  job.organizationId,
+                  job.accountId,
+                  activeDraftCmd.commandUid,
+                  'vehicle_sold',
+                )
+              }
               completeExecutionCommand(
                 db,
                 job.organizationId,
@@ -344,6 +419,7 @@ export async function runHealthCheck(
                 'fenced',
                 'vehicle_sold',
               )
+            }
             recordOrchestratorDecision(db, {
               organizationId: job.organizationId,
               accountId: job.accountId,
@@ -384,6 +460,100 @@ export async function runHealthCheck(
             current.timeoutMinutes !== job.timeoutMinutes
           ) {
             db.exec('ROLLBACK')
+            continue
+          }
+          // Controlled draft validations MUST NEVER wipe fill_report or promote an unvalidated
+          // awaiting_confirmation job back to pending when stalled/restarted.
+          const activeDraftCmd = findActiveDraftValidationCommand(
+            db,
+            job.organizationId,
+            job.id,
+            job.leaseToken,
+          )
+          const isDraftValidationJob =
+            Boolean(activeDraftCmd) ||
+            job.recoveryState === 'validating_review' ||
+            job.recoveryState === 'validating_pending'
+          if (isDraftValidationJob) {
+            const restoreStatus =
+              job.recoveryState === 'validating_pending' ? 'pending' : 'awaiting_confirmation'
+            const recoverySql = recoveryStateTracking
+              ? ", recovery_state = 'validation_failed', recovery_attempts = COALESCE(recovery_attempts, 0) + 1, last_recovery_at = CURRENT_TIMESTAMP"
+              : ''
+            const draftUpdated = db
+              .prepare(
+                `
+              UPDATE publication_jobs
+              SET status = ?, started_at = NULL,
+                last_lease_token = COALESCE(lease_token, last_lease_token),
+                lease_token = NULL, lease_owner = NULL, lease_expires_at = NULL${clearStageSql}${recoverySql},
+                updated_at = CURRENT_TIMESTAMP
+              WHERE id = ? AND organization_id = ?
+                AND status='filling' AND lease_token IS ?
+                AND publish_attempt_at IS ? AND fill_report IS ?
+                AND (
+                  lease_expires_at IS NULL
+                  OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP
+                  OR (started_at IS NOT NULL AND (strftime('%s','now') - strftime('%s',started_at)) >= ?)
+                )
+            `,
+              )
+              .run(
+                restoreStatus,
+                job.id,
+                job.organizationId,
+                job.leaseToken,
+                job.publishAttemptAt,
+                job.fillReport,
+                hardDeadlineSeconds,
+              )
+            if (draftUpdated.changes !== 1) {
+              db.exec('ROLLBACK')
+              continue
+            }
+            db.prepare(
+              `INSERT INTO publication_job_events (organization_id, publication_job_id, event_type, created_by, details)
+               VALUES (?, ?, 'selector_recovery_aborted', NULL, ?)`,
+            ).run(
+              job.organizationId,
+              job.id,
+              JSON.stringify({
+                elapsedMinutes,
+                recoveredBy: 'health_monitor',
+                reason: 'stalled_draft_validation_expired',
+                restoredStatus: restoreStatus,
+                commandUid: activeDraftCmd?.commandUid || null,
+              }),
+            )
+            if (activeDraftCmd) {
+              abortDraftValidationInTx(
+                db,
+                job.organizationId,
+                job.accountId,
+                activeDraftCmd.commandUid,
+                'stalled_draft_validation_expired',
+              )
+            }
+            if (job.leaseToken) {
+              completeExecutionCommand(
+                db,
+                job.organizationId,
+                job.id,
+                job.leaseToken,
+                'expired',
+                'stalled_draft_validation_expired',
+              )
+            }
+            recordOrchestratorDecision(db, {
+              organizationId: job.organizationId,
+              accountId: job.accountId,
+              jobId: job.id,
+              commandUid: activeDraftCmd?.commandUid || undefined,
+              decision: 'selector_recovery_aborted',
+              reason: `Validação em rascunho do trabalho #${job.id} expirou sem conclusão; estado anterior (${restoreStatus}) e evidências preservados.`,
+            })
+            db.exec('COMMIT')
+            recoveredCount++
             continue
           }
           if (exhausted) {

@@ -23,8 +23,13 @@ import {
   abortDraftValidationInTx,
   completeDraftValidationInTx,
   evaluateDraftValidationReport,
+  readPendingValidationRecord,
+  resolveExpectedJobPhotoCount,
 } from '../services/selector-recovery.ts'
-import { fullHistoryPublicationMayExist } from '../services/execution-reconciliation.ts'
+import {
+  fullHistoryPublicationMayExist,
+  isPublicationResultUrl,
+} from '../services/execution-reconciliation.ts'
 import { parseSqliteTimestamp } from '../services/profile-capacity.ts'
 import {
   recordStagedObservation,
@@ -71,6 +76,7 @@ import {
   openSelectorCircuitBreaker,
   recordSelectorHealth,
   sanitizeSelectorHealth,
+  sanitizeVersionToken,
 } from '../services/selector-health.ts'
 import {
   ingestGroupObservations,
@@ -1239,6 +1245,9 @@ export async function handleExtensionRoute(
       }
       recordJobEvent(auth.organizationId, job.id, 'publish_attempted', null, {
         publishAttempted: true,
+        leaseToken: String(b.leaseToken || ''),
+        ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+        documentId: String(b.documentId || ''),
       })
       db.exec('COMMIT')
     } catch (error) {
@@ -1481,6 +1490,9 @@ export async function handleExtensionRoute(
       }
       recordJobEvent(auth.organizationId, job.id, 'publish_not_clicked', null, {
         confirmedNotClicked: true,
+        leaseToken,
+        ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+        documentId,
       })
       db.exec('COMMIT')
       inTx = false
@@ -1501,9 +1513,11 @@ export async function handleExtensionRoute(
     const b = (await jsonBody(req)) as Record<string, unknown>
     const job = db
       .prepare(
-        `SELECT j.id,j.status,j.vehicle_id vehicleId,j.social_account_id accountId,j.publish_attempt_at publishAttemptAt,j.lease_token leaseToken,j.last_lease_token lastLeaseToken,j.lease_expires_at leaseExpiresAt,j.execution_tab_id executionTabId,j.execution_document executionDocument,j.execution_document_id executionDocumentId,j.fill_report fillReport,
-        j.attempt_count attemptCount,COALESCE(j.max_retries,3) maxRetries,j.retry_count retryCount,j.paused,j.extension_visible extensionVisible,j.recovery_state recoveryState,a.automation_paused accountPaused,COALESCE(a.label,'Perfil não definido') accountLabel
-        FROM publication_jobs j LEFT JOIN social_accounts a ON a.id=j.social_account_id
+        `SELECT j.id,j.status,j.vehicle_id vehicleId,j.social_account_id accountId,j.publish_attempt_at publishAttemptAt,j.lease_token leaseToken,j.last_lease_token lastLeaseToken,j.lease_owner leaseOwner,j.lease_expires_at leaseExpiresAt,j.execution_tab_id executionTabId,j.execution_document executionDocument,j.execution_document_id executionDocumentId,j.fill_report fillReport,
+        j.attempt_count attemptCount,COALESCE(j.max_retries,3) maxRetries,j.retry_count retryCount,j.paused,j.extension_visible extensionVisible,j.recovery_state recoveryState,a.automation_paused accountPaused,COALESCE(a.label,'Perfil não definido') accountLabel,v.vehicle_type vehicleType
+        FROM publication_jobs j
+        LEFT JOIN social_accounts a ON a.id=j.social_account_id
+        LEFT JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
         WHERE j.id=? AND j.organization_id=?`,
       )
       .get(Number(extensionFillResult[1]), auth.organizationId) as
@@ -1515,6 +1529,7 @@ export async function handleExtensionRoute(
           accountId: number
           leaseToken?: string
           lastLeaseToken?: string
+          leaseOwner?: string
           leaseExpiresAt?: string
           executionTabId?: number
           executionDocument?: string
@@ -1528,12 +1543,211 @@ export async function handleExtensionRoute(
           recoveryState?: string
           accountPaused: number | null
           accountLabel?: string
+          vehicleType?: string | null
         }
       | undefined
     if (!job || !allowedExtensionAccount(job.accountId, auth))
       return send(res, 404, { error: 'Trabalho não encontrado para este perfil.' })
     const previousReport = readPublicationReport(job.fillReport)
     const incomingLeaseToken = String(b.leaseToken || '')
+    const incomingResultUrl = String(b.resultUrl || '').trim().slice(0, 500)
+    const hasIncomingUnexpectedPublish = Boolean(
+      b.published === true ||
+        b.publishAttempted === true ||
+        b.unexpectedPublishSignal === true ||
+        isPublicationResultUrl(incomingResultUrl),
+    )
+    const findDraftValidationCmd = (leaseToken?: string, commandUid?: string) => {
+      try {
+        if (leaseToken) {
+          return db
+            .prepare(
+              `SELECT command_uid commandUid,authorized_instance_id instanceId,
+                authorized_session_id sessionId,authorized_user_id userId,
+                policy_revision policyRevision,
+                COALESCE(selector_config_version,'') selectorConfigVersion,
+                delivery_state deliveryState,
+                max_execution_deadline_at maxExecutionDeadlineAt,
+                execution_tab_id tabId,execution_document document,execution_document_id documentId
+               FROM central_execution_commands
+               WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
+                 AND reservation_token=? AND command_purpose='draft_validation'
+               ORDER BY id DESC LIMIT 1`,
+            )
+            .get(auth.organizationId, job.id, job.accountId, leaseToken) as
+            | {
+                commandUid: string
+                instanceId: string
+                sessionId: string
+                userId: number
+                policyRevision: number
+                selectorConfigVersion: string
+                deliveryState: string
+                maxExecutionDeadlineAt: string | null
+                tabId: number | null
+                document: string
+                documentId: string
+              }
+            | undefined
+        }
+        if (commandUid) {
+          return db
+            .prepare(
+              `SELECT command_uid commandUid,authorized_instance_id instanceId,
+                authorized_session_id sessionId,authorized_user_id userId,
+                policy_revision policyRevision,
+                COALESCE(selector_config_version,'') selectorConfigVersion,
+                delivery_state deliveryState,
+                max_execution_deadline_at maxExecutionDeadlineAt,
+                execution_tab_id tabId,execution_document document,execution_document_id documentId
+               FROM central_execution_commands
+               WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
+                 AND command_uid=? AND command_purpose='draft_validation'
+               ORDER BY id DESC LIMIT 1`,
+            )
+            .get(auth.organizationId, job.id, job.accountId, commandUid) as
+            | {
+                commandUid: string
+                instanceId: string
+                sessionId: string
+                userId: number
+                policyRevision: number
+                selectorConfigVersion: string
+                deliveryState: string
+                maxExecutionDeadlineAt: string | null
+                tabId: number | null
+                document: string
+                documentId: string
+              }
+            | undefined
+        }
+      } catch {
+        return undefined
+      }
+      return undefined
+    }
+    const fenceUnexpectedValidationPublish = (
+      commandUid: string | null,
+      preservedPayload: Record<string, unknown>,
+      releaseActiveLease: boolean,
+    ) => {
+      db.exec('BEGIN IMMEDIATE')
+      let inTx = true
+      try {
+        if (commandUid) {
+          abortDraftValidationInTx(
+            db,
+            auth.organizationId,
+            job.accountId,
+            commandUid,
+            'unexpected_publish_signal_during_validation',
+          )
+        }
+        if (releaseActiveLease) {
+          db.prepare(
+            `UPDATE publication_jobs
+             SET status='awaiting_confirmation',paused=1,extension_visible=0,
+                 fill_report=?,extension_version=?,
+                 selector_config_version=CASE WHEN ?!='' THEN ? ELSE selector_config_version END,
+                 publish_attempt_at=COALESCE(publish_attempt_at,CURRENT_TIMESTAMP),
+                 result_url=CASE WHEN ?!='' THEN ? ELSE result_url END,
+                 error_code='Sinal inesperado de publicação durante validação em rascunho.',
+                 last_lease_token=COALESCE(lease_token,last_lease_token),
+                 lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+                 execution_stage='',execution_stage_updated_at=NULL,
+                 recovery_state='fenced_uncertain',
+                 updated_at=CURRENT_TIMESTAMP
+             WHERE id=? AND organization_id=?`,
+          ).run(
+            JSON.stringify(preservedPayload),
+            String(b.extensionVersion || '').slice(0, 30),
+            sanitizeVersionToken(b.selectorConfigVersion),
+            sanitizeVersionToken(b.selectorConfigVersion),
+            incomingResultUrl,
+            incomingResultUrl,
+            job.id,
+            auth.organizationId,
+          )
+          if (incomingLeaseToken) {
+            completeExecutionCommand(
+              db,
+              auth.organizationId,
+              job.id,
+              incomingLeaseToken,
+              'fenced',
+              'unexpected_publish_during_validation',
+            )
+          }
+        } else {
+          db.prepare(
+            `UPDATE publication_jobs
+             SET status=CASE WHEN status IN ('pending','filling') THEN 'awaiting_confirmation' ELSE status END,
+                 paused=1,extension_visible=0,
+                 publish_attempt_at=COALESCE(publish_attempt_at,CURRENT_TIMESTAMP),
+                 result_url=CASE WHEN ?!='' THEN ? ELSE result_url END,
+                 error_code='Sinal inesperado de publicação durante validação em rascunho.',
+                 recovery_state='fenced_uncertain',
+                 updated_at=CURRENT_TIMESTAMP
+             WHERE id=? AND organization_id=?`,
+          ).run(incomingResultUrl, incomingResultUrl, job.id, auth.organizationId)
+        }
+        recordJobEvent(
+          auth.organizationId,
+          job.id,
+          'unexpected_publish_during_draft_validation',
+          null,
+          {
+            commandUid,
+            published: b.published === true,
+            publishAttempted: b.publishAttempted === true,
+            unexpectedPublishSignal: b.unexpectedPublishSignal === true,
+            resultUrl: incomingResultUrl || null,
+            selectorConfigVersion: sanitizeVersionToken(b.selectorConfigVersion),
+          },
+        )
+        recordOrchestratorDecision(db, {
+          organizationId: auth.organizationId,
+          accountId: job.accountId,
+          jobId: job.id,
+          commandUid: commandUid || undefined,
+          decision: 'fenced_uncertain',
+          reason: `Sinal inesperado de publicação detectado durante validação em rascunho do trabalho #${job.id}; bloqueado para revisão manual com evidências preservadas.`,
+          details: {
+            published: b.published === true,
+            publishAttempted: b.publishAttempted === true,
+            resultUrl: incomingResultUrl || null,
+          },
+        })
+        db.exec('COMMIT')
+        inTx = false
+      } catch (txError) {
+        if (inTx) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            /* ignore rollback failure */
+          }
+        }
+        throw txError
+      }
+      const conflictId = recordResultConflict(
+        db,
+        auth.organizationId,
+        job.id,
+        job.accountId,
+        'awaiting_confirmation',
+        'unexpected_publish_during_validation',
+        incomingLeaseToken,
+        b,
+      )
+      return send(res, 409, {
+        error:
+          'Sinal inesperado de publicação detectado durante validação em rascunho. Trabalho bloqueado para revisão manual e evidências preservadas.',
+        conflictCode: 'unexpected_publish_during_validation',
+        conflictId,
+        fenced: true,
+      })
+    }
     const identityMatches =
       Number(job.executionTabId) === Number(b.tabId) &&
       String(job.executionDocument) === String(b.document || '') &&
@@ -1545,7 +1759,8 @@ export async function handleExtensionRoute(
       job.status === 'awaiting_confirmation' &&
       publicationMayExist(job) &&
       job.lastLeaseToken === incomingLeaseToken &&
-      identityMatches
+      identityMatches &&
+      !findDraftValidationCmd(incomingLeaseToken)
     // Bounded audit signal for an authorized job, never proof of publication.
     const rejectResult = (conflictCode: string) => {
       const conflictId = recordResultConflict(
@@ -1586,8 +1801,50 @@ export async function handleExtensionRoute(
       !latePublished &&
       !soldInterrupted
     ) {
+      const priorDraftCmd = findDraftValidationCmd(incomingLeaseToken)
+      if (priorDraftCmd) {
+        if (hasIncomingUnexpectedPublish) {
+          return fenceUnexpectedValidationPublish(
+            priorDraftCmd.commandUid,
+            {
+              ...previousReport,
+              published: b.published === true,
+              publishAttempted: true,
+              resultUrl: incomingResultUrl || undefined,
+              unexpectedPublishDuringValidation: true,
+            },
+            false,
+          )
+        }
+        if (!['completed', 'error'].includes(priorDraftCmd.deliveryState)) {
+          recordJobEvent(
+            auth.organizationId,
+            job.id,
+            'selector_recovery_late_result_rejected',
+            null,
+            {
+              code: 'draft_validation_late_result',
+              commandUid: priorDraftCmd.commandUid,
+              deliveryState: priorDraftCmd.deliveryState,
+            },
+          )
+          recordOrchestratorDecision(db, {
+            organizationId: auth.organizationId,
+            accountId: job.accountId,
+            jobId: job.id,
+            commandUid: priorDraftCmd.commandUid,
+            decision: 'selector_recovery_aborted',
+            reason: `Resultado tardio de validação em rascunho (${priorDraftCmd.deliveryState}) rejeitado para trabalho #${job.id}.`,
+          })
+          return send(res, 409, {
+            error: 'Resultado tardio de validação em rascunho já expirada ou abortada.',
+            code: 'draft_validation_late_result',
+          })
+        }
+        return send(res, 200, { ok: true, status: job.status, idempotent: true })
+      }
       if (
-        b.published === true &&
+        (b.published === true || isPublicationResultUrl(incomingResultUrl)) &&
         !(previousReport.published === true && ['completed', 'removed'].includes(job.status))
       )
         return rejectResult('result_conflict')
@@ -1602,6 +1859,61 @@ export async function handleExtensionRoute(
       Boolean(job.leaseExpiresAt) &&
       Date.parse(job.leaseExpiresAt!.replace(' ', 'T') + 'Z') > Date.now()
     if (!incomingLeaseToken || (!activeLease && !soldInterrupted && !latePublished)) {
+      const staleDraftCmd =
+        (incomingLeaseToken ? findDraftValidationCmd(incomingLeaseToken) : undefined) ||
+        (typeof b.commandUid === 'string' && b.commandUid
+          ? findDraftValidationCmd(undefined, b.commandUid)
+          : undefined)
+      if (staleDraftCmd) {
+        if (hasIncomingUnexpectedPublish) {
+          return fenceUnexpectedValidationPublish(
+            staleDraftCmd.commandUid,
+            {
+              ...previousReport,
+              published: b.published === true,
+              publishAttempted: true,
+              resultUrl: incomingResultUrl || undefined,
+              unexpectedPublishDuringValidation: true,
+            },
+            false,
+          )
+        }
+        const knownLease =
+          Boolean(incomingLeaseToken) &&
+          (job.leaseToken === incomingLeaseToken || job.lastLeaseToken === incomingLeaseToken)
+        const code = !knownLease
+          ? 'lease_mismatch'
+          : !identityMatches
+            ? 'identity_mismatch'
+            : job.status === 'filling'
+              ? 'lease_expired'
+              : 'draft_validation_late_result'
+        recordJobEvent(
+          auth.organizationId,
+          job.id,
+          'selector_recovery_late_result_rejected',
+          null,
+          {
+            code,
+            commandUid: staleDraftCmd.commandUid,
+            deliveryState: staleDraftCmd.deliveryState,
+            jobStatus: job.status,
+          },
+        )
+        recordOrchestratorDecision(db, {
+          organizationId: auth.organizationId,
+          accountId: job.accountId,
+          jobId: job.id,
+          commandUid: staleDraftCmd.commandUid,
+          decision: 'selector_recovery_aborted',
+          reason: `Resultado de validação em rascunho rejeitado (${code}) para trabalho #${job.id}.`,
+        })
+        return send(res, 409, {
+          error:
+            'Resultado de validação em rascunho rejeitado: reserva expirada, inválida ou fora do prazo.',
+          code,
+        })
+      }
       const knownLease =
         Boolean(incomingLeaseToken) &&
         (job.leaseToken === incomingLeaseToken || job.lastLeaseToken === incomingLeaseToken)
@@ -1615,13 +1927,19 @@ export async function handleExtensionRoute(
               : 'status_changed',
       )
     }
-    let draftValidationCmd: { commandUid: string; selectorConfigVersion: string } | undefined
+    let draftValidationCmd:
+      | { commandUid: string; selectorConfigVersion: string; policyRevision: number }
+      | undefined
     if (activeLease && centralManaged(db, auth.organizationId)) {
       const activeCmd = db
         .prepare(
           `SELECT command_uid commandUid,authorized_instance_id instanceId,
+            authorized_session_id sessionId,authorized_user_id userId,
+            policy_revision policyRevision,
             COALESCE(command_purpose,'publish') commandPurpose,
-            COALESCE(selector_config_version,'') selectorConfigVersion
+            COALESCE(selector_config_version,'') selectorConfigVersion,
+            max_execution_deadline_at maxExecutionDeadlineAt,
+            execution_tab_id tabId,execution_document document,execution_document_id documentId
            FROM central_execution_commands
            WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
              AND reservation_token=? AND delivery_state='started'`,
@@ -1630,21 +1948,222 @@ export async function handleExtensionRoute(
         | {
             commandUid: string
             instanceId: string
+            sessionId: string
+            userId: number
+            policyRevision: number
             commandPurpose: string
             selectorConfigVersion: string
+            maxExecutionDeadlineAt: string | null
+            tabId: number | null
+            document: string
+            documentId: string
           }
         | undefined
-      if (
+      if (activeCmd?.commandPurpose === 'draft_validation') {
+        const cmdUidMatches =
+          typeof b.commandUid === 'string' &&
+          b.commandUid.trim() !== '' &&
+          b.commandUid === activeCmd.commandUid
+        const instanceMatches =
+          typeof b.instanceId === 'string' &&
+          b.instanceId.trim() !== '' &&
+          b.instanceId === activeCmd.instanceId &&
+          (!job.leaseOwner || job.leaseOwner === activeCmd.instanceId)
+        const sessionMatches =
+          typeof auth.sessionId === 'string' &&
+          auth.sessionId.trim() !== '' &&
+          auth.sessionId === activeCmd.sessionId &&
+          auth.userId === activeCmd.userId
+        const sessionActive =
+          sessionMatches &&
+          Boolean(
+            db
+              .prepare(
+                `SELECT 1 ok FROM auth_sessions s JOIN users u ON u.id=s.user_id
+                 WHERE s.id=? AND s.organization_id=? AND s.user_id=?
+                   AND s.revoked_at IS NULL AND datetime(s.expires_at)>CURRENT_TIMESTAMP
+                   AND u.organization_id=? AND u.active=1`,
+              )
+              .get(activeCmd.sessionId, auth.organizationId, activeCmd.userId, auth.organizationId),
+          )
+        const cmdDocMatches =
+          activeCmd.tabId !== null &&
+          Number(activeCmd.tabId) === Number(b.tabId) &&
+          activeCmd.document === String(b.document || '') &&
+          activeCmd.documentId === String(b.documentId || '')
+        const policyRevMatches =
+          b.policyRevision === undefined ||
+          (typeof b.policyRevision === 'number' &&
+            Number.isSafeInteger(b.policyRevision) &&
+            b.policyRevision === activeCmd.policyRevision)
+        if (
+          !cmdUidMatches ||
+          !instanceMatches ||
+          !sessionMatches ||
+          !sessionActive ||
+          !cmdDocMatches ||
+          !policyRevMatches
+        ) {
+          if (hasIncomingUnexpectedPublish) {
+            return fenceUnexpectedValidationPublish(
+              activeCmd.commandUid,
+              {
+                ...previousReport,
+                published: b.published === true,
+                publishAttempted: true,
+                resultUrl: incomingResultUrl || undefined,
+                unexpectedPublishDuringValidation: true,
+              },
+              true,
+            )
+          }
+          const code =
+            !sessionMatches || !sessionActive
+              ? 'session_mismatch'
+              : !policyRevMatches
+                ? 'policy_changed'
+                : 'identity_mismatch'
+          recordJobEvent(
+            auth.organizationId,
+            job.id,
+            'selector_recovery_identity_rejected',
+            null,
+            {
+              code,
+              commandUid: activeCmd.commandUid,
+              incomingCommandUid: typeof b.commandUid === 'string' ? b.commandUid : null,
+              incomingInstanceId: typeof b.instanceId === 'string' ? b.instanceId : null,
+            },
+          )
+          recordOrchestratorDecision(db, {
+            organizationId: auth.organizationId,
+            accountId: job.accountId,
+            jobId: job.id,
+            commandUid: activeCmd.commandUid,
+            decision: 'selector_recovery_aborted',
+            reason: `Resultado de validação rejeitado por divergência de identidade/sessão (${code}).`,
+          })
+          return send(res, 409, {
+            error:
+              'Identidade, sessão ou documento do executor incompatível com o comando de validação autorizado.',
+            code,
+          })
+        }
+        const deadlineMs = parseSqliteTimestamp(activeCmd.maxExecutionDeadlineAt)
+        if (deadlineMs !== null && deadlineMs <= Date.now()) {
+          if (hasIncomingUnexpectedPublish) {
+            return fenceUnexpectedValidationPublish(
+              activeCmd.commandUid,
+              {
+                ...previousReport,
+                published: b.published === true,
+                publishAttempted: true,
+                resultUrl: incomingResultUrl || undefined,
+                unexpectedPublishDuringValidation: true,
+              },
+              true,
+            )
+          }
+          const restoreStatus =
+            job.recoveryState === 'validating_pending' ? 'pending' : 'awaiting_confirmation'
+          db.exec('BEGIN IMMEDIATE')
+          let inTx = true
+          try {
+            abortDraftValidationInTx(
+              db,
+              auth.organizationId,
+              job.accountId,
+              activeCmd.commandUid,
+              'draft_validation_late_result',
+            )
+            db.prepare(
+              `UPDATE publication_jobs
+               SET status=?,started_at=NULL,
+                   last_lease_token=COALESCE(lease_token,last_lease_token),
+                   lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+                   execution_stage='',execution_stage_updated_at=NULL,
+                   recovery_state='validation_failed',
+                   recovery_attempts=COALESCE(recovery_attempts,0)+1,
+                   last_recovery_at=CURRENT_TIMESTAMP,
+                   updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?`,
+            ).run(restoreStatus, job.id, auth.organizationId, incomingLeaseToken)
+            completeExecutionCommand(
+              db,
+              auth.organizationId,
+              job.id,
+              incomingLeaseToken,
+              'expired',
+              'draft_validation_late_result',
+            )
+            recordJobEvent(
+              auth.organizationId,
+              job.id,
+              'selector_recovery_late_result_rejected',
+              null,
+              {
+                code: 'draft_validation_late_result',
+                commandUid: activeCmd.commandUid,
+                maxExecutionDeadlineAt: activeCmd.maxExecutionDeadlineAt,
+                restoredStatus: restoreStatus,
+              },
+            )
+            recordOrchestratorDecision(db, {
+              organizationId: auth.organizationId,
+              accountId: job.accountId,
+              jobId: job.id,
+              commandUid: activeCmd.commandUid,
+              decision: 'selector_recovery_aborted',
+              reason: `Resultado de validação entregue após o prazo máximo (${activeCmd.maxExecutionDeadlineAt}); rejeitado sem liberar perfil.`,
+            })
+            db.exec('COMMIT')
+            inTx = false
+          } catch (txError) {
+            if (inTx) {
+              try {
+                db.exec('ROLLBACK')
+              } catch {
+                /* ignore rollback failure */
+              }
+            }
+            throw txError
+          }
+          return send(res, 409, {
+            error: 'Resultado de validação em rascunho entregue após o prazo máximo autorizado.',
+            code: 'draft_validation_late_result',
+          })
+        }
+        draftValidationCmd = {
+          commandUid: activeCmd.commandUid,
+          selectorConfigVersion: activeCmd.selectorConfigVersion,
+          policyRevision: activeCmd.policyRevision,
+        }
+      } else if (
         activeCmd &&
         ((typeof b.commandUid === 'string' && b.commandUid !== activeCmd.commandUid) ||
           (typeof b.instanceId === 'string' && b.instanceId !== activeCmd.instanceId))
       ) {
         return rejectResult('identity_mismatch')
-      }
-      if (activeCmd?.commandPurpose === 'draft_validation') {
-        draftValidationCmd = {
-          commandUid: activeCmd.commandUid,
-          selectorConfigVersion: activeCmd.selectorConfigVersion,
+      } else if (!activeCmd && typeof b.commandUid === 'string' && b.commandUid) {
+        const orphanDraft = findDraftValidationCmd(undefined, b.commandUid)
+        if (orphanDraft) {
+          if (hasIncomingUnexpectedPublish) {
+            return fenceUnexpectedValidationPublish(
+              orphanDraft.commandUid,
+              {
+                ...previousReport,
+                published: b.published === true,
+                publishAttempted: true,
+                resultUrl: incomingResultUrl || undefined,
+                unexpectedPublishDuringValidation: true,
+              },
+              true,
+            )
+          }
+          return send(res, 409, {
+            error: 'Comando de validação em rascunho não está mais ativo.',
+            code: 'draft_validation_late_result',
+          })
         }
       }
     }
@@ -1699,17 +2218,31 @@ export async function handleExtensionRoute(
       // An unresolved conflict fences recovery even when this result has a valid lease.
       if (openResultConflict(db, auth.organizationId, job.id))
         return rejectResult('result_conflict')
-      if (
-        draftValidationCmd &&
-        !fullHistoryPublicationMayExist(db, auth.organizationId, job.id, job) &&
-        b.publishAttempted !== true &&
-        b.published !== true
-      ) {
+      if (draftValidationCmd) {
+        const unexpectedPublishOnError = Boolean(
+          fullHistoryPublicationMayExist(db, auth.organizationId, job.id, job) ||
+            hasIncomingUnexpectedPublish,
+        )
+        if (unexpectedPublishOnError) {
+          return fenceUnexpectedValidationPublish(
+            draftValidationCmd.commandUid,
+            {
+              ...previousReport,
+              error,
+              published: b.published === true,
+              publishAttempted: true,
+              resultUrl: incomingResultUrl || undefined,
+              unexpectedPublishSignal:
+                b.unexpectedPublishSignal === true || isPublicationResultUrl(incomingResultUrl),
+              unexpectedPublishDuringValidation: true,
+              diagnostics,
+            },
+            true,
+          )
+        }
         const preValidationStatus =
           job.recoveryState === 'validating_pending' ? 'pending' : 'awaiting_confirmation'
-        const loadedSelectorVersion = String(
-          b.selectorConfigVersion || draftValidationCmd.selectorConfigVersion || '',
-        ).slice(0, 50)
+        const loadedSelectorVersion = sanitizeVersionToken(b.selectorConfigVersion)
         const failureVerdict = {
           passed: false,
           fieldsConfirmed: 0,
@@ -1738,6 +2271,8 @@ export async function handleExtensionRoute(
             verdict: failureVerdict,
             report: { ...previousReport, draftValidationError: error, diagnostics },
             preValidationStatus,
+            expectedPolicyRevision: draftValidationCmd.policyRevision,
+            publicationDuplicateRisk,
             recordJobEvent,
           })
           completeExecutionCommand(
@@ -1774,15 +2309,6 @@ export async function handleExtensionRoute(
           status: outcome.nextJobStatus,
           draftValidation: { passed: false, failureReason: error },
         })
-      }
-      if (draftValidationCmd) {
-        abortDraftValidationInTx(
-          db,
-          auth.organizationId,
-          job.accountId,
-          draftValidationCmd.commandUid,
-          error,
-        )
       }
       const orgSettings = db
         .prepare(
@@ -2130,25 +2656,73 @@ export async function handleExtensionRoute(
       return circuit
     }
 
-    // Controlled post-update draft validation completion (NEVER publishes).
-    if (draftValidationCmd && !report.published && !report.publishAttempted) {
-      const expectedPhotoCount = Number(
-        (
-          db
-            .prepare('SELECT COUNT(*) n FROM vehicle_images WHERE vehicle_id=?')
-            .get(job.vehicleId) as { n?: number } | undefined
-        )?.n || 0,
+    // Controlled post-update draft validation completion (NEVER publishes, NEVER falls through to completed).
+    if (draftValidationCmd) {
+      const unexpectedPublishInValidation = Boolean(
+        report.published ||
+          report.publishAttempted ||
+          b.unexpectedPublishSignal === true ||
+          isPublicationResultUrl(incomingResultUrl) ||
+          fullHistoryPublicationMayExist(db, auth.organizationId, job.id, job),
       )
+      if (unexpectedPublishInValidation) {
+        return fenceUnexpectedValidationPublish(
+          draftValidationCmd.commandUid,
+          {
+            ...report,
+            resultUrl: incomingResultUrl || undefined,
+            unexpectedPublishSignal:
+              b.unexpectedPublishSignal === true || isPublicationResultUrl(incomingResultUrl),
+            unexpectedPublishDuringValidation: true,
+            publishAttempted: Boolean(
+              report.publishAttempted ||
+                report.published ||
+                b.unexpectedPublishSignal === true ||
+                isPublicationResultUrl(incomingResultUrl),
+            ),
+            publishPhase: 'unexpected_during_draft_validation',
+          },
+          true,
+        )
+      }
+      const expectedPhotoCount = resolveExpectedJobPhotoCount(
+        db,
+        auth.organizationId,
+        job.id,
+        job.vehicleId,
+        draftValidationCmd.commandUid,
+      )
+      const pendingVal = readPendingValidationRecord(
+        db,
+        auth.organizationId,
+        draftValidationCmd.commandUid,
+      )
+      const executedSelectorVersion = sanitizeVersionToken(b.selectorConfigVersion)
       const verdict = evaluateDraftValidationReport(
-        report,
+        {
+          ...report,
+          selectorConfigVersion: executedSelectorVersion,
+          resultUrl: incomingResultUrl,
+          diagnostics,
+        },
         selectorHealth,
         b.draftValidation,
-        expectedPhotoCount,
+        {
+          expectedPhotoCount,
+          vehicleType: job.vehicleType,
+          expectedSelectorVersion: draftValidationCmd.selectorConfigVersion,
+          previousSelectorVersion: pendingVal?.previousSelectorVersion || null,
+          workerSelectorConfigVersion:
+            typeof b.workerSelectorConfigVersion === 'string'
+              ? b.workerSelectorConfigVersion
+              : null,
+          resultUrl: incomingResultUrl,
+          unexpectedPublishSignal: b.unexpectedPublishSignal === true,
+          diagnostics,
+        },
       )
       const preValidationStatus =
         job.recoveryState === 'validating_pending' ? 'pending' : 'awaiting_confirmation'
-      const loadedSelectorVersion =
-        report.selectorConfigVersion || draftValidationCmd.selectorConfigVersion
       let outcome: ReturnType<typeof completeDraftValidationInTx>
       db.exec('BEGIN IMMEDIATE')
       let inTx = true
@@ -2165,14 +2739,17 @@ export async function handleExtensionRoute(
           jobId: job.id,
           commandUid: draftValidationCmd.commandUid,
           leaseToken: incomingLeaseToken,
-          loadedSelectorVersion,
+          loadedSelectorVersion: executedSelectorVersion,
           extensionVersion: String(b.extensionVersion || '').slice(0, 30),
           verdict,
           report: {
             ...report,
+            selectorConfigVersion: executedSelectorVersion,
             draftValidation: verdict,
           },
           preValidationStatus,
+          expectedPolicyRevision: draftValidationCmd.policyRevision,
+          publicationDuplicateRisk,
           recordJobEvent,
         })
         completeExecutionCommand(
@@ -2180,18 +2757,28 @@ export async function handleExtensionRoute(
           auth.organizationId,
           job.id,
           incomingLeaseToken,
-          outcome.passed ? 'completed' : 'error',
-          outcome.passed ? 'draft_validation_passed' : 'draft_validation_failed',
+          outcome.aborted ? 'fenced' : outcome.passed ? 'completed' : 'error',
+          outcome.aborted
+            ? 'draft_validation_aborted'
+            : outcome.passed
+              ? 'draft_validation_passed'
+              : 'draft_validation_failed',
         )
         recordOrchestratorDecision(db, {
           organizationId: auth.organizationId,
           accountId: job.accountId,
           jobId: job.id,
           commandUid: draftValidationCmd.commandUid,
-          decision: outcome.passed ? 'selector_recovery_passed' : 'selector_recovery_failed',
+          decision: outcome.aborted
+            ? 'selector_recovery_aborted'
+            : outcome.passed
+              ? 'selector_recovery_passed'
+              : 'selector_recovery_failed',
           reason: outcome.summary,
           details: {
-            loadedSelectorVersion,
+            loadedSelectorVersion: executedSelectorVersion,
+            authorizedSelectorVersion: draftValidationCmd.selectorConfigVersion,
+            expectedPhotoCount,
             fieldsConfirmed: verdict.fieldsConfirmed,
             fieldsTotal: verdict.fieldsTotal,
             locationOk: verdict.locationOk,
@@ -2199,6 +2786,7 @@ export async function handleExtensionRoute(
             groupsStageRecognized: verdict.groupsStageRecognized,
             circuitBreakerClosed: outcome.circuitBreakerClosed,
             recoveredJobIds: outcome.recoveredJobIds,
+            aborted: Boolean(outcome.aborted),
             failureReason: verdict.failureReason || null,
           },
         })
@@ -2219,6 +2807,7 @@ export async function handleExtensionRoute(
         status: outcome.nextJobStatus,
         draftValidation: {
           passed: outcome.passed,
+          aborted: Boolean(outcome.aborted),
           recoveredJobIds: outcome.recoveredJobIds,
           circuitBreakerClosed: outcome.circuitBreakerClosed,
           fieldsConfirmed: verdict.fieldsConfirmed,
@@ -2232,15 +2821,6 @@ export async function handleExtensionRoute(
           failureReason: verdict.failureReason || null,
         },
       })
-    }
-    if (draftValidationCmd) {
-      abortDraftValidationInTx(
-        db,
-        auth.organizationId,
-        job.accountId,
-        draftValidationCmd.commandUid,
-        'unexpected_publish_signal_during_validation',
-      )
     }
 
     if (report.published) {
@@ -2392,6 +2972,9 @@ export async function handleExtensionRoute(
         missingGroups: report.missingGroups,
         flowIssues: report.flowIssues,
         extensionVersion: String(b.extensionVersion || '').slice(0, 30),
+        leaseToken: incomingLeaseToken,
+        ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+        ...(incomingResultUrl ? { resultUrl: incomingResultUrl } : {}),
       })
       completeExecutionCommand(
         db,
