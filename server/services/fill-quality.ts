@@ -59,6 +59,13 @@ function boundedInt(value: unknown, max: number) {
   return Number.isSafeInteger(n) && n >= 0 ? Math.min(n, max) : 0
 }
 
+export type MakeModelCheckDiagnostics = {
+  method: 'leading_make_token' | 'none'
+  contradiction: boolean
+  compatibilityProven: false
+  limitation: 'textual_check_only'
+}
+
 export type MakeFieldDiagnostics = {
   registered: string
   expected: string[]
@@ -71,9 +78,11 @@ export type MakeFieldDiagnostics = {
   controlKind: string
   optionCount: number
   approximateCount: number
+  duplicateCount: number
   listOpen: boolean
   failureReason: string
   durationMs: number
+  modelCheck?: MakeModelCheckDiagnostics
 }
 
 export type FieldDiagnostics = {
@@ -92,6 +101,19 @@ export function sanitizeFieldDiagnostics(value: unknown): FieldDiagnostics | nul
     const failureReason = shortText(m.failureReason, 30)
     const equivalence = shortText(m.equivalence, 20)
     const controlKind = shortText(m.controlKind, 30)
+    const rawModelCheck =
+      m.modelCheck && typeof m.modelCheck === 'object' && !Array.isArray(m.modelCheck)
+        ? (m.modelCheck as Record<string, unknown>)
+        : null
+    const modelCheck: MakeModelCheckDiagnostics | undefined = rawModelCheck
+      ? {
+          method: rawModelCheck.method === 'leading_make_token' ? 'leading_make_token' : 'none',
+          contradiction: rawModelCheck.contradiction === true,
+          // Textual heuristic can only detect explicit brand contradiction; never full proof.
+          compatibilityProven: false,
+          limitation: 'textual_check_only',
+        }
+      : undefined
     make = {
       registered: shortText(m.registered),
       expected: Array.isArray(m.expected)
@@ -109,10 +131,12 @@ export function sanitizeFieldDiagnostics(value: unknown): FieldDiagnostics | nul
       controlKind: CONTROL_KINDS.has(controlKind) ? controlKind : 'other',
       optionCount: boundedInt(m.optionCount, 500),
       approximateCount: boundedInt(m.approximateCount, 50),
+      duplicateCount: boundedInt(m.duplicateCount, 50),
       listOpen: m.listOpen === true,
       failureReason:
         m.confirmed === true ? '' : FAILURE_REASONS.has(failureReason) ? failureReason : '',
       durationMs: boundedInt(m.durationMs, 3_600_000),
+      ...(modelCheck ? { modelCheck } : {}),
     }
   }
   const deps =
@@ -197,8 +221,9 @@ export function fillQualityRates(quality: FillQuality | null) {
 
 const REASON_LABELS: Record<string, string> = {
   option_unavailable: 'fabricante indisponível na lista do formulário',
-  ambiguous: 'fabricante corresponde só a opções aproximadas/ambíguas',
-  identity_conflict: 'equivalência de fabricante contradiz o modelo',
+  ambiguous: 'fabricante com opções duplicadas ou ambíguas',
+  identity_conflict:
+    'equivalência de fabricante contradiz o nome de marca no modelo (verificação textual)',
   still_expanded: 'lista de fabricantes permaneceu aberta sem seleção',
   not_committed: 'fabricante não confirmado no controle',
   control_not_found: 'controle do fabricante não localizado',

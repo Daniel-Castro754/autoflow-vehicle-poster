@@ -6,6 +6,10 @@ const selectorConfigSource = await readFile(
   new URL('../extension/selector-config.js', import.meta.url),
   'utf8',
 )
+const geoCatalogSource = await readFile(
+  new URL('../extension/geo-catalog.js', import.meta.url),
+  'utf8',
+)
 const contentSource = await readFile(new URL('../extension/content.js', import.meta.url), 'utf8')
 const realLocationFixture = await readFile(
   new URL('./fixtures/marketplace-real-location-pt-BR.html', import.meta.url),
@@ -47,6 +51,15 @@ const realVehicleFormFixture = await readFile(
   assert.match(realVehicleFormFixture, /Transmissão manual/)
   assert.match(realVehicleFormFixture, /Transmissão automática/)
   assert.equal((realVehicleFormFixture.match(/>Gasolina</g) || []).length, 2)
+  const makeListboxMatch = realVehicleFormFixture.match(
+    /<div id="lb-make"[\s\S]*?<\/div>\s*\n\s*<label>/,
+  )
+  assert.ok(makeListboxMatch, 'real vehicle form fixture must contain lb-make')
+  assert.equal(
+    (makeListboxMatch[0].match(/role="option"/g) || []).length,
+    69,
+    'real vehicle form fixture must contain all 69 observed manufacturer options',
+  )
   console.log('✓ Cenário 1: Fixtures sanitizadas baseadas no DOM real (02/12/2026) validadas.')
 }
 
@@ -413,6 +426,7 @@ function createRealDomHarness(initialUrl = 'https://www.facebook.com/marketplace
   }
   context.globalThis = context
   vm.runInNewContext(selectorConfigSource, context)
+  vm.runInNewContext(geoCatalogSource, context)
   const patched = contentSource
     .replace(
       'const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))',

@@ -1167,43 +1167,64 @@
     SELECTION_CODES.ambiguous,
     SELECTION_CODES.identity_conflict,
   ])
+  // Verified equivalences only. Every target below is an option actually offered by the real
+  // Marketplace manufacturer list (69 options observed on 2026-12-05) and names the SAME
+  // manufacturer as the registered name. Reverse or speculative aliases ("Chery" -> "CAOA Chery",
+  // "Volkswagen" -> "VW", "Chevrolet" -> "GM", GWM / Great Wall) are NOT verified: those names
+  // do not exist in the observed list, and "GM" is a corporation, not the Chevrolet brand. They
+  // can only be added to selector-config.js together with evidence from a real list.
   const DEFAULT_MAKE_EQUIVALENCES = {
     'caoa chery': ['Chery'],
-    chery: ['CAOA Chery'],
     vw: ['Volkswagen'],
     'vw volkswagen': ['Volkswagen'],
-    volkswagen: ['VW'],
     gm: ['Chevrolet'],
     'gm chevrolet': ['Chevrolet'],
-    chevrolet: ['GM'],
     mercedes: ['Mercedes-Benz'],
     'mb mercedes benz': ['Mercedes-Benz'],
-    gwm: ['Great Wall', 'Great Wall Motors', 'Great Wall Motor'],
-    'great wall': ['GWM'],
   }
-  // Leading model tokens that unmistakably identify another manufacturer. Used only to stop
-  // an equivalent from being applied to a vehicle whose model contradicts it.
+  // Leading model tokens that unmistakably identify another manufacturer. Used ONLY as a negative
+  // heuristic to stop an equivalent from being applied to a vehicle whose model text names a
+  // different manufacturer. It can never prove that a model belongs to a make: no make/model
+  // catalog is available to the extension, so a model that is not contradicted is simply
+  // "not proven incompatible" (see assessMakeModelCompatibility).
   const KNOWN_MAKE_NAMES = [
     'alfa romeo',
     'audi',
     'bmw',
     'byd',
+    'caoa chery',
     'chevrolet',
     'chery',
+    'chrysler',
     'citroen',
+    'dodge',
     'fiat',
     'ford',
+    'gm',
+    'gwm',
     'honda',
     'hyundai',
+    'jac',
+    'jaguar',
     'jeep',
     'kia',
+    'land rover',
+    'lexus',
+    'mercedes benz',
+    'mercedes',
+    'mini',
     'mitsubishi',
     'nissan',
     'peugeot',
+    'porsche',
+    'ram',
     'renault',
+    'subaru',
+    'suzuki',
     'toyota',
     'volkswagen',
     'volvo',
+    'vw',
   ]
   const compactName = (value) => normalize(value).replace(/ /g, '')
   const sameName = (a, b) => {
@@ -1227,14 +1248,49 @@
     return out
   }
 
-  function modelContradictsMake(model, acceptedNames) {
+  // Verified equivalents of one name (registered or offered), in both directions of the
+  // verified table, so a model naming any verified spelling of the same make is accepted.
+  function verifiedMakeSpellings(name) {
+    const key = normalize(name)
+    if (!key) return []
+    const configured = selectorConfig.makeEquivalences || {}
+    const forward = [
+      ...(Array.isArray(configured[key]) ? configured[key] : []),
+      ...(DEFAULT_MAKE_EQUIVALENCES[key] || []),
+    ]
+    const table = { ...DEFAULT_MAKE_EQUIVALENCES, ...configured }
+    const reverse = Object.entries(table)
+      .filter(([, targets]) => Array.isArray(targets) && targets.some((t) => sameName(t, name)))
+      .map(([from]) => from)
+    return [name, ...forward, ...reverse]
+  }
+
+  // Textual make/model check. Limitation (registered in every report): this only detects a model
+  // text that explicitly names ANOTHER known manufacturer ("Chevrolet Onix" for a Volkswagen). It
+  // never proves compatibility: `compatibilityProven` is always false.
+  function assessMakeModelCompatibility(model, acceptedNames) {
+    const base = {
+      contradiction: false,
+      conflictingMake: '',
+      method: 'leading_make_token',
+      compatibilityProven: false,
+      limitation: 'textual_check_only',
+    }
     const text = normalize(model)
-    if (!text) return false
-    const accepted = acceptedNames.map(compactName)
-    return KNOWN_MAKE_NAMES.some(
-      (make) =>
-        (text === make || text.startsWith(make + ' ')) && !accepted.includes(compactName(make)),
+    if (!text) return { ...base, method: 'none' }
+    const accepted = new Set(
+      (Array.isArray(acceptedNames) ? acceptedNames : [])
+        .flatMap((name) => verifiedMakeSpellings(name))
+        .map(compactName),
     )
+    const conflicting = KNOWN_MAKE_NAMES.find(
+      (make) => (text === make || text.startsWith(make + ' ')) && !accepted.has(compactName(make)),
+    )
+    return conflicting ? { ...base, contradiction: true, conflictingMake: conflicting } : base
+  }
+
+  function modelContradictsMake(model, acceptedNames) {
+    return assessMakeModelCompatibility(model, acceptedNames).contradiction
   }
 
   function optionLabelText(option) {
@@ -1293,6 +1349,51 @@
     }
   }
 
+  // Explicit identity attributes an option may carry. Identical visible labels are treated as
+  // the same option ONLY when every duplicate carries the same non-empty value for one of them
+  // (e.g. two <option value="chery">). The real Marketplace list exposes only id / role /
+  // aria-selected, so its duplicates can never be proven equivalent.
+  const OPTION_IDENTITY_ATTRIBUTES = [
+    'value',
+    'data-value',
+    'data-key',
+    'data-id',
+    'data-option-value',
+  ]
+  function optionIdentityTokens(option) {
+    const tokens = {}
+    for (const attribute of OPTION_IDENTITY_ATTRIBUTES) {
+      const raw = option?.getAttribute?.(attribute)
+      const value = raw === null || raw === undefined ? '' : String(raw).trim()
+      if (value) tokens[attribute] = value
+    }
+    return tokens
+  }
+  // `tokenList` is a list of token objects, one per duplicate. Duplicates are proven equivalent
+  // ONLY when at least one explicit identity attribute is present and identical across ALL
+  // duplicates AND no explicit identity attribute conflicts or is asymmetrically missing.
+  function duplicatesProvenEquivalent(tokenList) {
+    if (tokenList.length < 2) return true
+    const hasConflict = OPTION_IDENTITY_ATTRIBUTES.some((attribute) => {
+      const values = tokenList.map((tokens) => tokens[attribute]).filter(Boolean)
+      return values.length > 0 && (values.length !== tokenList.length || new Set(values).size > 1)
+    })
+    if (hasConflict) return false
+    return OPTION_IDENTITY_ATTRIBUTES.some(
+      (attribute) =>
+        tokenList.every((tokens) => Boolean(tokens[attribute])) &&
+        new Set(tokenList.map((tokens) => tokens[attribute])).size === 1,
+    )
+  }
+  // Position metrics of a row inside the scrolled list (survives recreated virtual rows).
+  function optionRowMetrics(option, scroller) {
+    const id = String(option?.getAttribute?.('id') || option?.id || '').trim()
+    const rect = option?.getBoundingClientRect?.()
+    if (!rect || !(rect.height > 0)) return { id, pos: null, height: 0 }
+    const base = scroller?.getBoundingClientRect?.()?.top || 0
+    return { id, pos: rect.top - base + (scroller?.scrollTop || 0), height: rect.height }
+  }
+
   async function selectExactDropdownOption(labels, candidates, options = {}) {
     const started = Date.now()
     const selector = options.selector || ALL_FIELD_CONTROLS
@@ -1307,13 +1408,28 @@
       chosenName: '',
       observed: '',
       approximateCount: 0,
+      duplicateCount: 0,
       durationMs: 0,
     }
-    const finish = (code, patch = {}) => {
+    // The committed value must be the exact option that was intended, with the list closed.
+    const committedClosedIs = (candidate) => {
       const state = committedDropdownState(labels, selector, candidates)
+      return Boolean(state.ok && !state.expanded && sameName(state.candidate.name, candidate.name))
+    }
+    const finish = (code, patch = {}, intendedCandidate = null) => {
+      const state = committedDropdownState(labels, selector, candidates)
+      let finalCode = code
+      if (
+        finalCode === SELECTION_CODES.confirmed &&
+        (!state.ok ||
+          state.expanded ||
+          (intendedCandidate && !sameName(state.candidate.name, intendedCandidate.name)))
+      ) {
+        finalCode = state.expanded ? SELECTION_CODES.still_expanded : SELECTION_CODES.not_committed
+      }
       Object.assign(result, patch, {
-        code,
-        ok: code === SELECTION_CODES.confirmed,
+        code: finalCode,
+        ok: finalCode === SELECTION_CODES.confirmed,
         listOpen: Boolean(state.expanded),
         observed: state.observed,
         controlKind: state.controlKind || result.controlKind,
@@ -1333,7 +1449,16 @@
     }
     if (controlDisabled(trigger)) return finish(SELECTION_CODES.disabled)
     const already = committedDropdownState(labels, selector, candidates)
-    if (already.ok && !already.expanded) return finish(SELECTION_CODES.confirmed)
+    if (already.ok && !already.expanded) {
+      // An equivalent already showing is still subject to the identity check.
+      if (
+        already.candidate.kind > 0 &&
+        options.identityCheck &&
+        !options.identityCheck(already.candidate)
+      )
+        return finish(SELECTION_CODES.identity_conflict)
+      return finish(SELECTION_CODES.confirmed, {}, already.candidate)
+    }
 
     const isNativeSelect =
       (typeof HTMLSelectElement === 'function' && trigger instanceof HTMLSelectElement) ||
@@ -1343,23 +1468,39 @@
         ? [...trigger.options]
         : [...(trigger.querySelectorAll?.('option') || [])]
       result.optionCount = nativeOptions.length
-      for (const candidate of candidates) {
-        const matches = nativeOptions.filter((item) => sameName(item.textContent, candidate.name))
-        if (!matches.length) continue
-        if (candidate.kind > 0 && options.identityCheck && !options.identityCheck(candidate))
-          return finish(SELECTION_CODES.identity_conflict)
-        trigger.value = matches[0].value
-        if (Array.isArray(trigger.selectedOptions)) trigger.selectedOptions = [matches[0]]
-        trigger.dispatchEvent(new Event('input', { bubbles: true }))
-        trigger.dispatchEvent(new Event('change', { bubbles: true }))
-        trigger.dispatchEvent(new Event('blur', { bubbles: true }))
-        const confirmed = await waitForDom(
-          () => committedDropdownState(labels, selector, candidates).ok,
-          1500,
-        )
-        return finish(confirmed ? SELECTION_CODES.confirmed : SELECTION_CODES.not_committed)
-      }
-      return finish(SELECTION_CODES.option_unavailable)
+      const nativeHits = candidates
+        .map((candidate) => ({
+          candidate,
+          matches: nativeOptions.filter(
+            (item) => !item.disabled && sameName(item.textContent, candidate.name),
+          ),
+        }))
+        .filter((hit) => hit.matches.length)
+      // The exact registered name wins; equivalents are considered only when it is absent, and
+      // two different equivalents present at once cannot be told apart.
+      const exactHit = nativeHits.find((hit) => hit.candidate.kind === 0)
+      const pool = exactHit ? [exactHit] : nativeHits
+      if (!pool.length) return finish(SELECTION_CODES.option_unavailable)
+      if (pool.length > 1) return finish(SELECTION_CODES.ambiguous, { duplicateCount: pool.length })
+      const { candidate, matches } = pool[0]
+      // Identical labels are ambiguous unless every duplicate carries the same explicit identity.
+      if (matches.length > 1 && !duplicatesProvenEquivalent(matches.map(optionIdentityTokens)))
+        return finish(SELECTION_CODES.ambiguous, { duplicateCount: matches.length })
+      if (candidate.kind > 0 && options.identityCheck && !options.identityCheck(candidate))
+        return finish(SELECTION_CODES.identity_conflict)
+      result.duplicateCount = matches.length > 1 ? matches.length : 0
+      const chosen = matches[0]
+      trigger.value = chosen.getAttribute?.('value') ?? chosen.value
+      if (Array.isArray(trigger.selectedOptions)) trigger.selectedOptions = [chosen]
+      trigger.dispatchEvent(new Event('input', { bubbles: true }))
+      trigger.dispatchEvent(new Event('change', { bubbles: true }))
+      trigger.dispatchEvent(new Event('blur', { bubbles: true }))
+      const confirmed = await waitForDom(() => committedClosedIs(candidate), 1500)
+      return finish(
+        confirmed ? SELECTION_CODES.confirmed : SELECTION_CODES.not_committed,
+        {},
+        candidate,
+      )
     }
 
     const isEditableInput =
@@ -1397,11 +1538,12 @@
       // apply to names offered by the form) and confirmed from the control's final value.
       const control = currentTrigger()
       control.blur?.()
-      const confirmed = await waitForDom(() => {
-        const state = committedDropdownState(labels, selector, candidates)
-        return state.ok && state.candidate.kind === 0
-      }, 1500)
-      return finish(confirmed ? SELECTION_CODES.confirmed : SELECTION_CODES.not_committed)
+      const confirmed = await waitForDom(() => committedClosedIs(candidates[0]), 1500)
+      return finish(
+        confirmed ? SELECTION_CODES.confirmed : SELECTION_CODES.not_committed,
+        {},
+        candidates[0],
+      )
     }
 
     const seen = new Set()
@@ -1423,21 +1565,31 @@
       const target = optionClickTarget(option)
       target.scrollIntoView?.({ block: 'nearest', behavior: 'auto' })
       firePointerClick(target)
-      const confirmed = await waitForDom(() => {
-        const state = committedDropdownState(labels, selector, candidates)
-        return state.ok && !state.expanded && sameName(state.candidate.name, candidate.name)
-      }, 2500)
+      const confirmed = await waitForDom(() => committedClosedIs(candidate), 2500)
       if (confirmed) return SELECTION_CODES.confirmed
       // The list can stay open when the click landed on a wrapper: one keyboard commit on the
-      // same exact option, then judge only the control's final state.
-      const fresh = dropdownOptions(dropdownHostFor(currentTrigger())).find((item) =>
-        sameName(optionLabelText(item), candidate.name),
+      // same exact option, then judge only the control's final state. The option is chosen only
+      // when exactly one currently listed option carries the intended label (or every duplicate
+      // is proven to be the same option); a first-match guess among duplicates is never made.
+      const freshMatches = dropdownOptions(dropdownHostFor(currentTrigger())).filter(
+        (item) =>
+          item.getAttribute?.('aria-disabled') !== 'true' &&
+          sameName(optionLabelText(item), candidate.name),
       )
+      if (
+        freshMatches.length > 1 &&
+        !duplicatesProvenEquivalent(freshMatches.map(optionIdentityTokens))
+      ) {
+        result.duplicateCount = Math.max(result.duplicateCount, freshMatches.length)
+        await closeList()
+        return SELECTION_CODES.ambiguous
+      }
+      const fresh = freshMatches.length >= 1 ? freshMatches[0] : null
       if (fresh && typeof KeyboardEvent === 'function') {
         const inner = optionClickTarget(fresh)
         inner.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
         inner.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
-        if (await waitForDom(() => committedDropdownState(labels, selector, candidates).ok, 1500))
+        if (await waitForDom(() => committedClosedIs(candidate), 1500))
           return SELECTION_CODES.confirmed
       }
       const state = committedDropdownState(labels, selector, candidates)
@@ -1453,9 +1605,19 @@
     }
     // Scan the whole (possibly long, virtualized or progressively loaded) list. Options are
     // re-queried every window, so recreated or reordered elements are never clicked stale.
-    const scan = async (wanted) => {
+    // `collect` walks the entire list WITHOUT stopping at the first match and reports how many
+    // distinct rows carry a wanted label (so duplicates are never resolved by `find()` luck).
+    const scan = async (wanted, { collect = false } = {}) => {
       resetScroll()
       let stalled = 0
+      const scanSeen = new Set()
+      const rows = []
+      let maxSnapshot = 0
+      const rowReport = () => ({
+        exhausted: true,
+        rowCount: Math.max(rows.length, maxSnapshot),
+        tokens: rows.map((entry) => entry.tokens),
+      })
       for (let windowIndex = 0; windowIndex < 120; windowIndex++) {
         if (Date.now() - started > 25000) return { timedOut: true }
         const host = dropdownHostFor(currentTrigger())
@@ -1467,20 +1629,56 @@
         const visibleOptions = dropdownOptions(host).filter(
           (item) => item.getAttribute?.('aria-disabled') !== 'true',
         )
-        const before = seen.size
+        const scroller = dropdownScroller(host)
+        const beforeScan = scanSeen.size
         for (const item of visibleOptions) {
           const text = optionLabelText(item)
           if (!text) continue
-          seen.add(compactName(text))
-          if (fuzzyMatch(text, candidates[0].name)) approximate.add(compactName(text))
+          const compact = compactName(text)
+          seen.add(compact)
+          scanSeen.add(compact)
+          if (fuzzyMatch(text, candidates[0].name)) approximate.add(compact)
         }
-        for (const candidate of wanted) {
-          const match = visibleOptions.find((item) =>
-            sameName(optionLabelText(item), candidate.name),
+        if (collect) {
+          const hits = visibleOptions.filter((item) =>
+            wanted.some((candidate) => sameName(optionLabelText(item), candidate.name)),
           )
-          if (match) return { option: match, candidate }
+          maxSnapshot = Math.max(maxSnapshot, hits.length)
+          const matchedInWindow = new Set()
+          for (const item of hits) {
+            const metrics = optionRowMetrics(item, scroller)
+            const existing = rows.find((entry) => {
+              if (matchedInWindow.has(entry)) return false
+              if (entry.id && metrics.id) return entry.id === metrics.id
+              if (entry.pos !== null && metrics.pos !== null) {
+                const tol = Math.max(entry.height, metrics.height) * 0.9
+                return Math.abs(entry.pos - metrics.pos) < tol
+              }
+              return false
+            })
+            if (existing) {
+              matchedInWindow.add(existing)
+            } else {
+              const entry = { ...metrics, tokens: optionIdentityTokens(item) }
+              rows.push(entry)
+              matchedInWindow.add(entry)
+            }
+          }
+        } else {
+          for (const candidate of wanted) {
+            const matches = visibleOptions.filter((item) =>
+              sameName(optionLabelText(item), candidate.name),
+            )
+            if (!matches.length) continue
+            if (
+              matches.length > 1 &&
+              !duplicatesProvenEquivalent(matches.map(optionIdentityTokens))
+            ) {
+              return { ambiguous: true, duplicateCount: matches.length, candidate }
+            }
+            return { option: matches[0], candidate }
+          }
         }
-        const scroller = dropdownScroller(host)
         const previousTop = scroller ? scroller.scrollTop : 0
         if (scroller) {
           scroller.scrollTop = Math.min(
@@ -1494,41 +1692,78 @@
         // Wait for virtualized rows or lazily loaded options to render, bounded.
         await waitForDom(() => {
           const next = dropdownOptions(dropdownHostFor(currentTrigger()) || host)
-          return next.some((item) => !seen.has(compactName(optionLabelText(item))))
+          return next.some((item) => !scanSeen.has(compactName(optionLabelText(item))))
         }, 450)
-        if (!moved && seen.size === before) {
+        if (!moved && scanSeen.size === beforeScan) {
           stalled++
-          if (stalled >= 2) return { exhausted: true }
+          if (stalled >= 2) return collect ? rowReport() : { exhausted: true }
         } else stalled = 0
       }
-      return { exhausted: true }
+      return collect ? rowReport() : { exhausted: true }
+    }
+    // Resolve one wanted candidate to a single, unambiguous option and commit it. Several rows
+    // with the same label are refused unless they are proven to be the same option.
+    const resolveAndCommit = async (wanted) => {
+      const census = await scan(wanted, { collect: true })
+      result.optionCount = Math.max(result.optionCount, seen.size)
+      if (census.timedOut || census.closed) return { census }
+      if (!census.rowCount) return { census }
+      if (census.rowCount > 1 && !duplicatesProvenEquivalent(census.tokens)) {
+        result.duplicateCount = census.rowCount
+        await closeList()
+        return { census, code: SELECTION_CODES.ambiguous }
+      }
+      result.duplicateCount = census.rowCount > 1 ? census.rowCount : 0
+      const located = await scan(wanted)
+      if (located.ambiguous) {
+        result.duplicateCount = Math.max(result.duplicateCount, located.duplicateCount || 0)
+        await closeList()
+        return { census, code: SELECTION_CODES.ambiguous }
+      }
+      if (!located.option) {
+        await closeList()
+        return { census, code: SELECTION_CODES.not_committed }
+      }
+      return {
+        census,
+        candidate: located.candidate,
+        code: await commit(located.option, located.candidate),
+      }
     }
 
     // Pass 1: exact registered name anywhere in the list; equivalents only noted.
     const exact = candidates.filter((item) => item.kind === 0)
     const equivalents = candidates.filter((item) => item.kind > 0)
-    const first = await scan(exact)
-    result.optionCount = seen.size
-    if (first.option) {
-      const code = await commit(first.option, first.candidate)
-      return finish(code, { optionCount: seen.size, approximateCount: approximate.size })
-    }
-    if (first.timedOut || first.closed) {
-      if (first.timedOut) await closeList()
+    const first = await resolveAndCommit(exact)
+    const outcome = { optionCount: seen.size, approximateCount: approximate.size }
+    if (first.code)
+      return finish(first.code, { ...outcome, optionCount: seen.size }, first.candidate || null)
+    if (first.census.timedOut || first.census.closed) {
+      if (first.census.timedOut) await closeList()
       return finish(
-        first.closed ? SELECTION_CODES.list_not_opened : SELECTION_CODES.option_unavailable,
-        { optionCount: seen.size, approximateCount: approximate.size },
+        first.census.closed ? SELECTION_CODES.list_not_opened : SELECTION_CODES.option_unavailable,
+        outcome,
       )
     }
-    // Pass 2: a legitimate equivalent that is present in the catalog actually offered.
+    // Pass 2: a legitimate equivalent that is present in the catalog actually offered. Two
+    // different equivalents present at once cannot be told apart, so that is ambiguous.
     const presentEquivalents = equivalents.filter((item) => seen.has(compactName(item.name)))
-    if (presentEquivalents.length) {
-      const second = await scan(presentEquivalents.slice(0, 1))
-      result.optionCount = Math.max(result.optionCount, seen.size)
-      if (second.option) {
-        const code = await commit(second.option, second.candidate)
-        return finish(code, { optionCount: seen.size, approximateCount: approximate.size })
-      }
+    if (presentEquivalents.length > 1) {
+      result.duplicateCount = presentEquivalents.length
+      await closeList()
+      return finish(SELECTION_CODES.ambiguous, {
+        optionCount: seen.size,
+        approximateCount: approximate.size,
+      })
+    }
+    if (presentEquivalents.length === 1) {
+      const second = await resolveAndCommit(presentEquivalents)
+      if (second.code)
+        return finish(
+          second.code,
+          { optionCount: seen.size, approximateCount: approximate.size },
+          second.candidate || null,
+        )
     }
     await closeList()
     return finish(
@@ -1878,12 +2113,14 @@
   )
 
   // Official IBGE municipality catalog (extension/geo-catalog.js): normalized name -> UFs.
+  let officialGeoCatalogRef = undefined
   let officialGeoIndexCache = null
   function officialGeoIndex() {
-    if (officialGeoIndexCache !== null) return officialGeoIndexCache || null
     const catalog = typeof globalThis !== 'undefined' ? globalThis.AUTOFLOW_GEO_CATALOG : null
+    if (catalog === officialGeoCatalogRef) return officialGeoIndexCache
+    officialGeoCatalogRef = catalog
     if (!catalog?.byState || typeof catalog.byState !== 'object') {
-      officialGeoIndexCache = false
+      officialGeoIndexCache = null
       return null
     }
     const index = new Map()
@@ -1894,8 +2131,8 @@
         index.get(name).add(uf)
       }
     }
-    officialGeoIndexCache = index.size > 5000 ? index : false
-    return officialGeoIndexCache || null
+    officialGeoIndexCache = index.size > 5000 ? index : null
+    return officialGeoIndexCache
   }
 
   // null = no official catalog loaded; otherwise the set of UFs where the municipality exists.
@@ -2120,7 +2357,13 @@
     })
   }
 
-  function classifyLocationSuggestion(item, target, context = {}) {
+  // Geographic proof for a city suggestion is derived ONLY from what Facebook shows in the option
+  // itself plus the official IBGE catalog (extension/geo-catalog.js). The text this extension
+  // typed (a query that carries the UF) and the input's previous value are never proof of what
+  // Facebook selected, so a city shown without UF is accepted solely when the official catalog
+  // knows the municipality in exactly one UF and it is the registered one. When the catalog is
+  // absent or does not recognise the municipality the result is a conservative rejection.
+  function classifyLocationSuggestion(item, target) {
     if (!item || !target) {
       return {
         kind: 'other',
@@ -2197,14 +2440,15 @@
     }
     const officialStates = officialCityStates(target.city)
     if (explicitMatches) {
-      // Positive evidence also requires the official catalog to know this city in this UF.
+      // Positive evidence also requires the official catalog (when present) to recognise this
+      // municipality in the registered UF; an unknown or wrong-UF city is rejected conservatively.
       if (officialStates && !officialStates.has(target.code)) {
         return {
           kind: 'city',
           observedState: target.code,
           matchesTarget: false,
           geoKind: 0,
-          rejectReason: 'city_not_in_state',
+          rejectReason: officialStates.size === 0 ? 'city_not_in_catalog' : 'city_not_in_state',
         }
       }
       return {
@@ -2235,58 +2479,34 @@
         rejectReason: 'wrong_state_inferred',
       }
     }
-    const ambiguousName = isAmbiguousBrazilCity(target.city)
-    if (officialStates) {
-      // With the official catalog, a suggestion without UF is accepted only when the name
-      // exists in exactly one UF and it is the registered UF. Homonyms (e.g. Nova Veneza SC/GO,
-      // Palmas TO/PR) always need the UF in the selected option itself; a UF typed in the
-      // query is not proof of what Facebook selected.
-      const unique = officialStates.size === 1 && officialStates.has(target.code)
-      return {
-        kind: 'city',
-        observedState: unique ? target.code : '',
-        matchesTarget: unique,
-        geoKind: unique ? 3 : 0,
-        rejectReason: unique
-          ? ''
-          : officialStates.size > 1
-            ? 'ambiguous_city_without_uf'
-            : 'unverified_uf',
-      }
-    }
-    if (context.queryCarriesState === true && !ambiguousName) {
-      return {
-        kind: 'city',
-        observedState: '',
-        matchesTarget: true,
-        geoKind: 2, // state_query_city
-        rejectReason: '',
-      }
-    }
-    if (uniqueUf === target.code && !ambiguousName) {
-      return {
-        kind: 'city',
-        observedState: '',
-        matchesTarget: true,
-        geoKind: 3, // unique_city_uf
-        rejectReason: '',
-      }
-    }
-    if (context.hasContextualGeoProof === true && !ambiguousName) {
-      return {
-        kind: 'city',
-        observedState: '',
-        matchesTarget: true,
-        geoKind: 4, // context_corroborated
-        rejectReason: '',
-      }
-    }
-    return {
+    const reject = (rejectReason) => ({
       kind: 'city',
       observedState: '',
       matchesTarget: false,
       geoKind: 0,
-      rejectReason: ambiguousName ? 'ambiguous_city_without_uf' : 'unverified_uf',
+      rejectReason,
+    })
+    // No official catalog loaded: nothing verifiable exists for a UF-less city. Homonyms known
+    // from the static fallback lists keep their dedicated reason; everything else is simply
+    // unverifiable. Never accepted.
+    if (!officialStates)
+      return reject(
+        isAmbiguousBrazilCity(target.city)
+          ? 'ambiguous_city_without_uf'
+          : 'geo_catalog_unavailable',
+      )
+    // The catalog does not recognise this municipality at all.
+    if (officialStates.size === 0) return reject('city_not_in_catalog')
+    // Homonyms (e.g. Nova Veneza SC/GO, Palmas TO/PR) always need the UF in the selected option
+    // itself; a UF typed in the query is not proof of what Facebook selected.
+    if (officialStates.size > 1) return reject('ambiguous_city_without_uf')
+    if (!officialStates.has(target.code)) return reject('city_not_in_state')
+    return {
+      kind: 'city',
+      observedState: target.code,
+      matchesTarget: true,
+      geoKind: 3, // unique_city_uf (official catalog)
+      rejectReason: '',
     }
   }
 
@@ -2300,7 +2520,7 @@
     )
   }
 
-  function evaluateLocationSuggestions(list, target, context = {}) {
+  function evaluateLocationSuggestions(list, target) {
     if (!list) {
       return {
         listFound: false,
@@ -2330,7 +2550,7 @@
     const rawItems = extractDistinctLocationSuggestions(list)
     const classified = rawItems.map((item) => ({
       ...item,
-      classification: classifyLocationSuggestion(item, target, context),
+      classification: classifyLocationSuggestion(item, target),
     }))
     const cityOptionCount = classified.filter(
       (entry) => entry.classification.kind === 'city',
@@ -2351,10 +2571,18 @@
     let rejectReason = ''
     if (ambiguous) rejectReason = 'ambiguous_options'
     else if (!matched.length) {
-      if (classified.some((e) => e.classification.rejectReason === 'ambiguous_city_without_uf'))
-        rejectReason = 'ambiguous_city_without_uf'
-      else if (classified.some((e) => e.classification.rejectReason === 'unverified_uf'))
-        rejectReason = 'unverified_uf'
+      const geoReasonOrder = [
+        'ambiguous_city_without_uf',
+        'geo_catalog_unavailable',
+        'city_not_in_catalog',
+        'city_not_in_state',
+        'wrong_state_inferred',
+        'unverified_uf',
+      ]
+      const geoReject = geoReasonOrder.find((reason) =>
+        classified.some((e) => e.classification.rejectReason === reason),
+      )
+      if (geoReject) rejectReason = geoReject
       else if (addressOptionCount > 0 && cityOptionCount === 0)
         rejectReason = 'address_only_options'
       else rejectReason = 'no_matching_option'
@@ -2851,7 +3079,6 @@
       })
       return true
     }
-    const hasContextualGeoProof = Boolean(locationInputMatches(input, target))
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
     if (!setter) {
       recordFailure(2, 'no_setter')
@@ -2883,9 +3110,6 @@
       (normalize(input.value) === normalize(target.query)
         ? target.query + ', ' + target.code.toUpperCase()
         : target.query)
-    const queryCarriesState = Boolean(
-      extractBrazilStateFromText(queryText) === target.code || locationMatches(queryText, target),
-    )
     if (typeCharByChar) {
       let typed = ''
       for (const ch of queryText) {
@@ -2943,11 +3167,10 @@
     let sawBusy = false
     let sawAmbiguous = false
     let lastEval = null
-    const evalContext = { queryCarriesState, hasContextualGeoProof }
     const evaluateCurrent = () => {
       const current = findLocationInput(labels)
       const list = current && locationList(current, previous)
-      const evaluated = evaluateLocationSuggestions(list, target, evalContext)
+      const evaluated = evaluateLocationSuggestions(list, target)
       if (evaluated.listFound) sawListbox = true
       if (evaluated.listBusy) sawBusy = true
       if (evaluated.ambiguous) sawAmbiguous = true
@@ -3006,6 +3229,10 @@
         failReason = 'address_only_options'
       } else if (
         lastEval?.rejectReason === 'ambiguous_city_without_uf' ||
+        lastEval?.rejectReason === 'geo_catalog_unavailable' ||
+        lastEval?.rejectReason === 'city_not_in_catalog' ||
+        lastEval?.rejectReason === 'city_not_in_state' ||
+        lastEval?.rejectReason === 'wrong_state_inferred' ||
         lastEval?.rejectReason === 'unverified_uf'
       ) {
         failCode = 10
@@ -4731,8 +4958,12 @@
 
     // Manufacturer: registered value, legitimate form names and what the form really shows.
     const makeCandidates = makeFormCandidates(vehicle.make)
-    const makeIdentityCheck = (candidate) =>
-      !modelContradictsMake(vehicle.model, [vehicle.make, candidate.name])
+    let lastMakeModelCheck = assessMakeModelCompatibility(vehicle.model, [vehicle.make])
+    const makeIdentityCheck = (candidate) => {
+      const names = [vehicle.make, candidate.name]
+      lastMakeModelCheck = assessMakeModelCompatibility(vehicle.model, names)
+      return !modelContradictsMake(vehicle.model, names)
+    }
     const terminalFields = new Set()
     const confirmedEver = new Set()
     const fieldTimings = {}
@@ -5612,8 +5843,12 @@
     if (!makeConfirmed) {
       const reasonText = {
         option_unavailable: `não está disponível na lista do formulário (${makeResult?.optionCount || 0} opções verificadas); nenhuma marca aproximada foi selecionada`,
-        ambiguous: 'corresponde apenas a opções aproximadas ou ambíguas; nenhuma foi selecionada',
-        identity_conflict: 'tem equivalência que contradiz o modelo cadastrado',
+        ambiguous:
+          (makeResult?.duplicateCount || 0) > 1
+            ? `possui ${makeResult.duplicateCount} opções duplicadas sem comprovação de equivalência; nenhuma foi selecionada`
+            : 'corresponde apenas a opções aproximadas ou ambíguas; nenhuma foi selecionada',
+        identity_conflict:
+          'tem equivalência que contradiz o nome de marca presente no modelo cadastrado (verificação textual)',
         still_expanded: 'não foi confirmado: a lista permaneceu aberta sem seleção',
         list_not_opened: 'não foi confirmado: a lista de opções não abriu',
         control_not_found: 'não foi localizado no formulário',
@@ -5649,9 +5884,16 @@
         controlKind: String(makeState.controlKind || makeResult?.controlKind || '').slice(0, 30),
         optionCount: Math.min(500, makeResult?.optionCount || 0),
         approximateCount: Math.min(50, makeResult?.approximateCount || 0),
+        duplicateCount: Math.min(50, makeResult?.duplicateCount || 0),
         listOpen: Boolean(makeState.expanded),
         failureReason: makeFailureReason,
         durationMs: Math.min(3600000, fieldTimings.make || 0),
+        modelCheck: {
+          method: lastMakeModelCheck.method,
+          contradiction: Boolean(lastMakeModelCheck.contradiction),
+          compatibilityProven: false,
+          limitation: lastMakeModelCheck.limitation,
+        },
       },
       dependencies: {
         invalidated: [...invalidatedDependents].slice(0, 5),

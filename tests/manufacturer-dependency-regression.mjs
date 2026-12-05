@@ -2,6 +2,7 @@
 // (14/15 fields, 8/8 photos, Fabricante never confirmed, Avançar disabled, 4–6 minutes).
 // Synthetic DOM only: no Facebook page is loaded and nothing is ever published.
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import {
   FakeElement,
@@ -22,6 +23,18 @@ import {
 import { sanitizeSelectorHealth } from '../server/services/selector-health.ts'
 import { formatFillQuality } from '../src/central-autonomy-view-model.ts'
 
+// Sanitized structural snapshot extracted from autoflow-dom-inspector-v2.json (2026-12-05).
+const REAL_DOM_CONTROLS = JSON.parse(
+  readFileSync(
+    new URL('./fixtures/marketplace-real-dom-controls-pt-BR.json', import.meta.url),
+    'utf8',
+  ),
+)
+const REAL_VEHICLE_FORM_HTML = readFileSync(
+  new URL('./fixtures/marketplace-real-vehicle-form-pt-BR.html', import.meta.url),
+  'utf8',
+)
+
 // Values created inside the VM realm have foreign prototypes; compare their plain shape.
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const MAKE_LABELS = ['fabricante', 'marca', 'make']
@@ -38,48 +51,16 @@ const SELECTION = {
   identity_conflict: 10,
 }
 
-// Catalogue of makes offered by the synthetic form (sorted, as Facebook renders it). "Caoa
-// Chery" is deliberately absent: the form only offers "Chery".
-const FORM_MAKES = [
-  'Acura',
-  'Alfa Romeo',
-  'Aston Martin',
-  'Audi',
-  'BMW',
-  'BYD',
-  'Chery',
-  'Chevrolet',
-  'Chrysler',
-  'Citroën',
-  'Dodge',
-  'Ferrari',
-  'Fiat',
-  'Ford',
-  'GWM',
-  'Honda',
-  'Hyundai',
-  'JAC',
-  'Jaguar',
-  'Jeep',
-  'Kia',
-  'Land Rover',
-  'Lexus',
-  'Mercedes-Benz',
-  'Mini',
-  'Mitsubishi',
-  'Nissan',
-  'Peugeot',
-  'Porsche',
-  'Ram',
-  'Range Rover',
-  'Renault',
-  'Subaru',
-  'Suzuki',
-  'Toyota',
-  'Troller',
-  'Volkswagen',
-  'Volvo',
-]
+// All 69 manufacturer options actually observed in the real Facebook Marketplace DOM
+// (autoflow-dom-inspector-v2.json). "Caoa Chery" is absent; the form offers "Chery".
+const FORM_MAKES = REAL_DOM_CONTROLS.options.make
+assert.equal(FORM_MAKES.length, 69, 'fixture must contain all 69 real Marketplace makes')
+for (const makeName of FORM_MAKES) {
+  assert.ok(
+    REAL_VEHICLE_FORM_HTML.includes(`>${makeName}</div>`),
+    `HTML fixture must include real make option "${makeName}"`,
+  )
+}
 
 // ---------------------------------------------------------------------------
 // Synthetic, virtualized "Fabricante" combobox. Only `windowSize` rows exist in the DOM at a
@@ -288,13 +269,39 @@ const select = (h, registered, options = {}) =>
     'GM',
     'Chevrolet',
   ])
+  // Only verified equivalences targeting options present in the real 69-make list are generated.
+  assert.deepEqual(plain(h.api.makeFormCandidates('Chery')), [{ name: 'Chery', kind: 0 }])
+  assert.deepEqual(plain(h.api.makeFormCandidates('Volkswagen')), [{ name: 'Volkswagen', kind: 0 }])
+  assert.deepEqual(plain(h.api.makeFormCandidates('Chevrolet')), [{ name: 'Chevrolet', kind: 0 }])
+  assert.deepEqual(plain(h.api.makeFormCandidates('GWM')), [{ name: 'GWM', kind: 0 }])
   assert.deepEqual(plain(h.api.makeFormCandidates('Rover')), [{ name: 'Rover', kind: 0 }])
   assert.deepEqual(plain(h.api.makeFormCandidates('')), [])
-  // The model must never contradict an equivalent (e.g. "Chevrolet Onix" registered as VW).
+  // Textual make/model check: never claims full compatibility, uses verified equivalences,
+  // and registers its explicit textual limitation.
   assert.equal(h.api.modelContradictsMake('Tiggo 7', ['Caoa Chery', 'Chery']), false)
   assert.equal(h.api.modelContradictsMake('Chevrolet Onix', ['VW', 'Volkswagen']), true)
   assert.equal(h.api.modelContradictsMake('Polo Track', ['VW', 'Volkswagen']), false)
-  console.log('✓ 1. Camada de equivalência: exato primeiro, equivalentes explícitos e sem chute.')
+  assert.equal(h.api.modelContradictsMake('VW Polo', ['Volkswagen']), false)
+  assert.equal(h.api.modelContradictsMake('Chery Tiggo 7', ['Caoa Chery', 'Chery']), false)
+  assert.equal(h.api.modelContradictsMake('GM Onix', ['Caoa Chery', 'Chery']), true)
+  assert.equal(h.api.modelContradictsMake('VW Gol', ['GM', 'Chevrolet']), true)
+  const uncontradicted = plain(h.api.assessMakeModelCompatibility('Onix', ['Caoa Chery', 'Chery']))
+  assert.equal(uncontradicted.contradiction, false)
+  assert.equal(
+    uncontradicted.compatibilityProven,
+    false,
+    'textual check never proves compatibility',
+  )
+  assert.equal(uncontradicted.limitation, 'textual_check_only')
+  assert.equal(uncontradicted.method, 'leading_make_token')
+  const contradicted = plain(h.api.assessMakeModelCompatibility('VW Polo', ['GM', 'Chevrolet']))
+  assert.equal(contradicted.contradiction, true)
+  assert.equal(contradicted.conflictingMake, 'vw')
+  assert.equal(contradicted.compatibilityProven, false)
+  assert.equal(contradicted.limitation, 'textual_check_only')
+  console.log(
+    '✓ 1. Camada de equivalência verificada (69 marcas reais) e limitações textuais de modelo.',
+  )
 }
 
 // 1b. Caoa Chery -> Chery on a long virtualized list (option far outside the visible window).
@@ -356,13 +363,14 @@ const select = (h, registered, options = {}) =>
 }
 
 // ===========================================================================
-// 2. Unavailable and ambiguous makes: never an approximate pick
+// 2. Unavailable, duplicate and ambiguous makes: never an approximate or blind first-match pick
 // ===========================================================================
 {
+  // BYD is absent from the real 69-make Marketplace list (while Lada IS present in the 69).
   const h = createRealDomHarness()
   const make = mountStandaloneMake(h, FORM_MAKES, { windowSize: 6 })
   const started = h.getClock()
-  const res = await select(h, 'Lada')
+  const res = await select(h, 'BYD')
   assert.equal(res.ok, false)
   assert.equal(res.code, SELECTION.option_unavailable)
   assert.equal(res.optionCount, FORM_MAKES.length)
@@ -371,8 +379,15 @@ const select = (h, registered, options = {}) =>
   assert.equal(res.listOpen, false, 'list closed after an exhaustive scan')
   assert.ok(h.getClock() - started < 30_000, 'bounded scan')
 
+  // Real 69-make catalog includes "Lada" -> must be found and confirmed cleanly.
+  const hLada = createRealDomHarness()
+  const makeLada = mountStandaloneMake(hLada, FORM_MAKES, { windowSize: 6 })
+  const resLada = await select(hLada, 'Lada')
+  assert.equal(resLada.ok, true)
+  assert.equal(makeLada.valSpan.textContent, 'Lada')
+
   const h2 = createRealDomHarness()
-  const make2 = mountStandaloneMake(h2, FORM_MAKES, { windowSize: 6 })
+  const make2 = mountStandaloneMake(h2, [...FORM_MAKES, 'Range Rover'], { windowSize: 6 })
   const res2 = await select(h2, 'Rover')
   assert.equal(res2.ok, false)
   assert.equal(res2.code, SELECTION.ambiguous, 'Land Rover / Range Rover are not "Rover"')
@@ -385,7 +400,330 @@ const select = (h, registered, options = {}) =>
   const res3 = await select(h3, 'Hyunda')
   assert.equal(res3.ok, false, 'typo is not silently corrected to the nearest make')
   assert.equal(make3.valSpan.textContent, '')
-  console.log('✓ 2. Fabricante inexistente/ambíguo/aproximado nunca é selecionado.')
+
+  // 2b. Exact duplicate options WITHOUT proof of equivalence in a virtualized custom list
+  // (second duplicate far outside the initial viewport) MUST be refused as ambiguous — never
+  // resolved by find() or matches[0].
+  const hDupCustom = createRealDomHarness()
+  const makeDupCustom = mountStandaloneMake(hDupCustom, [...FORM_MAKES, 'Chery'], { windowSize: 6 })
+  const resDupCustom = await select(hDupCustom, 'Caoa Chery', { model: 'Tiggo 7' })
+  assert.equal(resDupCustom.ok, false)
+  assert.equal(resDupCustom.code, SELECTION.ambiguous)
+  assert.equal(resDupCustom.duplicateCount, 2)
+  assert.equal(makeDupCustom.stats.optionClicks, 0, 'ambiguous duplicate must never be clicked')
+  assert.equal(makeDupCustom.valSpan.textContent, '')
+  assert.equal(resDupCustom.listOpen, false)
+
+  // 2c. Exact duplicate options WITH proven equivalence (same explicit data-value) ARE accepted;
+  // conflicting identity attributes (same data-value, different data-id) are refused.
+  const mountStaticCustomDup = (hInst, optAttrsList) => {
+    hInst.body.children = []
+    hInst.clearHooks()
+    const main = new FakeElement('main', { role: 'main' })
+    const lb = new FakeElement(
+      'div',
+      { id: 'lb-dup', role: 'listbox', hidden: '' },
+      { display: 'none' },
+    )
+    const valSpan = new FakeElement('span', {}, { text: '' })
+    const combo = new FakeElement(
+      'label',
+      {
+        role: 'combobox',
+        'aria-haspopup': 'listbox',
+        'aria-expanded': 'false',
+        'aria-controls': 'lb-dup',
+      },
+      {
+        onClick: (self) => {
+          self.setAttribute('aria-expanded', 'true')
+          lb.removeAttribute('hidden')
+          lb.style.display = 'block'
+        },
+      },
+    )
+    combo.addEventListener('keydown', (ev) => {
+      if (ev?.key !== 'Escape') return
+      combo.setAttribute('aria-expanded', 'false')
+      lb.setAttribute('hidden', '')
+      lb.style.display = 'none'
+    })
+    combo.append(new FakeElement('span', {}, { text: 'Fabricante' }), valSpan)
+    optAttrsList.forEach((attrs, idx) => {
+      lb.append(
+        new FakeElement(
+          'div',
+          { role: 'option', 'aria-selected': 'false', ...attrs },
+          {
+            text: 'Chery',
+            rect: { left: 20, top: 240 + idx * 40, width: 300, height: 40 },
+            onClick: () => {
+              valSpan.textContent = 'Chery'
+              combo.setAttribute('aria-expanded', 'false')
+              lb.setAttribute('hidden', '')
+              lb.style.display = 'none'
+            },
+          },
+        ),
+      )
+    })
+    main.append(combo, lb)
+    hInst.body.append(main)
+    return { combo, lb, valSpan }
+  }
+  const hEqCustom = createRealDomHarness()
+  const eqCustom = mountStaticCustomDup(hEqCustom, [
+    { 'data-value': 'chery' },
+    { 'data-value': 'chery' },
+  ])
+  const resEqCustom = await select(hEqCustom, 'Chery')
+  assert.equal(resEqCustom.ok, true)
+  assert.equal(resEqCustom.duplicateCount, 2)
+  assert.equal(eqCustom.valSpan.textContent, 'Chery')
+
+  const hConflictAttr = createRealDomHarness()
+  mountStaticCustomDup(hConflictAttr, [
+    { 'data-value': 'chery', 'data-id': '1' },
+    { 'data-value': 'chery', 'data-id': '2' },
+  ])
+  const resConflictAttr = await select(hConflictAttr, 'Chery')
+  assert.equal(resConflictAttr.ok, false)
+  assert.equal(resConflictAttr.code, SELECTION.ambiguous)
+
+  // 2d. Native <select>: duplicate exact options without shared explicit identity are ambiguous;
+  // identical explicit value attributes are accepted; wrong committed value is rejected.
+  const mountNativeSelect = (hInst, optDefs, { commitOverride = null } = {}) => {
+    hInst.body.children = []
+    hInst.clearHooks()
+    const main = new FakeElement('main', { role: 'main' })
+    const label = new FakeElement('label', {})
+    label.append(new FakeElement('span', {}, { text: 'Fabricante' }))
+    const sel = new FakeElement('select', { 'aria-label': 'Fabricante' })
+    const opts = optDefs.map((def) => {
+      const attrs = {}
+      if (def.valueAttr !== undefined) attrs.value = def.valueAttr
+      if (def.dataId !== undefined) attrs['data-id'] = def.dataId
+      return new FakeElement('option', attrs, {
+        text: def.text,
+        value: def.valueProp ?? def.valueAttr ?? def.text,
+      })
+    })
+    sel.options = opts
+    sel.append(...opts)
+    if (commitOverride) {
+      sel.addEventListener('change', () => {
+        sel.selectedOptions = [
+          new FakeElement('option', { value: commitOverride }, { text: commitOverride }),
+        ]
+        sel.value = commitOverride
+      })
+    }
+    label.append(sel)
+    main.append(label)
+    hInst.body.append(main)
+    return { sel }
+  }
+  const hSelAmb = createRealDomHarness()
+  mountNativeSelect(hSelAmb, [{ text: 'Chery' }, { text: 'Chery' }])
+  const resSelAmb = await select(hSelAmb, 'Chery')
+  assert.equal(resSelAmb.ok, false)
+  assert.equal(resSelAmb.code, SELECTION.ambiguous)
+  assert.equal(resSelAmb.duplicateCount, 2)
+
+  const hSelDiffVal = createRealDomHarness()
+  mountNativeSelect(hSelDiffVal, [
+    { text: 'Chery', valueAttr: 'chery_1' },
+    { text: 'Chery', valueAttr: 'chery_2' },
+  ])
+  const resSelDiffVal = await select(hSelDiffVal, 'Chery')
+  assert.equal(resSelDiffVal.ok, false)
+  assert.equal(resSelDiffVal.code, SELECTION.ambiguous)
+
+  const hSelSameVal = createRealDomHarness()
+  const { sel: selSame } = mountNativeSelect(hSelSameVal, [
+    { text: 'Chery', valueAttr: 'chery' },
+    { text: 'Chery', valueAttr: 'chery' },
+  ])
+  const resSelSame = await select(hSelSameVal, 'Chery')
+  assert.equal(resSelSame.ok, true)
+  assert.equal(resSelSame.chosenName, 'Chery')
+  assert.equal(selSame.value, 'chery')
+
+  // Native <select> commits a different make than intended -> MUST NOT confirm!
+  const hSelWrong = createRealDomHarness()
+  mountNativeSelect(hSelWrong, [{ text: 'Chery', valueAttr: 'chery' }], {
+    commitOverride: 'Chevrolet',
+  })
+  const resSelWrong = await select(hSelWrong, 'Chery')
+  assert.equal(resSelWrong.ok, false)
+  assert.equal(resSelWrong.code, SELECTION.not_committed)
+
+  // 2e. Keyboard fallback: must verify the exact intended option is committed AND list closed,
+  // and must refuse when duplicates appear before Enter is dispatched.
+  const hKbMismatch = createRealDomHarness()
+  hKbMismatch.body.children = []
+  const kbMain = new FakeElement('main', { role: 'main' })
+  const kbLb = new FakeElement(
+    'div',
+    { id: 'lb-kb', role: 'listbox', hidden: '' },
+    { display: 'none' },
+  )
+  const kbVal = new FakeElement('span', {}, { text: '' })
+  const kbCombo = new FakeElement(
+    'label',
+    {
+      role: 'combobox',
+      'aria-haspopup': 'listbox',
+      'aria-expanded': 'false',
+      'aria-controls': 'lb-kb',
+    },
+    {
+      onClick: (self) => {
+        self.setAttribute('aria-expanded', 'true')
+        kbLb.removeAttribute('hidden')
+        kbLb.style.display = 'block'
+      },
+    },
+  )
+  kbCombo.addEventListener('keydown', (ev) => {
+    if (ev?.key !== 'Escape') return
+    kbCombo.setAttribute('aria-expanded', 'false')
+    kbLb.setAttribute('hidden', '')
+    kbLb.style.display = 'none'
+  })
+  kbCombo.append(new FakeElement('span', {}, { text: 'Fabricante' }), kbVal)
+  // Click fails to commit; Enter commits a DIFFERENT value ("Chevrolet") instead of "Chery".
+  const kbOpt = new FakeElement(
+    'div',
+    { role: 'option', 'aria-selected': 'false' },
+    { text: 'Chery' },
+  )
+  kbOpt.addEventListener('keydown', (ev) => {
+    if (ev?.key !== 'Enter') return
+    kbVal.textContent = 'Chevrolet'
+    kbCombo.setAttribute('aria-expanded', 'false')
+    kbLb.setAttribute('hidden', '')
+    kbLb.style.display = 'none'
+  })
+  kbLb.append(kbOpt)
+  kbMain.append(kbCombo, kbLb)
+  hKbMismatch.body.append(kbMain)
+  const resKbMismatch = await select(hKbMismatch, 'Caoa Chery', { model: 'Tiggo 7' })
+  assert.equal(resKbMismatch.ok, false)
+  assert.equal(resKbMismatch.code, SELECTION.not_committed)
+
+  // Keyboard fallback when Enter sets the right text but leaves the listbox open -> rejected!
+  const hKbOpen = createRealDomHarness()
+  hKbOpen.body.children = []
+  const kbOpenMain = new FakeElement('main', { role: 'main' })
+  const kbOpenLb = new FakeElement(
+    'div',
+    { id: 'lb-kbo', role: 'listbox', hidden: '' },
+    { display: 'none' },
+  )
+  const kbOpenVal = new FakeElement('span', {}, { text: '' })
+  const kbOpenCombo = new FakeElement(
+    'label',
+    {
+      role: 'combobox',
+      'aria-haspopup': 'listbox',
+      'aria-expanded': 'false',
+      'aria-controls': 'lb-kbo',
+    },
+    {
+      onClick: (self) => {
+        self.setAttribute('aria-expanded', 'true')
+        kbOpenLb.removeAttribute('hidden')
+        kbOpenLb.style.display = 'block'
+      },
+    },
+  )
+  kbOpenCombo.addEventListener('keydown', (ev) => {
+    if (ev?.key !== 'Escape') return
+    kbOpenCombo.setAttribute('aria-expanded', 'false')
+    kbOpenLb.setAttribute('hidden', '')
+    kbOpenLb.style.display = 'none'
+  })
+  kbOpenCombo.append(new FakeElement('span', {}, { text: 'Fabricante' }), kbOpenVal)
+  const kbOpenOpt = new FakeElement(
+    'div',
+    { role: 'option', 'aria-selected': 'false' },
+    { text: 'Toyota' },
+  )
+  kbOpenOpt.addEventListener('keydown', (ev) => {
+    if (ev?.key === 'Enter') kbOpenVal.textContent = 'Toyota'
+  })
+  kbOpenLb.append(kbOpenOpt)
+  kbOpenMain.append(kbOpenCombo, kbOpenLb)
+  hKbOpen.body.append(kbOpenMain)
+  const resKbOpen = await select(hKbOpen, 'Toyota')
+  assert.equal(resKbOpen.ok, false)
+  assert.equal(resKbOpen.code, SELECTION.still_expanded)
+
+  // Keyboard fallback when a duplicate appears after the failed click -> rejected as ambiguous!
+  const hKbDup = createRealDomHarness()
+  hKbDup.body.children = []
+  const kbDupMain = new FakeElement('main', { role: 'main' })
+  const kbDupLb = new FakeElement(
+    'div',
+    { id: 'lb-kbd', role: 'listbox', hidden: '' },
+    { display: 'none' },
+  )
+  const kbDupVal = new FakeElement('span', {}, { text: '' })
+  const kbDupCombo = new FakeElement(
+    'label',
+    {
+      role: 'combobox',
+      'aria-haspopup': 'listbox',
+      'aria-expanded': 'false',
+      'aria-controls': 'lb-kbd',
+    },
+    {
+      onClick: (self) => {
+        self.setAttribute('aria-expanded', 'true')
+        kbDupLb.removeAttribute('hidden')
+        kbDupLb.style.display = 'block'
+      },
+    },
+  )
+  kbDupCombo.addEventListener('keydown', (ev) => {
+    if (ev?.key !== 'Escape') return
+    kbDupCombo.setAttribute('aria-expanded', 'false')
+    kbDupLb.setAttribute('hidden', '')
+    kbDupLb.style.display = 'none'
+  })
+  kbDupCombo.append(new FakeElement('span', {}, { text: 'Fabricante' }), kbDupVal)
+  const kbDupOpt1 = new FakeElement(
+    'div',
+    { role: 'option', 'aria-selected': 'false' },
+    {
+      text: 'Toyota',
+      rect: { left: 20, top: 240, width: 300, height: 40 },
+      onClick: () => {
+        // Click fails to commit and injects a second unverified "Toyota" before Enter fallback.
+        if (kbDupLb.children.length === 1) {
+          kbDupLb.append(
+            new FakeElement(
+              'div',
+              { role: 'option', 'aria-selected': 'false' },
+              { text: 'Toyota', rect: { left: 20, top: 280, width: 300, height: 40 } },
+            ),
+          )
+        }
+      },
+    },
+  )
+  kbDupLb.append(kbDupOpt1)
+  kbDupMain.append(kbDupCombo, kbDupLb)
+  hKbDup.body.append(kbDupMain)
+  const resKbDup = await select(hKbDup, 'Toyota')
+  assert.equal(resKbDup.ok, false)
+  assert.equal(resKbDup.code, SELECTION.ambiguous)
+  assert.equal(kbDupVal.textContent, '')
+
+  console.log(
+    '✓ 2. Fabricante inexistente/ambíguo/duplicado sem equivalência e fallback por teclado validados.',
+  )
 }
 
 // ===========================================================================
@@ -537,12 +875,65 @@ const select = (h, registered, options = {}) =>
     makeNestedLocationOption('Nova Veneza', 'Cidade').li,
     makeNestedLocationOption('Nova Veneza, GO', 'Cidade').li,
   )
-  const evaluation = h.api.evaluateLocationSuggestions(list, novaVenezaSC, {
-    queryCarriesState: true,
-  })
+  const evaluation = h.api.evaluateLocationSuggestions(list, novaVenezaSC)
   assert.equal(evaluation.matched.length, 0)
+  assert.equal(evaluation.rejectReason, 'ambiguous_city_without_uf')
+
+  // Real 3 suggestions observed in autoflow-dom-inspector-v2.json for "Criciúma":
+  // only the unique IBGE city "Criciúma — Cidade" is matched; PR/ES address options are rejected.
+  const realLocList = new FakeElement('ul', { role: 'listbox', 'aria-busy': 'false' })
+  for (const sug of REAL_DOM_CONTROLS.options.locationSuggestionsCriciuma) {
+    realLocList.append(makeNestedLocationOption(sug.title, sug.subtitle).li)
+  }
+  const realLocEval = h.api.evaluateLocationSuggestions(realLocList, criciuma)
+  assert.equal(realLocEval.matched.length, 1)
+  assert.equal(realLocEval.matched[0].title, 'Criciúma')
+  assert.equal(realLocEval.matched[0].classification.geoKind, 3)
+
+  // Unknown municipality not present in the official IBGE catalog -> conservative rejection
+  // (both without UF and with UF), never accepted via queryCarriesState.
+  const unknownTarget = h.api.locationTarget('Cidade Inventada - SC')
+  const unknownNoUf = classify('Cidade Inventada', 'Cidade', unknownTarget, {
+    queryCarriesState: true,
+    hasContextualGeoProof: true,
+  })
+  assert.equal(unknownNoUf.matchesTarget, false)
+  assert.equal(unknownNoUf.rejectReason, 'city_not_in_catalog')
+  assert.equal(unknownNoUf.geoKind, 0)
+  const unknownWithUf = classify('Cidade Inventada, SC', 'Cidade', unknownTarget)
+  assert.equal(unknownWithUf.matchesTarget, false)
+  assert.equal(unknownWithUf.rejectReason, 'city_not_in_catalog')
+
+  // Official IBGE catalog ABSENT -> conservative failure for ANY city without UF, even when
+  // queryCarriesState=true, hasContextualGeoProof=true, or the city is in static fallback lists!
+  const hNoCat = createRealDomHarness('https://www.facebook.com/marketplace/create/vehicle', {
+    geoCatalog: false,
+  })
+  const criciumaNoCat = hNoCat.api.locationTarget('Criciúma - SC')
+  const noCatVerdict = hNoCat.api.classifyLocationSuggestion(
+    { title: 'Criciúma', subtitle: 'Cidade' },
+    criciumaNoCat,
+    { queryCarriesState: true, hasContextualGeoProof: true },
+  )
+  assert.equal(noCatVerdict.matchesTarget, false, 'UF-less city MUST fail when catalog is absent')
+  assert.equal(noCatVerdict.rejectReason, 'geo_catalog_unavailable')
+  assert.equal(noCatVerdict.geoKind, 0)
+
+  const noCatList = new FakeElement('ul', { role: 'listbox', 'aria-busy': 'false' })
+  noCatList.append(makeNestedLocationOption('Criciúma', 'Cidade').li)
+  const noCatEval = hNoCat.api.evaluateLocationSuggestions(noCatList, criciumaNoCat)
+  assert.equal(noCatEval.matched.length, 0)
+  assert.equal(noCatEval.rejectReason, 'geo_catalog_unavailable')
+
+  const noCatHomonym = hNoCat.api.classifyLocationSuggestion(
+    { title: 'Nova Veneza', subtitle: 'Cidade' },
+    hNoCat.api.locationTarget('Nova Veneza - SC'),
+    { queryCarriesState: true },
+  )
+  assert.equal(noCatHomonym.matchesTarget, false)
+  assert.equal(noCatHomonym.rejectReason, 'ambiguous_city_without_uf')
   console.log(
-    '✓ 5. Localização: catálogo IBGE, homônimos Nova Veneza/Palmas e metadados obsoletos.',
+    '✓ 5. Localização: catálogo IBGE, falha conservadora sem catálogo/município desconhecido e 3 sugestões reais.',
   )
 }
 
@@ -858,6 +1249,9 @@ for (const jobId of [4, 7, 8]) {
   assert.equal(makeDiag.confirmed, true)
   assert.equal(makeDiag.equivalence, 'equivalent')
   assert.equal(makeDiag.chosen, 'Chery')
+  assert.equal(makeDiag.modelCheck.compatibilityProven, false)
+  assert.equal(makeDiag.modelCheck.limitation, 'textual_check_only')
+  assert.equal(makeDiag.modelCheck.contradiction, false)
   assert.equal(report.fillQuality.nextStageRecognized, true)
   assert.equal(report.fillQuality.selectionsConfirmed, report.fillQuality.selectionsTotal)
   assert.ok(
@@ -958,9 +1352,16 @@ console.log(
       controlKind: 'label_combobox',
       optionCount: 9999,
       approximateCount: -3,
+      duplicateCount: 2,
       listOpen: false,
       failureReason: 'option_unavailable',
       durationMs: 1.5,
+      modelCheck: {
+        method: 'leading_make_token',
+        contradiction: false,
+        compatibilityProven: true, // Server sanitizer MUST force false!
+        limitation: 'full_catalog',
+      },
       token: 'secret',
     },
     dependencies: { invalidated: ['make', 'bogus'], unmet: ['model', 'model'] },
@@ -971,7 +1372,14 @@ console.log(
   assert.equal(diagnostics.make.chosen, '', 'no chosen value when not confirmed')
   assert.equal(diagnostics.make.optionCount, 500)
   assert.equal(diagnostics.make.approximateCount, 0)
+  assert.equal(diagnostics.make.duplicateCount, 2)
   assert.equal(diagnostics.make.durationMs, 0)
+  assert.deepEqual(diagnostics.make.modelCheck, {
+    method: 'leading_make_token',
+    contradiction: false,
+    compatibilityProven: false,
+    limitation: 'textual_check_only',
+  })
   assert.equal('token' in diagnostics.make, false)
   assert.deepEqual(diagnostics.dependencies, { invalidated: ['make'], unmet: ['model'] })
   assert.equal(sanitizeFieldDiagnostics('x'), null)

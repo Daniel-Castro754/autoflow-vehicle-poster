@@ -321,23 +321,19 @@
       manual: ['Transmissão manual', 'Manual'],
       prateado: ['Prateado', 'Prata'],
     },
-    // Legitimate manufacturer equivalences: normalized registered make -> other names the
-    // Marketplace form may offer for the SAME manufacturer. The registered name is always
-    // preferred; an equivalent is used only when the registered name is absent from the list.
-    // Never add approximate or different brands here.
+    // Verified manufacturer equivalences: normalized registered make -> option actually offered by
+    // the real Marketplace manufacturer list (69 options observed on 2026-12-05) for the SAME
+    // manufacturer. The registered name is always preferred; an equivalent is used only when the
+    // registered name is absent from the whole list. Never add approximate brands or unverified
+    // aliases absent from the real list (e.g. "CAOA Chery", "VW", "GM", "GWM" / "Great Wall").
     makeEquivalences: Object.freeze({
       'caoa chery': ['Chery'],
-      chery: ['CAOA Chery'],
       vw: ['Volkswagen'],
       'vw volkswagen': ['Volkswagen'],
-      volkswagen: ['VW'],
       gm: ['Chevrolet'],
       'gm chevrolet': ['Chevrolet'],
-      chevrolet: ['GM'],
       mercedes: ['Mercedes-Benz'],
       'mb mercedes benz': ['Mercedes-Benz'],
-      gwm: ['Great Wall', 'Great Wall Motors', 'Great Wall Motor'],
-      'great wall': ['GWM'],
     }),
     locationGeo: Object.freeze({
       knownUniqueBrazilCities,

@@ -420,6 +420,8 @@ export function createRealDomHarness(
     committedDropdownState,
     makeFormCandidates,
     modelContradictsMake,
+    assessMakeModelCompatibility,
+    duplicatesProvenEquivalent,
     inspectMarketplaceStage,
     marketplaceStage,
     advanceToGroups,
