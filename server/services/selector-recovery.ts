@@ -266,6 +266,7 @@ export type DraftValidationVerdict = {
     stable: boolean
     controlsConfirmed: boolean
     urlMatched: number
+    stabilityObservations?: number
   } | null
   missingFields: string[]
   failureReason: string
@@ -273,6 +274,11 @@ export type DraftValidationVerdict = {
 
 export type DraftValidationEvaluationContext = {
   expectedPhotoCount: number
+  jobId?: number
+  commandUid?: string
+  documentId?: string
+  commandPurpose?: string | null
+  authorizedGroupTargets?: string[]
   vehicleType?: string | null
   expectedSelectorVersion?: string | null
   previousSelectorVersion?: string | null
@@ -280,6 +286,24 @@ export type DraftValidationEvaluationContext = {
   resultUrl?: string | null
   unexpectedPublishSignal?: boolean
   diagnostics?: unknown[]
+}
+
+function canonicalGroupTarget(value: unknown): string {
+  const raw = String(value || '').trim()
+  const parts = raw
+    .split('|')
+    .map((part) => part.trim())
+    .filter(Boolean)
+  const url = parts.find((part) => /facebook\.com\/groups\//i.test(part)) || ''
+  const groupKey = url.match(/facebook\.com\/groups\/([^/?#]+)/i)?.[1] || ''
+  if (groupKey) return `id:${groupKey.toLocaleLowerCase()}`
+  const name = parts.find((part) => part !== url) || raw
+  return `name:${name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()}`
 }
 
 export type LatestValidationRecord = {
@@ -967,6 +991,7 @@ function evaluatePhotoEvidence(
   expectedPhotoCount: number,
   photosFieldConfirmed: boolean,
   rawPhotosOk: unknown,
+  expectedExecutionBinding?: { jobId?: number; commandUid?: string; documentId?: string },
 ): { ok: boolean; reason: string } {
   if (!Number.isSafeInteger(expectedPhotoCount) || expectedPhotoCount < 1) {
     return {
@@ -994,14 +1019,40 @@ function evaluatePhotoEvidence(
     }
   }
   const evExpected = Number(photoEvidence.expectedCount)
-  const evAccepted = Number(photoEvidence.cumulativeAcceptedCount ?? photoEvidence.acceptedCount)
-  const evSelected = Number(photoEvidence.cumulativeSelectedCount ?? photoEvidence.selectedCount)
+  const evAccepted = Number(photoEvidence.cumulativeAcceptedCount)
+  const evSelected = Number(photoEvidence.cumulativeSelectedCount)
   const evCurrentInput = Number(photoEvidence.currentInputFileCount)
-  const evCompleted = Number(photoEvidence.completedImageCount ?? evAccepted)
+  const evCompleted = Number(photoEvidence.completedImageCount)
   const evPending = Number(photoEvidence.pendingImageCount ?? 0)
   const uploadCompleted = photoEvidence.uploadCompleted === true
   const verified = photoEvidence.verified === true
   const inputFound = photoEvidence.inputFound !== false
+  const cumulativeEvidencePresent =
+    Object.hasOwn(photoEvidence, 'cumulativeSelectedCount') &&
+    Object.hasOwn(photoEvidence, 'cumulativeAcceptedCount') &&
+    Object.hasOwn(photoEvidence, 'completedImageCount') &&
+    Object.hasOwn(photoEvidence, 'pendingImageCount')
+
+  if (!cumulativeEvidencePresent) {
+    return {
+      ok: false,
+      reason: 'Evidência cumulativa por execução das fotografias está ausente ou obsoleta.',
+    }
+  }
+  if (expectedExecutionBinding?.commandUid) {
+    const binding = asRecord(photoEvidence.executionBinding)
+    if (
+      !binding ||
+      Number(binding.jobId) !== Number(expectedExecutionBinding.jobId) ||
+      String(binding.commandUid || '') !== expectedExecutionBinding.commandUid ||
+      String(binding.documentId || '') !== String(expectedExecutionBinding.documentId || '')
+    ) {
+      return {
+        ok: false,
+        reason: 'Evidência fotográfica pertence a outra execução, comando ou documento.',
+      }
+    }
+  }
 
   if (!Number.isSafeInteger(evExpected) || evExpected !== expectedPhotoCount) {
     return {
@@ -1027,7 +1078,7 @@ function evaluatePhotoEvidence(
       reason: `Registro cumulativo de fotografias incompleto (${evCompleted}/${expectedPhotoCount} concluídas, ${evPending} pendentes).`,
     }
   }
-  if (Number.isSafeInteger(evCurrentInput) && evCurrentInput > 1) {
+  if (!Number.isSafeInteger(evCurrentInput) || evCurrentInput !== 1) {
     return {
       ok: false,
       reason: 'O contador atual do input de fotos não corresponde ao upload individual esperado.',
@@ -1055,6 +1106,7 @@ export function evaluateDraftValidationReport(
     publishAttempted: boolean
     layoutDriftSuspected: boolean
     fields: unknown[]
+    selectedGroups: string[]
     selectorConfigVersion?: string
     resultUrl?: string
     diagnostics?: unknown[]
@@ -1258,6 +1310,13 @@ export function evaluateDraftValidationReport(
     ctx.expectedPhotoCount,
     confirmedCanonical.has('photos') && !reportedMissingCanonical.has('photos'),
     raw.photosOk,
+    ctx.commandPurpose === 'draft_validation'
+      ? {
+          jobId: ctx.jobId,
+          commandUid: ctx.commandUid,
+          documentId: ctx.documentId,
+        }
+      : undefined,
   )
   const photosOk = photoEval.ok
   if (!photosOk) {
@@ -1284,16 +1343,42 @@ export function evaluateDraftValidationReport(
   const groupsConfirmed = Number(raw.groupsConfirmed)
   const groupsUnavailable = Array.isArray(raw.groupsUnavailable) ? raw.groupsUnavailable : []
   const audienceStage = asRecord(raw.audienceStage)
+  const authorizedGroups = new Set(
+    (ctx.authorizedGroupTargets || []).map(canonicalGroupTarget).filter(Boolean),
+  )
+  const selectedGroups = new Set(
+    (Array.isArray(report.selectedGroups) ? report.selectedGroups : [])
+      .map(canonicalGroupTarget)
+      .filter(Boolean),
+  )
+  const groupOutcomes = Array.isArray(raw.groupOutcomes) ? raw.groupOutcomes : []
+  const confirmedGroupOutcomes = new Set(
+    groupOutcomes
+      .filter((item) => {
+        const outcome = asRecord(item)
+        return outcome?.status === 'confirmed'
+      })
+      .map((item) => canonicalGroupTarget(asRecord(item)?.expected))
+      .filter(Boolean),
+  )
+  const authorizedGroupsMatch =
+    authorizedGroups.size > 0 &&
+    selectedGroups.size === authorizedGroups.size &&
+    [...authorizedGroups].every((target) => selectedGroups.has(target)) &&
+    confirmedGroupOutcomes.size === authorizedGroups.size &&
+    [...authorizedGroups].every((target) => confirmedGroupOutcomes.has(target))
   const groupsValidationComplete =
-    raw.validationOnly !== true ||
-    (Number.isSafeInteger(groupsExpected) &&
-      groupsExpected > 0 &&
+    ctx.commandPurpose !== 'draft_validation' ||
+    (authorizedGroupsMatch &&
+      Number.isSafeInteger(groupsExpected) &&
+      groupsExpected === authorizedGroups.size &&
       Number.isSafeInteger(groupsConfirmed) &&
-      groupsConfirmed === groupsExpected &&
+      groupsConfirmed === authorizedGroups.size &&
       groupsUnavailable.length === 0 &&
       audienceStage?.state === 'audience_ready' &&
       audienceStage.stable === true &&
-      audienceStage.controlsConfirmed === true)
+      audienceStage.controlsConfirmed === true &&
+      Number(audienceStage.stabilityObservations) >= 2)
   if (
     (raw.groupsStageRecognized === true && report.advanced !== true) ||
     (raw.groupsStageRecognized === false && report.advanced === true)

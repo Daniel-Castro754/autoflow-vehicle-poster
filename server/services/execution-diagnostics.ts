@@ -61,7 +61,12 @@ const consumerCodes = new Set([
   'dispatch_failed',
   'consumer_check_failed',
 ])
-function sanitizeEntry(value: unknown, codes: Set<string>, limits: Record<string, number>) {
+function sanitizeEntry(
+  value: unknown,
+  codes: Set<string>,
+  limits: Record<string, number>,
+  stringLimits: Record<string, number> = {},
+) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const input = value as Record<string, unknown>
   if (typeof input.code !== 'string' || !codes.has(input.code)) return null
@@ -69,6 +74,10 @@ function sanitizeEntry(value: unknown, codes: Set<string>, limits: Record<string
   for (const [key, limit] of Object.entries(limits)) {
     const n = input[key]
     if (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= limit) result[key] = n
+  }
+  for (const [key, limit] of Object.entries(stringLimits)) {
+    const text = input[key]
+    if (typeof text === 'string' && text.trim()) result[key] = text.trim().slice(0, limit)
   }
   return result
 }
@@ -121,6 +130,8 @@ export function sanitizeExecutionDiagnostics(value: unknown) {
         retryable: 1,
         stageKind: 4,
         stageStateCode: 6,
+        controlsConfirmed: 1,
+        stabilityObservations: 5,
         groupsExpected: 20,
         groupsConfirmed: 20,
         groupsUnavailable: 20,
@@ -129,13 +140,22 @@ export function sanitizeExecutionDiagnostics(value: unknown) {
     .filter((entry) => entry !== null)
 }
 export function sanitizeConsumerDiagnostic(value: unknown) {
-  return sanitizeEntry(value, consumerCodes, {
-    at: 9999999999999,
-    jobId: Number.MAX_SAFE_INTEGER,
-    queueSize: 100000,
-    retryAfterSeconds: 86400000,
-    httpStatus: 599,
-  })
+  return sanitizeEntry(
+    value,
+    consumerCodes,
+    {
+      at: 9999999999999,
+      jobId: Number.MAX_SAFE_INTEGER,
+      queueSize: 100000,
+      retryAfterSeconds: 86400000,
+      httpStatus: 599,
+      pendingResultCount: 100,
+      leaseRemainingSeconds: 86400000,
+      stageCode: 20,
+      transitionPending: 1,
+    },
+    { commandUid: 120, executionStage: 40, leaseState: 30 },
+  )
 }
 
 // Latest sanitized consumer decision is ephemeral and scoped to this database.

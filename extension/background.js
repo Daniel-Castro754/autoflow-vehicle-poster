@@ -360,12 +360,28 @@ async function recordConsumerDecision(accountId, code, details = {}) {
     const history = Array.isArray(consumerDiagnostics) ? consumerDiagnostics : []
     const last = [...history].reverse().find((entry) => entry.accountId === accountId)
     const data = { accountId, code }
-    for (const key of ['jobId', 'httpStatus', 'queueSize', 'retryAfterSeconds']) {
+    for (const key of [
+      'jobId',
+      'httpStatus',
+      'queueSize',
+      'retryAfterSeconds',
+      'pendingResultCount',
+      'leaseRemainingSeconds',
+      'stageCode',
+      'transitionPending',
+    ]) {
       if (Number.isSafeInteger(details[key]) && details[key] >= 0) data[key] = details[key]
+    }
+    for (const key of ['commandUid', 'executionStage', 'leaseState']) {
+      if (typeof details[key] === 'string' && details[key].trim())
+        data[key] = details[key].trim().slice(0, 120)
     }
     if (
       last?.code === code &&
       last.jobId === data.jobId &&
+      last.commandUid === data.commandUid &&
+      last.executionStage === data.executionStage &&
+      last.leaseState === data.leaseState &&
       last.httpStatus === data.httpStatus &&
       Date.now() - last.at < 300000
     )
@@ -1451,8 +1467,39 @@ async function consumeQueue() {
       return
     }
     if (state.pendingJob) {
+      const pendingJob = state.pendingJob
+      const pendingResults = state.pendingResults || {}
+      const pendingResultCount = Object.keys(pendingResults).filter((key) =>
+        key.startsWith(`${pendingJob.jobId}:`),
+      ).length
+      const leaseExpiresAt = Date.parse(String(pendingJob.leaseExpiresAt || ''))
+      const leaseRemainingSeconds = Number.isFinite(leaseExpiresAt)
+        ? Math.max(0, Math.floor((leaseExpiresAt - Date.now()) / 1000))
+        : 0
+      const stageCode =
+        {
+          advance_dispatched: 2,
+          audience_loading: 3,
+          audience_mounted: 4,
+          audience_ready: 5,
+          groups_validating: 6,
+          selecting_groups: 6,
+          publishing: 7,
+        }[pendingJob.executionStage] || 0
+      const transitionPending =
+        pendingJob.executionStage === 'advance_dispatched' ||
+        pendingJob.executionStage === 'audience_loading' ||
+        pendingJob.executionStage === 'audience_mounted' ||
+        pendingJob.executionStage === 'groups_validating'
       await recordConsumerDecision(accountId, 'execution_pending', {
-        jobId: state.pendingJob.jobId,
+        jobId: pendingJob.jobId,
+        commandUid: pendingJob.commandUid || pendingJob.centralReservation?.commandUid || '',
+        executionStage: pendingJob.executionStage || '',
+        leaseState: leaseRemainingSeconds > 0 ? 'active' : 'expired_or_unknown',
+        leaseRemainingSeconds,
+        pendingResultCount,
+        stageCode,
+        transitionPending: transitionPending ? 1 : 0,
       })
       return
     }
@@ -1904,16 +1951,29 @@ async function acknowledgeResult(entry) {
   if (!acknowledged) return
   const { pendingJob } = await chrome.storage.local.get('pendingJob')
   if (pendingJob?.jobId === entry.jobId && pendingJob.leaseToken === entry.leaseToken) {
+    const isDraftValidation = pendingJob.commandPurpose === 'draft_validation'
     const closeValidationTab =
-      pendingJob.commandPurpose === 'draft_validation' &&
+      isDraftValidation &&
       !entry.payload.published &&
       !entry.payload.publishAttempted &&
       entry.payload.draftValidation?.validationCompleted === true &&
-      (entry.payload.draftValidation?.groupsStageRecognized === true ||
-        entry.payload.draftValidation?.validationTerminal === true) &&
+      ['audience_ready_groups_validated', 'terminal_validation_failure'].includes(
+        entry.payload.draftValidation?.tabCloseReason,
+      ) &&
+      entry.payload.draftValidation?.audienceStage?.transitionPending !== true &&
       Number.isInteger(pendingJob.tabId)
-    await clearPendingExecution(pendingJob)
+    if (!isDraftValidation || closeValidationTab) await clearPendingExecution(pendingJob)
     if (closeValidationTab && typeof chrome.tabs?.remove === 'function') {
+      await chrome.storage.local.set({
+        lastValidationTabClosure: {
+          jobId: entry.jobId,
+          commandUid: pendingJob.commandUid || pendingJob.centralReservation?.commandUid || '',
+          reason: entry.payload.draftValidation.tabCloseReason,
+          stage: entry.payload.draftValidation.audienceStage?.state || '',
+          resultReceived: true,
+          closedAt: Date.now(),
+        },
+      })
       void chrome.tabs.remove(pendingJob.tabId).catch(() => {})
     }
   }

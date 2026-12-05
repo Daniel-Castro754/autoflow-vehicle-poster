@@ -41,6 +41,10 @@ const CANONICAL_AUTOMOBILE_FIELDS = [
   { key: 'location', name: 'Localização', ok: true },
   { key: 'photos', name: 'Fotos', ok: true },
 ]
+const VALIDATION_GROUPS = [
+  'AutoFlow Validação 1 | https://www.facebook.com/groups/autoflow-validation-1',
+  'AutoFlow Validação 2 | https://www.facebook.com/groups/autoflow-validation-2',
+]
 
 function buildValidAutomobileDraftPayload({
   photoCount = 1,
@@ -57,6 +61,7 @@ function buildValidAutomobileDraftPayload({
     totalCount: fields.length,
     imageCount: photoCount,
     fields,
+    selectedGroups: VALIDATION_GROUPS,
     missing: [],
     notFoundFields: [],
     flowIssues: [],
@@ -82,6 +87,17 @@ function buildValidAutomobileDraftPayload({
       photosOk: true,
       nativeFormValid: true,
       groupsStageRecognized: true,
+      validationOnly: true,
+      groupsExpected: VALIDATION_GROUPS.length,
+      groupsConfirmed: VALIDATION_GROUPS.length,
+      groupsUnavailable: [],
+      groupOutcomes: VALIDATION_GROUPS.map((expected) => ({ expected, status: 'confirmed' })),
+      audienceStage: {
+        state: 'audience_ready',
+        stable: true,
+        controlsConfirmed: true,
+        stabilityObservations: 2,
+      },
       formInvalidCount: 0,
       unexpectedPublishSignal: false,
       locationEvidence: {
@@ -92,12 +108,17 @@ function buildValidAutomobileDraftPayload({
         listBusy: false,
         nativeValid: 2,
         proofState: 2,
-        geoKind: 1,
+        geoKind: 3,
         matchMode: 2,
       },
       photoEvidence: {
         inputFound: true,
         expectedCount: photoCount,
+        currentInputFileCount: photoCount > 0 ? 1 : 0,
+        cumulativeSelectedCount: photoCount,
+        cumulativeAcceptedCount: photoCount,
+        completedImageCount: photoCount,
+        pendingImageCount: 0,
         selectedCount: photoCount,
         acceptedCount: photoCount,
         verified: true,
@@ -112,6 +133,19 @@ function buildValidAutomobileDraftPayload({
     draftValidation: {
       ...base.draftValidation,
       ...(overrides.draftValidation || {}),
+    },
+  }
+}
+
+function bindDraftPhotoEvidence(payload, jobId, commandUid, documentId) {
+  return {
+    ...payload,
+    draftValidation: {
+      ...payload.draftValidation,
+      photoEvidence: {
+        ...payload.draftValidation.photoEvidence,
+        executionBinding: { jobId, commandUid, documentId },
+      },
     },
   }
 }
@@ -536,6 +570,24 @@ try {
   db.prepare(
     'UPDATE organization_settings SET autopilot_enabled=0,auto_publish=0,auto_advance=1,execution_interval_minutes=0,daily_limit=20,stuck_timeout_minutes=15 WHERE organization_id=?',
   ).run(owner.org)
+  db.prepare(
+    'INSERT INTO marketplace_groups (organization_id,name,url,group_key,active,priority) VALUES (?,?,?,?,1,?)',
+  ).run(
+    owner.org,
+    'AutoFlow Validação 1',
+    'https://www.facebook.com/groups/autoflow-validation-1',
+    'autoflow-validation-1',
+    1,
+  )
+  db.prepare(
+    'INSERT INTO marketplace_groups (organization_id,name,url,group_key,active,priority) VALUES (?,?,?,?,1,?)',
+  ).run(
+    owner.org,
+    'AutoFlow Validação 2',
+    'https://www.facebook.com/groups/autoflow-validation-2',
+    'autoflow-validation-2',
+    2,
+  )
 
   let seedCounter = 1
   async function createReadyVehicle(model, { totalPhotos = 1, selectedPhotos = totalPhotos } = {}) {
@@ -788,7 +840,7 @@ try {
   assert.equal(danielStarted.automation.validationOnly, true)
   assert.equal(danielStarted.automation.autoPublish, false)
   assert.equal(danielStarted.automation.autoAdvance, true)
-  assert.equal(danielStarted.automation.fillGroups, false)
+  assert.equal(danielStarted.automation.fillGroups, true)
 
   await expectStatus(
     api(`/extension/jobs/${danielJobId}/publish-check`, {
@@ -849,7 +901,12 @@ try {
       commandUid: danielNewPoll.command.commandUid,
       instanceId: 'executor_daniel_001',
       policyRevision: policy.revision,
-      ...buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.6' }),
+      ...bindDraftPhotoEvidence(
+        buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.6' }),
+        danielJobId,
+        danielNewPoll.command.commandUid,
+        'doc_daniel_val_01',
+      ),
     }),
   })
   assert.equal(danielValResult.ok, true)
@@ -937,7 +994,12 @@ try {
       commandUid: paiNewPoll.command.commandUid,
       instanceId: 'executor_pai_001',
       policyRevision: policy.revision,
-      ...buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.6' }),
+      ...bindDraftPhotoEvidence(
+        buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.6' }),
+        paiJobId,
+        paiNewPoll.command.commandUid,
+        'doc_pai_val_01',
+      ),
     }),
   })
   assert.equal(paiValResult.draftValidation.passed, true)
@@ -1006,7 +1068,12 @@ try {
       commandUid: maePoll.command.commandUid,
       instanceId: 'executor_mae_001',
       policyRevision: policy.revision,
-      ...buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.6' }),
+      ...bindDraftPhotoEvidence(
+        buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.6' }),
+        maeJobId,
+        maePoll.command.commandUid,
+        'doc_mae_val_01',
+      ),
     }),
   })
   assert.equal(maeVal.draftValidation.passed, true)

@@ -1935,7 +1935,13 @@ export async function handleExtensionRoute(
       )
     }
     let draftValidationCmd:
-      { commandUid: string; selectorConfigVersion: string; policyRevision: number } | undefined
+      | {
+          commandUid: string
+          selectorConfigVersion: string
+          policyRevision: number
+          documentId: string
+        }
+      | undefined
     if (activeLease && centralManaged(db, auth.organizationId)) {
       const activeCmd = db
         .prepare(
@@ -2137,6 +2143,7 @@ export async function handleExtensionRoute(
           commandUid: activeCmd.commandUid,
           selectorConfigVersion: activeCmd.selectorConfigVersion,
           policyRevision: activeCmd.policyRevision,
+          documentId: activeCmd.documentId,
         }
       } else if (
         activeCmd &&
@@ -2590,6 +2597,19 @@ export async function handleExtensionRoute(
       selectedGroups: Array.isArray(b.selectedGroups)
         ? b.selectedGroups.map(String).slice(0, 20)
         : [],
+      groupOutcomes: Array.isArray(b.groupOutcomes)
+        ? b.groupOutcomes.slice(0, 20).map((item) => {
+            const value = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
+            return {
+              expected: String(value.expected || '').slice(0, 240),
+              expectedGroupId: String(value.expectedGroupId || '').slice(0, 140),
+              observedGroupId: String(value.observedGroupId || '').slice(0, 140),
+              status: String(value.status || '').slice(0, 30),
+              identityMatched: value.identityMatched === true,
+              availability: String(value.availability || '').slice(0, 30),
+            }
+          })
+        : [],
       missingGroups: Array.isArray(b.missingGroups) ? b.missingGroups.map(String).slice(0, 20) : [],
       flowIssues: Array.isArray(b.flowIssues)
         ? b.flowIssues.map((value) => String(value).slice(0, 240)).slice(0, 10)
@@ -2705,6 +2725,27 @@ export async function handleExtensionRoute(
         draftValidationCmd.commandUid,
       )
       const executedSelectorVersion = sanitizeVersionToken(b.selectorConfigVersion)
+      const authorizedGroupTargets = (() => {
+        try {
+          const row = db
+            .prepare(
+              `SELECT details FROM publication_job_events
+               WHERE organization_id=? AND publication_job_id=? AND event_type='draft_validation_started'
+                 AND json_extract(details,'$.commandUid')=?
+               ORDER BY id DESC LIMIT 1`,
+            )
+            .get(auth.organizationId, job.id, draftValidationCmd.commandUid) as
+            { details: string } | undefined
+          const details = row?.details ? JSON.parse(row.details) : null
+          if (Array.isArray(details?.authorizedGroupTargets))
+            return details.authorizedGroupTargets.map(String).slice(0, 20)
+        } catch {
+          /* fall back to the current server configuration below */
+        }
+        return marketplaceGroups(auth.organizationId, true)
+          .slice(0, 20)
+          .map((group) => groupTarget(group))
+      })()
       const verdict = evaluateDraftValidationReport(
         {
           ...report,
@@ -2726,6 +2767,11 @@ export async function handleExtensionRoute(
           resultUrl: incomingResultUrl,
           unexpectedPublishSignal: b.unexpectedPublishSignal === true,
           diagnostics,
+          commandPurpose: 'draft_validation',
+          jobId: job.id,
+          commandUid: draftValidationCmd.commandUid,
+          documentId: draftValidationCmd.documentId,
+          authorizedGroupTargets,
         },
       )
       const preValidationStatus =

@@ -2974,6 +2974,9 @@ export function startExecutionCommand(
         centralMode: liveCmd.autonomyMode,
         ...(isRecoveryValidation ? { commandPurpose: 'draft_validation' } : {}),
         ...(campaignGroups.campaignId ? { campaignId: campaignGroups.campaignId } : {}),
+        ...(isRecoveryValidation
+          ? { authorizedGroupTargets: effectiveTargetGroups.slice(0, 20) }
+          : {}),
       })
       recordOrchestratorDecision(db, {
         organizationId: auth.organizationId,
@@ -3252,6 +3255,9 @@ export function startExecutionCommand(
               reservedGroupCount: campaignGroups.reservedGroupIds.length,
               skippedLockedGroupCount: campaignGroups.skippedLockedGroupIds.length,
             }
+          : {}),
+        ...(startIsDraftValidation
+          ? { authorizedGroupTargets: effectiveTargetGroups.slice(0, 20) }
           : {}),
         automation: {
           autoAdvance,

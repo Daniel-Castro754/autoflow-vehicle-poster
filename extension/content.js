@@ -3471,16 +3471,17 @@
     const verified = Boolean(
       expected > 0 && acceptedPhotoCount !== null && acceptedPhotoCount === expected,
     )
-    const evidence = lastPhotoUploadEvidence || {}
+    const evidence = photoEvidenceByExecution.get(activePhotoExecutionKey) || {}
     return {
       inputFound: Boolean(input),
       selectedFileCount,
       currentInputFileCount: selectedFileCount,
       acceptedPhotoCount,
-      cumulativeSelectedCount: Number(evidence.cumulativeSelectedCount) || selectedFileCount,
-      cumulativeAcceptedCount: Number(evidence.cumulativeAcceptedCount) || acceptedPhotoCount || 0,
-      completedImageCount: Number(evidence.completedImageCount) || acceptedPhotoCount || 0,
+      cumulativeSelectedCount: Number(evidence.cumulativeSelectedCount) || 0,
+      cumulativeAcceptedCount: Number(evidence.cumulativeAcceptedCount) || 0,
+      completedImageCount: Number(evidence.completedImageCount) || 0,
       pendingImageCount: Number(evidence.pendingImageCount) || 0,
+      executionBinding: evidence.executionBinding || null,
       expectedCount: expected,
       verified,
     }
@@ -3494,7 +3495,8 @@
   }
 
   const imageUploads = new Map()
-  let lastPhotoUploadEvidence = null
+  const photoEvidenceByExecution = new Map()
+  let activePhotoExecutionKey = ''
   async function uploadImages(images, trace = () => {}, executionContext = {}) {
     if (!Array.isArray(images) || !images.length) {
       trace('photos_empty')
@@ -3507,6 +3509,7 @@
       leaseToken: executionContext.leaseToken || null,
       images: target.map((image) => image.url),
     })
+    activePhotoExecutionKey = key
     let state = imageUploads.get(key)
     const initial = photoCount() || 0
     // After reload, a count alone does not prove the identity of existing photos.
@@ -3527,6 +3530,11 @@
         awaiting: null,
         cumulativeSelectedCount: 0,
         cumulativeAcceptedCount: 0,
+        executionBinding: {
+          jobId: executionContext.jobId || null,
+          commandUid: executionContext.commandUid || '',
+          documentId: executionContext.documentId || '',
+        },
       }
       imageUploads.set(key, state)
     }
@@ -3588,12 +3596,13 @@
       const selectedCount = Math.min(20, Number(input.files?.length) || transfer.files.length || 0)
       state.cumulativeSelectedCount += selectedCount
       state.cumulativeAcceptedCount = before
-      lastPhotoUploadEvidence = {
+      photoEvidenceByExecution.set(key, {
+        executionBinding: state.executionBinding,
         cumulativeSelectedCount: state.cumulativeSelectedCount,
         cumulativeAcceptedCount: state.cumulativeAcceptedCount,
         completedImageCount: state.completed.size,
         pendingImageCount: 1,
-      }
+      })
       input.dispatchEvent(new Event('input', { bubbles: true }))
       input.dispatchEvent(new Event('change', { bubbles: true }))
       const deadline = Date.now() + 30000
@@ -3604,12 +3613,13 @@
           state.completed.add(index)
           state.awaiting = null
           state.cumulativeAcceptedCount = accepted
-          lastPhotoUploadEvidence = {
+          photoEvidenceByExecution.set(key, {
+            executionBinding: state.executionBinding,
             cumulativeSelectedCount: state.cumulativeSelectedCount,
             cumulativeAcceptedCount: accepted,
             completedImageCount: state.completed.size,
             pendingImageCount: 0,
-          }
+          })
           trace('photo_accepted', { index: index + 1, count: accepted, selectedCount })
           break
         }
@@ -4139,6 +4149,8 @@
       urlMatched: info?.urlMatched ? 1 : 0,
       headingMatched: info?.headingMatched ? 1 : 0,
       buttonState: Number(info?.buttonState) || 0,
+      controlsConfirmed: info?.controlsConfirmed ? 1 : 0,
+      stabilityObservations: Math.min(5, Number(info?.stabilityObservations) || 0),
     }
   }
 
@@ -4150,6 +4162,33 @@
     const isEnabled = (el) =>
       typeof controlEnabled === 'function' ? controlEnabled(el) : Boolean(el)
     const findNext = () => actionButton(names, true) || actionButton(names, false)
+    const audienceObservation = { signature: '', stabilityObservations: 0 }
+    const observeStableAudience = () => {
+      const stage =
+        typeof inspectMarketplaceStage === 'function'
+          ? inspectMarketplaceStage()
+          : { stage: marketplaceStage(), hasGroupControls: false, buttonState: 0 }
+      const controlsConfirmed =
+        stage.stage === 'groups' && (stage.hasGroupControls === true || stage.buttonState > 0)
+      if (!controlsConfirmed) {
+        audienceObservation.signature = ''
+        audienceObservation.stabilityObservations = 0
+        return false
+      }
+      const signature = `${stage.hasGroupControls ? 1 : 0}:${stage.buttonState || 0}:${stage.headingMatched || 0}`
+      audienceObservation.stabilityObservations =
+        audienceObservation.signature === signature
+          ? audienceObservation.stabilityObservations + 1
+          : 1
+      audienceObservation.signature = signature
+      return audienceObservation.stabilityObservations >= 2
+        ? {
+            ...stage,
+            controlsConfirmed: true,
+            stabilityObservations: audienceObservation.stabilityObservations,
+          }
+        : false
+    }
     const recordAdvanceButton = () => {
       if (typeof inspectActionButton !== 'function') return
       const exact = inspectActionButton(names, true)
@@ -4159,9 +4198,35 @@
         formInvalidCount: typeof formValidationIssues === 'function' ? formValidationIssues() : 0,
       })
     }
-    if (marketplaceStage() === 'groups') {
-      if (typeof inspectMarketplaceStage === 'function')
-        traceFn('stage_checked', stageDiagnosticFields(inspectMarketplaceStage()))
+    const currentStage =
+      typeof inspectMarketplaceStage === 'function' ? inspectMarketplaceStage() : null
+    if (
+      currentStage?.stage === 'groups' &&
+      (currentStage.hasGroupControls || currentStage.buttonState > 0)
+    ) {
+      const stableStage = await waitForDom(observeStableAudience, 1500)
+      if (!stableStage) return false
+      const stage =
+        typeof inspectMarketplaceStage === 'function'
+          ? inspectMarketplaceStage()
+          : { stage: marketplaceStage(), hasGroupControls: false, buttonState: 0, urlMatched: 0 }
+      traceFn(
+        'stage_checked',
+        stageDiagnosticFields({
+          ...stage,
+          controlsConfirmed: true,
+          stabilityObservations: audienceObservation.stabilityObservations,
+        }),
+      )
+      options?.onAudienceReady?.({
+        state: 'audience_ready',
+        stable: true,
+        controlsConfirmed: true,
+        stabilityObservations: audienceObservation.stabilityObservations,
+        hasGroupControls: stage.hasGroupControls ? 1 : 0,
+        buttonState: Number(stage.buttonState) || 0,
+        urlMatched: stage.urlMatched ? 1 : 0,
+      })
       return true
     }
     recordAdvanceButton()
@@ -4225,7 +4290,7 @@
           typeof inspectMarketplaceStage === 'function'
             ? inspectMarketplaceStage()
             : { stage: marketplaceStage() }
-        if (stage.stage === 'groups') return stage
+        if (observeStableAudience()) return stage
         if (typeof setExecutionStage === 'function') setExecutionStage('audience_loading')
         traceFn('stage_transition', { stage: 'audience_loading', stageStateCode: 3 })
         return false
@@ -4233,11 +4298,23 @@
       if (advanced) {
         if (typeof setExecutionStage === 'function') setExecutionStage('audience_mounted')
         traceFn('stage_transition', { stage: 'audience_mounted', stageStateCode: 4 })
-        await waitForDom(() => marketplaceStage() === 'groups', 1500)
         if (typeof setExecutionStage === 'function') setExecutionStage('audience_ready')
         traceFn('stage_transition', { stage: 'audience_ready', stageStateCode: 5 })
-        if (typeof inspectMarketplaceStage === 'function')
-          traceFn('stage_checked', stageDiagnosticFields(inspectMarketplaceStage()))
+        const stage =
+          typeof inspectMarketplaceStage === 'function'
+            ? inspectMarketplaceStage()
+            : { stage: marketplaceStage(), hasGroupControls: false, buttonState: 0, urlMatched: 0 }
+        const evidence = {
+          state: 'audience_ready',
+          stable: true,
+          controlsConfirmed: true,
+          stabilityObservations: audienceObservation.stabilityObservations,
+          hasGroupControls: stage.hasGroupControls ? 1 : 0,
+          buttonState: Number(stage.buttonState) || 0,
+          urlMatched: stage.urlMatched ? 1 : 0,
+        }
+        options?.onAudienceReady?.(evidence)
+        traceFn('stage_checked', stageDiagnosticFields({ ...stage, ...evidence }))
         return true
       }
       if (isChallenge()) return false
@@ -4570,7 +4647,8 @@
 
   async function selectConfiguredGroups(groups, onObserve = null) {
     const selected = [],
-      missing = []
+      missing = [],
+      outcomes = []
     let limitReached = false
     await waitForDom(() => groupCheckboxes().length > 0, 5000)
     try {
@@ -4616,15 +4694,38 @@
       }
       if (!match) {
         missing.push(target.raw)
+        outcomes.push({
+          expected: target.raw,
+          expectedGroupId: target.groupId || '',
+          status: 'not_found',
+          identityMatched: false,
+          availability: 'unknown',
+        })
         continue
       }
       if (checkboxState(match.checkbox)) {
         selected.push(target.raw)
+        outcomes.push({
+          expected: target.raw,
+          expectedGroupId: target.groupId || '',
+          observedGroupId: target.groupId || '',
+          status: 'confirmed',
+          identityMatched: true,
+          availability: 'selected',
+        })
         continue
       }
       if (countSelectedGroups() >= MAX_MARKETPLACE_GROUPS || checkboxDisabled(match.checkbox)) {
         limitReached = true
         missing.push(target.raw)
+        outcomes.push({
+          expected: target.raw,
+          expectedGroupId: target.groupId || '',
+          observedGroupId: target.groupId || '',
+          status: checkboxDisabled(match.checkbox) ? 'permission_denied' : 'limit_reached',
+          identityMatched: true,
+          availability: checkboxDisabled(match.checkbox) ? 'disabled' : 'limit',
+        })
         continue
       }
       match.row.scrollIntoView({ block: 'center', behavior: 'auto' })
@@ -4644,8 +4745,27 @@
         firePointerClick(clickTarget)
         await waitForDom(() => checkboxState(match.checkbox), 1500)
       }
-      if (checkboxState(match.checkbox)) selected.push(target.raw)
-      else missing.push(target.raw)
+      if (checkboxState(match.checkbox)) {
+        selected.push(target.raw)
+        outcomes.push({
+          expected: target.raw,
+          expectedGroupId: target.groupId || '',
+          observedGroupId: target.groupId || '',
+          status: 'confirmed',
+          identityMatched: true,
+          availability: 'selected',
+        })
+      } else {
+        missing.push(target.raw)
+        outcomes.push({
+          expected: target.raw,
+          expectedGroupId: target.groupId || '',
+          observedGroupId: target.groupId || '',
+          status: 'not_confirmed',
+          identityMatched: true,
+          availability: 'click_rejected',
+        })
+      }
     }
     return {
       selected,
@@ -4653,6 +4773,7 @@
       limitReached,
       existingSelected,
       selectedCount: countSelectedGroups(),
+      outcomes,
     }
   }
 
@@ -5423,6 +5544,7 @@
       jobId,
       commandUid: task.commandUid || task.centralReservation?.commandUid || '',
       leaseToken: task.leaseToken || '',
+      documentId: task.documentId || '',
     }
     let imageCount = await uploadImages(vehicle.images, trace, photoExecutionContext)
     let lastVerifiedPhotoState = inspectPhotoUploadState(expectedImageCount)
@@ -5509,7 +5631,9 @@
       }
     }
     let advanced = false,
+      audienceEvidence = null,
       selectedGroups = [],
+      groupOutcomes = [],
       missingGroups = [],
       published = false,
       publishAttempted = false
@@ -5685,6 +5809,9 @@
           },
           {
             trace,
+            onAudienceReady: (evidence) => {
+              audienceEvidence = evidence
+            },
             preflight: typeof advancePreflight === 'function' ? advancePreflight : undefined,
           },
         ))
@@ -5729,6 +5856,7 @@
           const groupResult = await selectConfiguredGroups(configuredGroups, observeGroups)
           selectedGroups = groupResult.selected
           missingGroups = groupResult.missing
+          groupOutcomes = groupResult.outcomes
           trace('groups_checked', {
             count: selectedGroups.length,
             expected: Math.min(configuredGroups.length, MAX_MARKETPLACE_GROUPS),
@@ -5985,7 +6113,9 @@
       revalidationPasses: Math.min(100, revalidationPasses),
       nativeFormValid: false,
       formInvalidCount: 0,
-      nextStageRecognized: Boolean(advanced),
+      nextStageRecognized: Boolean(
+        audienceEvidence?.stable === true && audienceEvidence.controlsConfirmed === true,
+      ),
     }
     const fieldTimingReport = Object.fromEntries(
       Object.entries(fieldTimings).map(([key, ms]) => [key, Math.min(3600000, Math.round(ms))]),
@@ -6072,6 +6202,7 @@
             cumulativeAcceptedCount: Number(finalPhotoState?.cumulativeAcceptedCount) || 0,
             completedImageCount: Number(finalPhotoState?.completedImageCount) || 0,
             pendingImageCount: Number(finalPhotoState?.pendingImageCount) || 0,
+            executionBinding: finalPhotoState?.executionBinding || null,
             selectedCount: Number(finalPhotoState?.currentInputFileCount) || 0,
             acceptedCount:
               finalPhotoState?.acceptedPhotoCount === null ||
@@ -6089,21 +6220,47 @@
           },
           nativeFormValid: flowIssues.length === 0 && finalFormInvalidCount === 0,
           formInvalidCount: finalFormInvalidCount,
-          groupsStageRecognized: Boolean(advanced && (!validationOnly || groupsReady)),
+          groupsStageRecognized: Boolean(
+            audienceEvidence?.stable === true &&
+            audienceEvidence.controlsConfirmed === true &&
+            (!validationOnly || groupsReady),
+          ),
           validationOnly,
           validationCompleted: true,
           validationTerminal: Boolean(flowIssues.length > 0 || (advanced && groupsReady)),
           audienceStage: {
-            state: advanced ? 'audience_ready' : currentExecutionStage,
-            stable: Boolean(advanced),
-            controlsConfirmed: Boolean(advanced),
-            urlMatched: inspectMarketplaceStage().urlMatched ? 1 : 0,
+            state: String(audienceEvidence?.state || currentExecutionStage),
+            stable: audienceEvidence?.stable === true,
+            controlsConfirmed: audienceEvidence?.controlsConfirmed === true,
+            stabilityObservations: Number(audienceEvidence?.stabilityObservations) || 0,
+            hasGroupControls: Number(audienceEvidence?.hasGroupControls) || 0,
+            buttonState: Number(audienceEvidence?.buttonState) || 0,
+            urlMatched: Number(audienceEvidence?.urlMatched) || 0,
+            transitionPending: [
+              'advance_dispatched',
+              'audience_loading',
+              'audience_mounted',
+              'groups_validating',
+            ].includes(currentExecutionStage),
           },
+          tabCloseReason:
+            audienceEvidence?.stable === true && groupsReady
+              ? 'audience_ready_groups_validated'
+              : flowIssues.length > 0 &&
+                  ![
+                    'advance_dispatched',
+                    'audience_loading',
+                    'audience_mounted',
+                    'groups_validating',
+                  ].includes(currentExecutionStage)
+                ? 'terminal_validation_failure'
+                : '',
           groupsExpected: Array.isArray(automation.targetGroups)
             ? Math.min(automation.targetGroups.length, MAX_MARKETPLACE_GROUPS)
             : 0,
           groupsConfirmed: selectedGroups.length,
           groupsUnavailable: [...missingGroups],
+          groupOutcomes,
           missingFields: [...new Set([...missing, ...notFoundFields])],
           unexpectedPublishSignal,
         }
