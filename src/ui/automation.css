@@ -73,9 +73,9 @@
 }
 
 .ai-hub-tabs button.active {
-  background: var(--af-ok-bg);
-  border-color: var(--af-ok-border);
-  color: var(--af-ok-fg);
+  background: var(--af-accent-muted);
+  border-color: var(--af-accent-border);
+  color: var(--af-accent-text);
   font-weight: 700;
 }
 
@@ -90,7 +90,7 @@
 
 .ai-hub-tabs button.active .ai-hub-tab-count {
   background: var(--af-surface);
-  color: var(--af-ok-fg);
+  color: var(--af-accent-text);
 }
 
 .ai-hub-panel {

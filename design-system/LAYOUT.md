@@ -1,4 +1,6 @@
-# Layout e Arquitetura de Navegação — AutoFlow Design System 1.0
+# Layout e Arquitetura de Navegação — AutoFlow Design System 1.1
+
+> Todos os elementos do shell global (`.brand-mark`, `.sidebar .count`, tooltips recolhidos, `.af-account-avatar`, `.af-cmd-dialog`) consomem tokens semânticos (`--af-sidebar-*`, `--af-tooltip-*`, `--af-accent-*`, `--af-menu-bg`), preservam `:focus-visible` acessível e diferenciam claramente estado ativo, hover e foco por teclado em todas as 11 paletas.
 
 ## 1. Grade do App Shell
 

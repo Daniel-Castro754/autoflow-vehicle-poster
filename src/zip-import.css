@@ -6,9 +6,7 @@
 }
 .package-import-drawer h2 {
   margin: 0;
-  font:
-    700 24px/1.3 Manrope,
-    sans-serif;
+  font: 700 24px/1.3 var(--af-font-sans);
 }
 .package-import-drawer > p {
   font-size: 13px;
@@ -28,9 +26,7 @@
   padding: 12px;
 }
 .package-import-totals strong {
-  font:
-    700 22px/1.25 Manrope,
-    sans-serif;
+  font: 700 22px/1.25 var(--af-font-sans);
   color: var(--af-text);
 }
 .package-import-totals span {
@@ -75,13 +71,13 @@
 }
 .package-import-errors {
   padding: 12px;
-  background: color-mix(in srgb, var(--af-warning) 9%, var(--af-surface));
-  border: 1px solid color-mix(in srgb, var(--af-warning) 30%, var(--af-border));
+  background: var(--af-warn-bg);
+  border: 1px solid var(--af-warn-border);
   border-radius: var(--af-radius-sm);
   font-size: 12px;
 }
 .package-import-errors strong {
-  color: var(--af-warning);
+  color: var(--af-warn-fg);
 }
 .package-import-errors p {
   margin: 7px 0 0;

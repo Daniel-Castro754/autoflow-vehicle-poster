@@ -15,7 +15,8 @@ Gerenciar o estoque completo paginado no servidor (`/vehicles/paged`), filtrar r
 4. **Tabela de estoque (`DataTableWrap`):** Linhas de `44 px`, seleção em lote preservada (`toggleAll`), miniaturas e avatares compatíveis com tema escuro, status badges semânticos WCAG AA e menu contextual portal.
 5. **Drawers protegidos (`DrawerFocusGuard`):** 4 drawers preservados (ZIP/pasta, edição completa + `PhotoCurationPanel` + `ListingVariantsPanel`, fila unitária e fila em lote).
 
-## Pontos corrigidos no Design System 1.0
+## Pontos corrigidos no Design System 1.0 e 1.1
 
 - Corrigir pílulas de status pastel, miniaturas brancas, avatares brancos e checkboxes claros no tema escuro.
 - Garantir estabilidade de efeitos e paginação server-side sem regressão de loop de requisições (`tests/request-storm-regression.mjs`).
+- **DS 1.1:** `.search` unificado com `--af-input-bg` no contêiner e `<input>` interno estritamente transparente (`rgba(0, 0, 0, 0)`), eliminando caixas aninhadas; `photo-curation.css`, `listing-variants.css` e `zip-import.css` 100% migrados para tokens `--af-*`; `.eyebrow` nos drawers consome `var(--af-accent-text)`.

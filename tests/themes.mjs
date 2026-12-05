@@ -78,6 +78,11 @@ const requiredScalarKeys = [
   'primaryHover',
   'primaryActive',
   'primaryText',
+  'accentText',
+  'accentMuted',
+  'accentBorder',
+  'link',
+  'linkHover',
   'focus',
   'selectionBg',
   'selectionFg',
@@ -113,6 +118,7 @@ const requiredSidebarKeys = [
   'activeBg',
   'activeText',
   'accent',
+  'accentText',
 ]
 
 const allPalettes = [
@@ -143,10 +149,22 @@ for (const { id, palette } of allPalettes) {
     ['muted on elevated', palette.muted, palette.elevated],
     ['primaryText on primary', palette.primaryText, palette.primary],
     ['primaryText on primaryHover', palette.primaryText, palette.primaryHover],
+    ['primaryText on primaryActive', palette.primaryText, palette.primaryActive],
+    ['accentText on bg', palette.accentText, palette.bg],
+    ['accentText on surface', palette.accentText, palette.surface],
+    ['accentText on elevated', palette.accentText, palette.elevated],
+    ['accentText on surfaceMuted', palette.accentText, palette.surfaceMuted],
+    ['accentText on accentMuted', palette.accentText, palette.accentMuted],
+    ['link on bg', palette.link, palette.bg],
+    ['link on surface', palette.link, palette.surface],
+    ['link on elevated', palette.link, palette.elevated],
+    ['link on surfaceMuted', palette.link, palette.surfaceMuted],
+    ['linkHover on surface', palette.linkHover, palette.surface],
     ['selectionFg on selectionBg', palette.selectionFg, palette.selectionBg],
     ['tooltipFg on tooltipBg', palette.tooltipFg, palette.tooltipBg],
     ['sidebar text on sidebar bg', palette.sidebar.text, palette.sidebar.bg],
     ['sidebar activeText on activeBg', palette.sidebar.activeText, palette.sidebar.activeBg],
+    ['sidebar accentText on sidebar accent', palette.sidebar.accentText, palette.sidebar.accent],
   ]
 
   for (const [label, fg, bg] of aaPairs) {
@@ -157,6 +175,25 @@ for (const { id, palette } of allPalettes) {
     )
   }
 
+  // Non-text UI component contrast (>= 3.0:1): focus outline & chart series
+  const focusRatio = contrastRatio(palette.focus, palette.surface)
+  assert.ok(
+    focusRatio >= 3.0,
+    `WCAG AA focus ring contrast failure (${id}): ${palette.focus} on ${palette.surface} = ${focusRatio.toFixed(2)}:1`,
+  )
+  for (const chartKey of ['chart1', 'chart2', 'chart3', 'chart4']) {
+    for (const [surfLabel, surfHex] of [
+      ['surface', palette.surface],
+      ['surfaceMuted', palette.surfaceMuted],
+    ]) {
+      const cRatio = contrastRatio(palette[chartKey], surfHex)
+      assert.ok(
+        cRatio >= 3.0,
+        `WCAG AA chart contrast failure (${id} · ${chartKey} on ${surfLabel}): ${palette[chartKey]} on ${surfHex} = ${cRatio.toFixed(2)}:1`,
+      )
+    }
+  }
+
   for (const kind of ['ok', 'info', 'warn', 'danger', 'neutral']) {
     const badge = palette.badges?.[kind]
     assert.ok(badge?.bg && badge?.border && badge?.fg, `Theme "${id}" missing badge "${kind}"`)
@@ -165,6 +202,18 @@ for (const { id, palette } of allPalettes) {
       ratio >= 4.5,
       `WCAG AA badge failure (${id} · ${kind}): ${badge.fg} on ${badge.bg} = ${ratio.toFixed(2)}:1`,
     )
+    for (const [surfLabel, surfHex] of [
+      ['bg', palette.bg],
+      ['surface', palette.surface],
+      ['elevated', palette.elevated],
+      ['surfaceMuted', palette.surfaceMuted],
+    ]) {
+      const surfRatio = contrastRatio(badge.fg, surfHex)
+      assert.ok(
+        surfRatio >= 4.5,
+        `WCAG AA semantic fg on ${surfLabel} failure (${id} · ${kind}): ${badge.fg} on ${surfHex} = ${surfRatio.toFixed(2)}:1`,
+      )
+    }
   }
 }
 console.log(
@@ -207,6 +256,10 @@ for (const id of [...expectedIds, 'autoflow-light']) {
 const indexHtml = await readFile(new URL('../index.html', import.meta.url), 'utf8')
 assert.ok(indexHtml.includes('autoflow_theme_id'), 'index.html missing zero-FOUC theme boot script')
 assert.ok(
+  !indexHtml.includes('fonts.googleapis.com') && !indexHtml.includes('fonts.gstatic.com'),
+  'index.html must not depend on external Google Fonts; use local @fontsource/inter',
+)
+assert.ok(
   indexHtml.includes('data-theme="autoflow-original"') &&
     indexHtml.includes('root.dataset.theme ='),
   'index.html must apply data-theme before first paint',
@@ -216,6 +269,10 @@ for (const id of expectedIds) {
 }
 
 const mainTsx = await readFile(new URL('../src/main.tsx', import.meta.url), 'utf8')
+assert.ok(
+  mainTsx.includes('@fontsource/inter/latin-400.css'),
+  'src/main.tsx must bundle local Inter font',
+)
 assert.ok(mainTsx.includes('<ThemeProvider>'), 'src/main.tsx must wrap App with ThemeProvider')
 assert.ok(mainTsx.includes("import './ui/themes.css'"), 'src/main.tsx must import ./ui/themes.css')
 

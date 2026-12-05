@@ -177,7 +177,7 @@ console.log(
   '✓ Voluntary release UI: explicit confirmation, selected generations and separate emergency review.',
 )
 
-// 5. Automated WCAG AA contrast check (>= 4.5:1) for all new light & dark semantic badge tokens.
+// 5. Automated WCAG AA contrast check (>= 4.5:1) for all semantic badge tokens resolved from design-system/tokens.json.
 function relativeLuminance(hex) {
   const clean = hex.replace('#', '')
   const [r, g, b] = [0, 2, 4].map((offset) => {
@@ -192,22 +192,36 @@ function contrastRatio(hexA, hexB) {
   const [hi, lo] = lumA >= lumB ? [lumA, lumB] : [lumB, lumA]
   return (hi + 0.05) / (lo + 0.05)
 }
-function extractTokenMap(block) {
-  const map = {}
-  for (const match of block.matchAll(/(--sa-[a-z-]+):\s*(#[0-9a-fA-F]{6})\s*;/g)) {
-    map[match[1]] = match[2]
-  }
-  return map
+const saMapping = {
+  '--sa-ok-bg': 'var(--af-ok-bg)',
+  '--sa-ok-border': 'var(--af-ok-border)',
+  '--sa-ok-fg': 'var(--af-ok-fg)',
+  '--sa-active-bg': 'var(--af-info-bg)',
+  '--sa-active-border': 'var(--af-info-border)',
+  '--sa-active-fg': 'var(--af-info-fg)',
+  '--sa-warn-bg': 'var(--af-warn-bg)',
+  '--sa-warn-border': 'var(--af-warn-border)',
+  '--sa-warn-fg': 'var(--af-warn-fg)',
+  '--sa-danger-bg': 'var(--af-danger-bg)',
+  '--sa-danger-border': 'var(--af-danger-border)',
+  '--sa-danger-fg': 'var(--af-danger-fg)',
 }
-const lightBlock = compactCss.split('.theme-dark .readiness-dashboard')[0]
-const darkBlock = compactCss.split('.theme-dark .readiness-dashboard')[1] ?? ''
-for (const [themeName, tokens] of [
-  ['light', extractTokenMap(lightBlock)],
-  ['dark', extractTokenMap(darkBlock)],
-]) {
-  for (const kind of ['ok', 'active', 'warn', 'danger']) {
-    const bg = tokens[`--sa-${kind}-bg`]
-    const fg = tokens[`--sa-${kind}-fg`]
+for (const [saVar, afRef] of Object.entries(saMapping)) {
+  assert(
+    compactCss.includes(`${saVar}: ${afRef};`),
+    `central-autonomy.css must bind ${saVar} to semantic token ${afRef} (no parallel hardcoded palette)`,
+  )
+}
+const tokensCatalog = JSON.parse(readFileSync('design-system/tokens.json', 'utf8'))
+const palettesToCheck = [
+  ['light', tokensCatalog.color.light],
+  ['dark', tokensCatalog.color.dark],
+  ...tokensCatalog.themes.map((t) => [t.id, t.tokens]),
+]
+for (const [themeName, palette] of palettesToCheck) {
+  for (const kind of ['ok', 'info', 'warn', 'danger']) {
+    const bg = palette.badges?.[kind]?.bg
+    const fg = palette.badges?.[kind]?.fg
     assert(bg && fg, `Missing semantic color tokens for ${themeName}/${kind}`)
     const ratio = contrastRatio(bg, fg)
     assert(
@@ -216,7 +230,9 @@ for (const [themeName, tokens] of [
     )
   }
 }
-console.log('✓ Contrast check: all light and dark semantic palettes pass WCAG AA (>= 4.5:1).')
+console.log(
+  '✓ Contrast check: all 10 themes + light semantic palettes bound via --af-* pass WCAG AA (>= 4.5:1).',
+)
 
 // 6. Comprehensive view-model tests across all 10 required operational states.
 function makeProfile(overrides = {}) {

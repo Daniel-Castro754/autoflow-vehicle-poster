@@ -16,8 +16,9 @@ Fornecer leitura executiva imediata do estoque, ritmo de publicação, pendênci
 5. **Estoque recente + Ações rápidas:** Tabela compacta (`44 px` por linha) com status badges semânticos compatíveis com tema escuro e claro, acompanhada de atalhos diretos para `Veículos`, `Publicações`, `Central de automação` e `Saúde do sistema`.
 6. **Monitoramento e diagnósticos (`.overview-monitoring`):** Recolhido por padrão (`<details>`), montando `OperationalHealth`, `InterventionCenter` e `SchedulingInsights` apenas sob demanda.
 
-## Pontos corrigidos no Design System 1.0
+## Pontos corrigidos no Design System 1.0 e 1.1
 
 - Eliminar pílulas de status em cores pastel claras vazando na tabela `Estoque recente` no tema escuro.
 - Reduzir ruído visual entre o banner de valor de estoque e a grade KPI, evitando duplicação de contadores.
 - Substituir caixas de ícones claras por superfícies elevadas (`var(--af-surface-raised)`).
+- **DS 1.1:** `.page-kicker` consome `var(--af-accent-text)` (nunca `--af-success`); `.overview-priority-item.tone-info` consome `var(--af-info-bg)` / `var(--af-info-border)` / `var(--af-info-fg)`; links/botões inline como `Ver todos` (`.module-head button`) consomem `var(--af-link)` / `var(--af-link-hover)` com contraste `>= 4.5:1` nos 11 temas.

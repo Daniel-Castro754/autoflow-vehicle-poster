@@ -1,60 +1,66 @@
-# AutoFlow Design System 1.0 — Documento Mestre
+# AutoFlow Design System 1.1 — Documento Mestre
 
-Este documento consolida a arquitetura técnica e de design do **AutoFlow Vehicle Poster**, unificando tokens, cascata CSS, biblioteca de primitivos e governança para evoluções contínuas sem fragmentação.
+Este documento consolida a arquitetura técnica e de design do **AutoFlow Vehicle Poster**, unificando tokens, fonte única de verdade, cascata CSS limpa, auditoria automatizada de cores e governança para evoluções contínuas sem regressões de tema.
 
 ## 1. Princípio da fonte única de verdade (Single Source of Truth)
 
-Todos os tokens visuais residem exclusivamente em [`design-system/tokens.json`](tokens.json).
+Todos os tokens visuais residem exclusivamente em [`design-system/tokens.json`](tokens.json) (`v1.1.0`).
 
 ```text
-design-system/tokens.json
+design-system/tokens.json  (10 paletas oficiais + autoflow-light + 45 tokens por paleta)
         │
-        ▼  npm run tokens:build (scripts/generate-tokens.mjs)
-        ├── src/tokens.generated.css      (folha canônica completa)
-        ├── src/ui/themes.css             (10 paletas oficiais [data-theme] + autoflow-light + seletor)
+        ▼  npm run tokens:build  (scripts/generate-tokens.mjs)
+        ├── src/tokens.generated.css      (folha canônica completa :root e .theme-dark)
+        ├── src/ui/themes.css             (11 escopos [data-theme], color-scheme e seletor)
         ├── src/design-system.css         (bloco @generated-tokens sincronizado)
-        └── src/ui/primitives.css         (bloco @generated-tokens de badges sincronizado)
+        ├── src/ui/primitives.css         (bloco @generated-tokens de badges sincronizado)
+        └── index.html                    (bloco @generated-themes do script zero-FOUC)
 ```
 
-- **Validação automática:** `npm run tokens:check`, `npm run test:design-tokens` e `npm run test:themes` falham caso haja divergência entre `tokens.json` e qualquer arquivo CSS gerado, ou se algum par de cores em qualquer um dos 10 temas violar WCAG AA (`>= 4.5:1`).
-- **Proibição de deriva:** Nenhum componente ou stylesheet de página deve introduzir cores hexadecimais hardcoded para superfícies, bordas, texto ou status quando já existir token `--af-*`. Consulte [`design-system/THEMES.md`](THEMES.md) antes de criar ou estender qualquer tema.
+- **Validação automática obrigatória no CI:**
+  - `npm run tokens:check` — bloqueia qualquer divergência entre `tokens.json`, arquivos CSS gerados e `index.html`.
+  - `npm run audit:colors` (`scripts/audit-colors.mjs`) — bloqueia cores fixas fora da allowlist justificada, tokens `--af-*` inexistentes, redefinições locais conflitantes (`--readiness-*`, `--sa-*`, `--health-*`), uso decorativo de `--af-success`, texto branco fixo sobre `--af-primary`, fontes legadas (`Manrope`, `DM Sans`) e dependências externas de Google Fonts.
+  - `npm run test:design-tokens` e `npm run test:themes` — comprovam contraste WCAG AA (`>= 4.5:1` texto/botões/badges/títulos auxiliares/links/sidebar, `>= 3:1` foco e gráficos) nas 11 paletas.
+  - `npm run test:e2e` — executa a matriz integral de **88 combinações (`8 páginas × 10 temas + modo claro`)** validando estilos computados reais no Chromium, mais estados complementares e regressão visual estrita (`threshold: 0.25`, `maxDiffPixelRatio: 0.03`).
 
-## 2. Arquitetura da cascata CSS
+## 2. Arquitetura das 4 categorias de tokens
 
-O projeto utiliza React 19, TypeScript, Vite 8, `lucide-react` e CSS semântico próprio (sem Tailwind e sem Next.js). A ordem de importação em `src/main.tsx` define a hierarquia determinística:
+1. **A. Identidade visual:** `--af-primary`, `--af-primary-hover`, `--af-primary-active`, `--af-primary-text`, `--af-accent-text`, `--af-accent-muted`, `--af-accent-border`, `--af-link`, `--af-link-hover`, `--af-sidebar-accent`, `--af-sidebar-accent-text`.
+2. **B. Superfícies estruturais:** `--af-bg`, `--af-surface`, `--af-surface-raised`, `--af-surface-muted`, `--af-border`, `--af-border-strong`.
+3. **C. Legibilidade e interação:** `--af-text`, `--af-muted`, `--af-text-disabled`, `--af-input-bg`, `--af-input-border`, `--af-input-disabled-bg`, `--af-focus`, `--af-selection-bg/fg`, `--af-tooltip-bg/fg`, `--af-menu-bg`, `--af-scrollbar-thumb/track`, `--af-overlay-bg`, `--af-shadow`, `--af-skeleton-bg/shimmer`, além de `color-scheme` nativo coerente com cada tema.
+4. **D. Estados operacionais e gráficos:** `--af-success`, `--af-info`, `--af-warning`, `--af-danger`, pares `--af-{ok|info|warn|danger|neutral}-{bg|border|fg}` e séries `--af-chart-1..4` (separando gráficos neutros de gráficos semânticos).
 
-1. `src/styles.css` — base legada (mantida para compatibilidade de fluxos antigos enquanto os módulos migram para `--af-*`).
-2. `src/tokens.generated.css` — fonte única gerada de `:root` e `.theme-dark`.
-3. `src/design-system.css` — fundamentos, superfícies, controles globais, foco e movimento reduzido.
-4. `src/operational-workspaces.css` — regras operacionais (Visão geral, Veículos, Publicações, Central de automação).
-5. `src/management-workspaces.css` — regras administrativas (Relatórios, Configurações, Equipe e contas).
-6. `src/final-polish.css` — acessibilidade de modais/drawers, responsividade e impressão.
-7. Folhas específicas de módulos (`zip-import.css`, `central-autonomy.css`).
-8. Camada de primitivos e refinamento (`src/ui/primitives.css`, `operations.css`, `automation.css`, `management.css`, `complementary.css`, `groups-intelligence.css`, `campaigns.css`).
-9. `src/ui/themes.css` — paletas oficiais `[data-theme="<id>"]`, tokens complementares e ponte semântica multi-tema (importada por último para garantir consistência integral em todas as telas).
+## 3. Arquitetura da cascata CSS e tipografia local
 
-> **Regra crítica de escopo:** Regras de cabeçalho global devem ser sempre qualificadas como `.app-shell > main > header`, nunca como `header` global, evitando vazamento para `<header>` internos de páginas ou painéis.
+O projeto utiliza React 19, TypeScript, Vite 8, `lucide-react`, `@fontsource/inter` (SIL OFL 1.1, subconjunto `latin` empacotado localmente) e CSS semântico próprio (sem Tailwind e sem Next.js).
 
-## 3. Sistema único de componentes
+A ordem determinística de importação em `src/main.tsx`:
 
-A biblioteca canônica vive em [`src/ui/index.tsx`](../src/ui/index.tsx) com apoio de [`src/DrawerFocusGuard.tsx`](../src/DrawerFocusGuard.tsx) e [`src/HelpTip.tsx`](../src/HelpTip.tsx). Novos padrões visuais (ex.: abas unificadas, barra de filtros, paleta de comandos) devem ser adicionados à própria `src/ui/`, nunca como biblioteca paralela.
+1. `@fontsource/inter/latin-{400,500,600,700}.css` — tipografia local `Inter` (100% offline e determinística).
+2. `src/styles.css` — estilos estruturais base integralmente migrados para tokens `--af-*` (zero hexadecimais fixos).
+3. `src/tokens.generated.css` — variáveis base geradas para `:root` e `.theme-dark`.
+4. `src/design-system.css` — fundamentos, superfícies, títulos auxiliares (`--af-accent-text`), foco e movimento reduzido.
+5. `src/operational-workspaces.css` — áreas operacionais (Visão geral, Veículos, Publicações, Central de automação).
+6. `src/management-workspaces.css` — áreas administrativas (Relatórios, Configurações, Equipe e contas).
+7. `src/final-polish.css` — drawers, responsividade e exceção documentada de `@media print`.
+8. Folhas de módulos específicos (`zip-import.css`, `central-autonomy.css` e folhas importadas por componentes como `InterventionCenter.css`, `listing-variants.css`, `photo-curation.css`, `profile-capacity.css`, `listing-expiry.css`, `commander-settings.css` — todas 100% em `--af-*`).
+9. Camada de primitivos e refinamento (`src/ui/primitives.css`, `operations.css`, `automation.css`, `management.css`, `complementary.css`, `groups-intelligence.css`, `campaigns.css`).
+10. `src/ui/themes.css` — paletas oficiais `[data-theme="<id>"]`, coerência de campos de busca compostos (`.search`, `.queue-search`, `.gi-search-input`) e seletor de temas.
 
-## 4. Arquitetura de navegação (Design System 1.0)
+> **Regra crítica de escopo:** Regras de cabeçalho global devem ser sempre qualificadas como `.app-shell > main > header`, nunca como `header` global.
 
-Reduzimos a navegação lateral de 10 para **8 destinos canônicos** agrupados em 3 domínios claros, integrando áreas correlatas sem remover nenhuma funcionalidade:
+## 4. Sistema único de componentes e navegação
 
-- **PRINCIPAL:** `Visão geral`, `Veículos`, `Publicações` (com aba `Campanhas` integrada), `Grupos`.
-- **AUTOMAÇÃO:** `Central de automação`, `Saúde do sistema` (exclusivo para `admin`).
-- **GESTÃO:** `Relatórios`, `Configurações` (com área `Equipe e contas` integrada).
+- Primitivos canônicos vivem exclusivamente em [`src/ui/index.tsx`](../src/ui/index.tsx), apoiados por [`src/DrawerFocusGuard.tsx`](../src/DrawerFocusGuard.tsx) e [`src/HelpTip.tsx`](../src/HelpTip.tsx).
+- Navegação canônica em **8 destinos** agrupados em 3 domínios (`Principal`, `Automação`, `Gestão`) preservando integralmente todos os aliases legados e restrições RBAC (`Saúde do sistema` exclusivo para `admin`).
 
-Todos os identificadores legados (`Central de Campanhas`, `Central de Grupos`, `Central de IA`, `Saúde e autonomia`, `Equipe e contas`) são preservados via resolução determinística de aliases na navegação do frontend, garantindo compatibilidade total com notificações, ações rápidas, guias de remediação do backend e histórico de navegação.
+## 5. Exceções justificadas pela auditoria de cores (`scripts/audit-colors.mjs`)
 
-## 5. Preservação operacional e estratégia de entrega
+Somente os casos abaixo são autorizados a declarar cores literais:
 
-A modernização integral é entregue em **5 PRs incrementais e auditáveis**:
-
-- **PR A:** Auditoria inicial, documentação permanente (`AGENTS.md`, `DESIGN.md`, `design-system/**`) e fonte única de tokens.
-- **PR B:** Shell global, nova hierarquia de navegação, tema claro/escuro 1.0, tipografia Inter e atalho `Ctrl+K` / `⌘K`.
-- **PR C:** Refinamento das páginas operacionais (`Visão geral`, `Veículos`, `Publicações` + `Campanhas`, `Grupos`, `Central de automação`, `Saúde do sistema`).
-- **PR D:** Refinamento das páginas administrativas (`Relatórios`, `Configurações` + `Equipe e contas`, modais, drawers, formulários e login).
-- **PR E:** Suíte Playwright determinística (funcional, responsiva, tema claro/escuro, WCAG AA, permissões e regressão visual), integração no CI e auditoria final.
+1. `design-system/tokens.json` (fonte única de verdade).
+2. Arquivos gerados (`src/tokens.generated.css`, `src/ui/themes.css` e blocos `@generated-tokens` de `src/design-system.css` e `src/ui/primitives.css`).
+3. Blocos `@media print` (`src/final-polish.css`) para impressão clara e econômica de relatórios.
+4. Miniaturas e swatches das paletas em `src/ui/ThemeSelector.tsx` / `src/ui/themes.ts`.
+5. Cores de carroceria/placeholder de veículos (`src/App.tsx`, `src/AiCenterView.tsx`) e fotografias reais do usuário.
+6. Logotipos oficiais externos (ex.: Google Sign-In).

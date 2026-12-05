@@ -747,7 +747,7 @@ export function AiCenterView({
                   <h2>
                     <Zap
                       size={17}
-                      style={{ color: '#10b981', display: 'inline', marginRight: 6 }}
+                      style={{ color: 'var(--af-accent-text)', display: 'inline', marginRight: 6 }}
                     />
                     Piloto automático
                   </h2>
@@ -914,7 +914,7 @@ export function AiCenterView({
               {autopilotResult && (
                 <div className="ai-result-box">
                   <div className="ai-result-head">
-                    <CheckCircle2 size={16} style={{ color: '#10b981' }} />
+                    <CheckCircle2 size={16} style={{ color: 'var(--af-ok-fg)' }} />
                     <strong>Resultado da Execução:</strong>
                   </div>
                   <p>{autopilotResult.message}</p>
@@ -1011,7 +1011,10 @@ export function AiCenterView({
             <div className="module-head">
               <div>
                 <h2>
-                  <Bot size={17} style={{ color: '#3b82f6', display: 'inline', marginRight: 6 }} />
+                  <Bot
+                    size={17}
+                    style={{ color: 'var(--af-accent-text)', display: 'inline', marginRight: 6 }}
+                  />
                   Assistente de comandos
                 </h2>
                 <span>Execute comandos operacionais e acompanhe o histórico cronológico</span>
@@ -1103,7 +1106,10 @@ export function AiCenterView({
             <div className="module-head">
               <div>
                 <h2>
-                  <Copy size={17} style={{ color: '#f59e0b', display: 'inline', marginRight: 6 }} />
+                  <Copy
+                    size={17}
+                    style={{ color: 'var(--af-accent-text)', display: 'inline', marginRight: 6 }}
+                  />
                   Cadastro inteligente a partir de texto
                 </h2>
                 <span>Etapa 1: informe o texto · Etapa 2: revise a prévia estruturada</span>

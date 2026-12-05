@@ -383,7 +383,7 @@
 .vehicles-page .vehicle-view-toggle button.active {
   background: var(--af-surface);
   color: var(--af-text);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  box-shadow: var(--af-shadow);
 }
 
 .vehicles-page .vehicle-inventory-panel {

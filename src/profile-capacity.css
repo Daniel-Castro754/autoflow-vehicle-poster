@@ -111,11 +111,11 @@
 }
 
 .profile-capacity-fill.is-mid {
-  background: var(--af-warning, #d97706);
+  background: var(--af-warning);
 }
 
 .profile-capacity-fill.is-high {
-  background: var(--af-danger, #dc2626);
+  background: var(--af-danger);
 }
 
 .profile-capacity-details {
@@ -268,11 +268,15 @@
 }
 
 .profile-capacity-error {
-  color: var(--af-danger);
+  background: var(--af-danger-bg);
+  border-color: var(--af-danger-border);
+  color: var(--af-danger-fg);
 }
 
 .profile-capacity-success {
-  color: var(--af-success);
+  background: var(--af-ok-bg);
+  border-color: var(--af-ok-border);
+  color: var(--af-ok-fg);
 }
 
 @media (max-width: 720px) {

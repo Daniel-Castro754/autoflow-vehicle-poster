@@ -955,7 +955,7 @@ export function CampaignsCenterView({
                             )}
                           </div>
                         ) : job.errorCode ? (
-                          <span style={{ color: 'var(--af-danger-fg, #b91c1c)', fontSize: 12 }}>
+                          <span style={{ color: 'var(--af-danger-fg)', fontSize: 12 }}>
                             <AlertTriangle size={12} /> {job.errorCode}
                           </span>
                         ) : (

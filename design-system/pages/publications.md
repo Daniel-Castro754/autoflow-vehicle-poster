@@ -14,6 +14,8 @@ Unificar em um único workspace operacional o acompanhamento de perfis executore
 2. **Fila e histórico (`queue`):** Tabela paginada, ações em lote (pausar, retomar, reprocessar erros, agendar sequência, agendar com IA), reconciliação de conflitos e remoção pós-venda (24h Meta).
 3. **Campanhas (`campaigns`):** `CampaignsCenterView` completo integrado sem perda de funcionalidade — KPIs de distribuição, disparo imediato, progresso por perfil, ranking de grupos, histórico de campanhas e pesos/estratégia de rotação.
 
-## Pontos preservados
+## Pontos preservados e garantias do Design System 1.1
 
 - Todas as proteções contra duplicidade (`confirmNoPublication`), os 5 `DrawerFocusGuard` de `Views.tsx`, os 3 `table-wrap` acessíveis e o alerta de ausência de perfis locais associados.
+- **DS 1.1:** `.camp-tab--active` utiliza `var(--af-primary)` com `var(--af-primary-text)` (eliminando `#ffffff` hardcoded e tokens inexistentes como `--af-warning-fg` / `--af-surface-subtle`); `.automation-summary`, ícones de navegador (`.browser-icon`), miniaturas (`.mini-car`) e `ListingExpiryPanel` consomem apenas tokens `--af-*` em todos os 11 temas.
+- A busca de fila (`.queue-search`) mantém superfície unificada (`--af-input-bg` no contêiner e `<input>` interno transparente).

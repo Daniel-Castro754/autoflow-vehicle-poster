@@ -1,10 +1,11 @@
 .intervention-panel {
-  background: var(--surface, #fff);
-  border: 1px solid var(--border, #e4e8ed);
+  background: var(--af-surface);
+  border: 1px solid var(--af-border);
   border-radius: 16px;
   padding: 22px;
   margin: 20px 0;
   min-width: 0;
+  color: var(--af-text);
 }
 .intervention-head {
   display: flex;
@@ -15,11 +16,12 @@
 .intervention-head h2 {
   font-size: 20px;
   margin: 4px 0;
+  color: var(--af-text);
 }
 .intervention-head p,
 .intervention-activity > p {
   font-size: 13px;
-  color: var(--text-muted, #687887);
+  color: var(--af-muted);
   margin: 5px 0 14px;
 }
 .intervention-refresh,
@@ -27,13 +29,18 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  border: 1px solid var(--border, #dce4ec);
-  background: transparent;
-  color: inherit;
+  border: 1px solid var(--af-border);
+  background: var(--af-surface-muted);
+  color: var(--af-text);
   padding: 8px 10px;
   border-radius: 8px;
   cursor: pointer;
   font-size: 12px;
+}
+.intervention-refresh:hover:not(:disabled),
+.intervention-actions button:hover:not(:disabled) {
+  background: var(--af-surface-raised);
+  border-color: var(--af-border-strong);
 }
 .intervention-actions button:disabled {
   opacity: 0.5;
@@ -46,17 +53,19 @@
   margin: 14px 0 18px;
 }
 .intervention-stats > div {
-  border: 1px solid var(--border, #e4e8ed);
+  border: 1px solid var(--af-border);
   border-radius: 12px;
   padding: 13px;
+  background: var(--af-surface-muted);
 }
 .intervention-stats strong {
   display: block;
   font-size: 22px;
+  color: var(--af-text);
 }
 .intervention-stats span {
   font-size: 12px;
-  color: var(--text-muted, #687887);
+  color: var(--af-muted);
 }
 .intervention-filter {
   display: flex;
@@ -64,22 +73,24 @@
   align-items: center;
   margin-bottom: 12px;
   font-size: 13px;
+  color: var(--af-text);
 }
 .intervention-filter select {
   border-radius: 8px;
-  border: 1px solid var(--border, #dce4ec);
+  border: 1px solid var(--af-input-border);
   padding: 8px;
-  background: var(--surface, #fff);
-  color: inherit;
+  background: var(--af-input-bg);
+  color: var(--af-text);
 }
 .intervention-list {
   display: grid;
   gap: 10px;
 }
 .intervention-item {
-  border: 1px solid var(--border, #e4e8ed);
+  border: 1px solid var(--af-border);
   border-radius: 12px;
   padding: 13px;
+  background: var(--af-surface);
 }
 .intervention-main {
   display: flex;
@@ -90,27 +101,31 @@
   display: flex;
   padding: 8px;
   border-radius: 9px;
-  background: rgba(219, 160, 33, 0.12);
-  color: #b77b0c;
+  background: var(--af-warn-bg);
+  border: 1px solid var(--af-warn-border);
+  color: var(--af-warn-fg);
 }
 .intervention-icon.critical {
-  background: rgba(205, 65, 65, 0.12);
-  color: #d04444;
+  background: var(--af-danger-bg);
+  border: 1px solid var(--af-danger-border);
+  color: var(--af-danger-fg);
 }
 .intervention-detail {
   min-width: 0;
 }
 .intervention-detail strong {
   font-size: 14px;
+  color: var(--af-text);
 }
 .intervention-detail p {
   font-size: 13px;
   margin: 7px 0;
   line-height: 1.5;
+  color: var(--af-text);
 }
 .intervention-detail small {
   display: block;
-  color: var(--text-muted, #687887);
+  color: var(--af-muted);
   font-size: 12px;
 }
 .intervention-actions {
@@ -123,7 +138,7 @@
   padding: 10px 14px;
   margin: 12px 0 0 45px;
   list-style: none;
-  border-left: 2px solid var(--border, #dce4ec);
+  border-left: 2px solid var(--af-border);
 }
 .intervention-history li {
   display: flex;
@@ -133,7 +148,7 @@
   padding: 6px 0;
 }
 .intervention-history li span {
-  color: var(--text-muted, #687887);
+  color: var(--af-muted);
 }
 .intervention-message {
   font-size: 13px;
@@ -142,15 +157,16 @@
 .intervention-empty {
   padding: 16px;
   font-size: 13px;
-  color: var(--text-muted, #687887);
+  color: var(--af-muted);
 }
 .intervention-activity {
-  border-top: 1px solid var(--border, #e4e8ed);
+  border-top: 1px solid var(--af-border);
   margin-top: 20px;
   padding-top: 18px;
 }
 .intervention-activity h3 {
   font-size: 15px;
+  color: var(--af-text);
 }
 .intervention-activity > div {
   display: flex;
@@ -158,11 +174,11 @@
   gap: 9px;
   align-items: center;
   padding: 9px 0;
-  border-bottom: 1px solid var(--border, #e4e8ed);
+  border-bottom: 1px solid var(--af-border);
   font-size: 12px;
 }
 .intervention-activity > div span {
-  color: var(--text-muted, #687887);
+  color: var(--af-muted);
 }
 .intervention-activity code {
   font-size: 11px;

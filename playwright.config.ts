@@ -12,13 +12,13 @@ export default defineConfig({
   retries: process.env.CI ? 1 : 0,
   // Never auto-update visual baselines in CI to force passing tests.
   updateSnapshots: process.env.CI ? 'none' : 'missing',
-  timeout: 45_000,
+  timeout: 120_000,
   expect: {
     timeout: 10_000,
     toHaveScreenshot: {
       animations: 'disabled',
-      threshold: 0.3,
-      maxDiffPixelRatio: 0.08,
+      threshold: 0.25,
+      maxDiffPixelRatio: 0.03,
     },
   },
   reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : [['list']],

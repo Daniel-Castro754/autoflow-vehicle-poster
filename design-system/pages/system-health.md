@@ -19,6 +19,7 @@ Exibir em painel compacto e orientado à decisão o estado da autonomia centrali
    - `{children}`: Integrações, segurança e recuperação (backups + `TESTAR_RESTAURACAO_ISOLADA`) e Assistente de correção guiada
    - Histórico e detalhes técnicos (recolhível)
 
-## Pontos corrigidos no Design System 1.0
+## Pontos corrigidos no Design System 1.0 e 1.1
 
-- Alinhar superfícies e bordas de `central-autonomy.css` aos novos tokens `#0B1117 / #121C24 / #1A2832 / #293740 / #10C98B` preservando os pares `--sa-*` com contraste WCAG AA (`>= 4.5:1`) e todo o ciclo de polling/proteções de revisão.
+- **DS 1.1:** Eliminados todos os overrides hardcoded escuros/esverdeados (`#18241f`, `#0e1714`, `#177758`, `#238762`, `#ffffff`) de `.readiness-panel`, `.readiness-button--primary`, `.readiness-card`, `.health-*` e `src/central-autonomy.css`.
+- Todos os aliases locais (`--readiness-*`, `--sa-*`, `--health-*`) agora apontam diretamente para tokens semânticos `--af-*`, garantindo fidelidade total aos 10 temas oficiais e ao modo claro auxiliar (`autoflow-light`) com contraste WCAG AA (`>= 4.5:1`) em todos os cards, botões, indicadores e badges, preservando intacto todo o ciclo de polling e proteções de `expectedRevision`.

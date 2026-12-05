@@ -64,10 +64,11 @@
     "test:design-final": "node tests/phase-six-final-polish.mjs",
     "tokens:build": "node scripts/generate-tokens.mjs",
     "tokens:check": "node scripts/generate-tokens.mjs --check",
+    "audit:colors": "node scripts/audit-colors.mjs",
     "test:design-tokens": "node tests/design-tokens.mjs",
     "test:themes": "node tests/themes.mjs",
     "test:e2e": "playwright test",
-    "test:visual": "playwright test tests/visual/design-system.spec.ts tests/visual/themes.spec.ts",
+    "test:visual": "playwright test tests/visual/design-system.spec.ts tests/visual/themes.spec.ts tests/visual/theme-matrix.spec.ts",
     "test:ui-foundation": "node tests/ui-foundation.mjs",
     "test:request-storm": "node tests/request-storm-regression.mjs",
     "test:vehicle-zip": "node tests/vehicle-zip-import.mjs",
@@ -106,6 +107,7 @@
     "test:listing-expiry": "node tests/listing-expiry.mjs"
   },
   "dependencies": {
+    "@fontsource/inter": "5.3.0",
     "google-auth-library": "^11.2.0",
     "lucide-react": "1.31.0",
     "react": "19.2.8",

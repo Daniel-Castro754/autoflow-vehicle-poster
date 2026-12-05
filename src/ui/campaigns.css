@@ -52,7 +52,7 @@
 
 .camp-profile-chip--selected {
   border-color: var(--af-primary);
-  background: var(--af-surface-subtle, var(--af-bg));
+  background: var(--af-surface-muted);
 }
 
 .camp-profile-chip--blocked {
@@ -93,7 +93,7 @@
 
 .camp-profile-chip__warn {
   font-size: 11px;
-  color: var(--af-warning-fg, #b45309);
+  color: var(--af-warn-fg);
   line-height: 1.3;
 }
 
@@ -148,11 +148,11 @@
 }
 
 .camp-weights-sum--ok {
-  color: var(--af-ok-fg, #15803d);
+  color: var(--af-ok-fg);
 }
 
 .camp-weights-sum--bad {
-  color: var(--af-danger-fg, #b91c1c);
+  color: var(--af-danger-fg);
 }
 
 .camp-progress-grid {
@@ -215,7 +215,7 @@
 .camp-tab--active {
   border-color: var(--af-primary);
   background: var(--af-primary);
-  color: #ffffff;
+  color: var(--af-primary-text);
 }
 
 .camp-group-pills {
@@ -232,7 +232,7 @@
   padding: 2px 7px;
   border-radius: 999px;
   border: 1px solid var(--af-border);
-  background: var(--af-surface-subtle, var(--af-bg));
+  background: var(--af-surface-muted);
   font-size: 11px;
   color: var(--af-text);
   max-width: 210px;
@@ -242,7 +242,7 @@
 }
 
 .camp-group-pill--published {
-  border-color: var(--af-ok-fg, #15803d);
+  border-color: var(--af-ok-border);
 }
 
 .camp-group-pill--reserved {
@@ -258,7 +258,7 @@
 .camp-modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.56);
+  background: var(--af-overlay-bg);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -274,7 +274,7 @@
   border: 1px solid var(--af-border);
   background: var(--af-surface);
   color: var(--af-text);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--af-shadow);
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
@@ -310,7 +310,7 @@
   padding: 9px 10px;
   border-radius: 10px;
   border: 1px solid var(--af-border);
-  background: var(--af-surface-subtle, var(--af-bg));
+  background: var(--af-surface-muted);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -346,7 +346,7 @@
 }
 
 .camp-row-clickable--selected {
-  background: var(--af-surface-subtle, var(--af-bg));
+  background: var(--af-surface-muted);
 }
 
 @media (max-width: 960px) {
