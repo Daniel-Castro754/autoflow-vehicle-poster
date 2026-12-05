@@ -1,6 +1,16 @@
+if (typeof globalThis.importScripts === 'function' && !globalThis.AUTOFLOW_SELECTOR_CONFIG) {
+  try {
+    globalThis.importScripts('selector-config.js')
+  } catch {
+    // Fallback when executed outside a browser service worker context (e.g. unit tests).
+  }
+}
+
 const API_ORIGIN = 'http://127.0.0.1:3333'
 const API = `${API_ORIGIN}/api`
 const HEARTBEAT_ALARM = 'autoflow-heartbeat'
+const MAX_LOCAL_EXECUTION_MS = 15 * 60 * 1000
+const MAX_PENDING_COMMAND_START_MS = 3 * 60 * 1000
 let queueConsumerRunning = false
 let manualLaunchRunning = false
 let refreshInFlight = null
@@ -8,6 +18,21 @@ let recoveryInFlight = null
 let stagedPolicyReceipt = null
 let managedApplication = null
 let stagedPresenceSequence = 0
+
+function loadedRuntimeVersions() {
+  let extensionVersion = ''
+  try {
+    extensionVersion = String(chrome.runtime?.getManifest?.()?.version || '')
+      .trim()
+      .slice(0, 50)
+  } catch {
+    // Manifest unavailable in isolated mock environments.
+  }
+  const selectorConfigVersion = String(globalThis.AUTOFLOW_SELECTOR_CONFIG?.version || '')
+    .trim()
+    .slice(0, 50)
+  return { extensionVersion, selectorConfigVersion }
+}
 
 // Only the extension process uses the refresh secret; content scripts never receive it.
 // A single in-flight rotation prevents racing requests from invalidating each other.
@@ -572,6 +597,7 @@ async function reportExtensionPresence(previousReport) {
     diagnosticHistory,
     facebookSession,
   } = buildCentralSyncMetadata(state)
+  const { extensionVersion, selectorConfigVersion } = loadedRuntimeVersions()
   const reportKey = JSON.stringify([
     state.activeAccountId,
     Boolean(state.autoRun),
@@ -580,6 +606,8 @@ async function reportExtensionPresence(previousReport) {
     autonomyApplication,
     autonomyPause,
     facebookSession,
+    extensionVersion,
+    selectorConfigVersion,
   ])
   if (reportKey === previousReport) return reportKey
   const sequence = ++stagedPresenceSequence
@@ -590,6 +618,8 @@ async function reportExtensionPresence(previousReport) {
       body: JSON.stringify({
         accountId: state.activeAccountId,
         autoRun: Boolean(state.autoRun),
+        ...(extensionVersion ? { extensionVersion } : {}),
+        ...(selectorConfigVersion ? { selectorConfigVersion } : {}),
         autonomySync,
         autonomyApplication,
         autonomyPause,
@@ -686,6 +716,9 @@ async function markManagedUnavailable(original) {
 function isValidCentralCommand(cmd, policy, accountId, instanceId) {
   if (!cmd || typeof cmd !== 'object' || Array.isArray(cmd)) return false
   const expiresAtMs = Date.parse(String(cmd.expiresAt || ''))
+  const purpose = cmd.commandPurpose === undefined ? 'publish' : cmd.commandPurpose
+  if (purpose !== 'publish' && purpose !== 'draft_validation') return false
+  const expectedAutoPublish = purpose === 'draft_validation' ? false : cmd.mode === 'full'
   return (
     cmd.protocol === 3 &&
     typeof cmd.commandUid === 'string' &&
@@ -698,7 +731,7 @@ function isValidCentralCommand(cmd, policy, accountId, instanceId) {
     cmd.policyRevision === policy.revision &&
     ['manual', 'supervised', 'full'].includes(cmd.mode) &&
     cmd.mode === policy.profile?.desiredMode &&
-    cmd.autoPublish === (cmd.mode === 'full') &&
+    cmd.autoPublish === expectedAutoPublish &&
     typeof cmd.reservationToken === 'string' &&
     /^[a-f0-9]{24,128}$/.test(cmd.reservationToken) &&
     Number.isFinite(expiresAtMs) &&
@@ -714,6 +747,7 @@ function mapCentralDecisionCode(decision) {
       queue_empty: 'queue_empty',
       no_eligible_job: 'no_eligible_job',
       awaiting_policy_confirmation: 'consumer_paused',
+      selector_recovery_dispatched: 'execution_pending',
       execution_recovery_required: 'execution_pending',
       recovered_lost_start: 'execution_pending',
       execution_in_progress: 'execution_pending',
@@ -784,6 +818,7 @@ async function acknowledgeCentralCommand(
 }
 async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {}) {
   const accountId = Number(state.activeAccountId) || 0
+  const purpose = cmd.commandPurpose === 'draft_validation' ? 'draft_validation' : 'publish'
   const checkpoint = {
     commandUid: cmd.commandUid,
     accountId,
@@ -794,7 +829,8 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
     reservationToken: cmd.reservationToken,
     policyRevision: cmd.policyRevision,
     mode: cmd.mode,
-    autoPublish: Boolean(cmd.autoPublish),
+    commandPurpose: purpose,
+    autoPublish: purpose === 'draft_validation' ? false : Boolean(cmd.autoPublish),
     startedAt: Date.now(),
   }
   // Persist the checkpoint BEFORE calling /start so a wire drop + service worker
@@ -852,21 +888,27 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
     const pendingTask = {
       ...prepared,
       commandUid: cmd.commandUid,
+      commandPurpose: purpose,
       instanceId: state.instanceId,
       policyRevision: cmd.policyRevision,
+      startedAt: Date.now(),
     }
     await chrome.storage.local.set({ pendingJob: pendingTask })
     await chrome.storage.local.remove('pendingCommandStart')
     reserved = true
 
-    const expectedAutoPublish = cmd.mode === 'full'
+    const expectedAutoPublish = purpose === 'draft_validation' ? false : cmd.mode === 'full'
+    const validationMismatch =
+      purpose === 'draft_validation' &&
+      (prepared.automation?.validationOnly !== true || prepared.automation?.autoPublish !== false)
     if (
       prepared.centralReservation?.protocol !== 3 ||
       prepared.centralReservation.commandUid !== cmd.commandUid ||
       prepared.centralReservation.revision !== cmd.policyRevision ||
       prepared.centralReservation.mode !== cmd.mode ||
       prepared.centralReservation.autoPublish !== expectedAutoPublish ||
-      prepared.automation?.autoPublish !== expectedAutoPublish
+      prepared.automation?.autoPublish !== expectedAutoPublish ||
+      validationMismatch
     ) {
       throw new Error('Resposta de execução central divergente do comando autorizado.')
     }
@@ -926,7 +968,11 @@ async function recoverPendingCommandStart(state) {
     return false
   }
   const tabOpen = await isMarketplaceTabOpen(start.tabId)
-  if (!tabOpen) {
+  if (
+    !tabOpen ||
+    (Number.isFinite(start.startedAt) &&
+      Date.now() - start.startedAt > MAX_PENDING_COMMAND_START_MS)
+  ) {
     await chrome.storage.local.remove('pendingCommandStart')
     return false
   }
@@ -965,6 +1011,7 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
     Object.keys(state.pendingPublishes || {}).length > 0,
   )
   const openMarketplaceTabIds = await listOpenMarketplaceTabIds()
+  const { extensionVersion, selectorConfigVersion } = loadedRuntimeVersions()
   const pollResponse = await authorizedFetch(`${API}/extension/commands/poll`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -975,6 +1022,8 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
       receivedRevision: autonomySync?.receivedRevision ?? null,
       localPause: classifiedLocalPause(state),
       autoRun: Boolean(state.autoRun),
+      ...(extensionVersion ? { extensionVersion } : {}),
+      ...(selectorConfigVersion ? { selectorConfigVersion } : {}),
       facebookSession,
       hasPendingWork,
       hasUnresolvedResults,
@@ -1634,6 +1683,22 @@ async function clearPendingExecution(job) {
 async function validatePendingTab() {
   const { pendingJob: job } = await chrome.storage.local.get('pendingJob')
   if (!job?.jobId || !job?.leaseToken) return
+  const { pendingPublishes: storedPublishes, pendingPublish } = await chrome.storage.local.get([
+    'pendingPublishes',
+    'pendingPublish',
+  ])
+  const hasPublishInFlight = Boolean(
+    pendingPublishes({ pendingPublishes: storedPublishes, pendingPublish })[job.jobId],
+  )
+  const deadlineMs = job.maxExecutionDeadlineAt ? Date.parse(job.maxExecutionDeadlineAt) : NaN
+  const localExceeded =
+    !hasPublishInFlight &&
+    ((Number.isFinite(deadlineMs) && Date.now() > deadlineMs + 60_000) ||
+      (Number.isFinite(job.startedAt) && Date.now() - job.startedAt > MAX_LOCAL_EXECUTION_MS))
+  if (localExceeded) {
+    await clearPendingExecution(job)
+    return
+  }
   const tab = await new Promise((resolve) =>
     chrome.tabs.get(job.tabId, (tab) => resolve(chrome.runtime.lastError ? null : tab)),
   )
@@ -1834,8 +1899,17 @@ async function acknowledgeResult(entry) {
   })
   if (!acknowledged) return
   const { pendingJob } = await chrome.storage.local.get('pendingJob')
-  if (pendingJob?.jobId === entry.jobId && pendingJob.leaseToken === entry.leaseToken)
+  if (pendingJob?.jobId === entry.jobId && pendingJob.leaseToken === entry.leaseToken) {
+    const closeValidationTab =
+      pendingJob.commandPurpose === 'draft_validation' &&
+      !entry.payload.published &&
+      !entry.payload.publishAttempted &&
+      Number.isInteger(pendingJob.tabId)
     await clearPendingExecution(pendingJob)
+    if (closeValidationTab && typeof chrome.tabs?.remove === 'function') {
+      void chrome.tabs.remove(pendingJob.tabId).catch(() => {})
+    }
+  }
   if (entry.payload.published) removePendingPublish(entry.jobId, undefined, entry.leaseToken)
   if (!recoveryInFlight) void consumeQueue()
 }
@@ -2127,6 +2201,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const policyRevision = Number.isSafeInteger(pendingJob.policyRevision)
           ? pendingJob.policyRevision
           : pendingJob.centralReservation?.revision
+        const stage =
+          typeof message.stage === 'string' && /^[a-z0-9_-]{1,40}$/.test(message.stage)
+            ? message.stage
+            : ''
         authorizedFetch(`${API}/extension/jobs/${pendingJob.jobId}/heartbeat`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
@@ -2135,6 +2213,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             tabId: pendingJob.tabId,
             document: pendingJob.document,
             documentId: pendingJob.documentId,
+            ...(stage ? { stage } : {}),
             ...(commandUid ? { commandUid } : {}),
             ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
             ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),
@@ -2146,6 +2225,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               if (response.status === 409) chrome.storage.local.remove('pendingJob')
               sendResponse({
                 ok: false,
+                status: response.status,
+                code: result.code || '',
                 error: result.error || 'O bloqueio desta execução expirou.',
               })
               return
@@ -2429,6 +2510,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const policyRevision = Number.isSafeInteger(pendingJob.policyRevision)
         ? pendingJob.policyRevision
         : pendingJob.centralReservation?.revision
+      const { selectorConfigVersion } = loadedRuntimeVersions()
       const payload = {
         ...report,
         leaseToken: pendingJob.leaseToken,
@@ -2438,6 +2520,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         ...(commandUid ? { commandUid } : {}),
         ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
         ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),
+        ...(!report?.selectorConfigVersion && selectorConfigVersion
+          ? { selectorConfigVersion }
+          : {}),
         extensionVersion: chrome.runtime.getManifest().version,
       }
       queueFillResult(message.jobId, token, payload)

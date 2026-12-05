@@ -16,8 +16,16 @@ import {
   completeExecutionCommand,
   pollExecutionCommand,
   recordOrchestratorDecision,
+  STAGE_TIMEOUT_MAX_SECONDS,
   startExecutionCommand,
 } from '../services/central-orchestrator.ts'
+import {
+  abortDraftValidationInTx,
+  completeDraftValidationInTx,
+  evaluateDraftValidationReport,
+} from '../services/selector-recovery.ts'
+import { fullHistoryPublicationMayExist } from '../services/execution-reconciliation.ts'
+import { parseSqliteTimestamp } from '../services/profile-capacity.ts'
 import {
   recordStagedObservation,
   forgetStagedObservation,
@@ -352,6 +360,12 @@ export async function handleExtensionRoute(
       if (body?.autonomySync !== undefined) {
         const current = autonomyProfilePolicy(db, auth.organizationId, accountId)
         const now = Date.now()
+        const fbRaw =
+          body.facebookSession &&
+          typeof body.facebookSession === 'object' &&
+          !Array.isArray(body.facebookSession)
+            ? (body.facebookSession as Record<string, unknown>)
+            : null
         if (
           recordStagedObservation(
             db,
@@ -360,7 +374,20 @@ export async function handleExtensionRoute(
             current.revision,
             body.autonomySync,
             now,
-            { userId: auth.userId, sessionId: auth.sessionId },
+            {
+              userId: auth.userId,
+              sessionId: auth.sessionId,
+              ...(fbRaw && typeof fbRaw.ready === 'boolean' ? { facebookReady: fbRaw.ready } : {}),
+              ...(fbRaw && typeof fbRaw.reason === 'string'
+                ? { facebookReason: fbRaw.reason }
+                : {}),
+              ...(typeof body.extensionVersion === 'string'
+                ? { extensionVersion: body.extensionVersion }
+                : {}),
+              ...(typeof body.selectorConfigVersion === 'string'
+                ? { selectorConfigVersion: body.selectorConfigVersion }
+                : {}),
+            },
           )
         ) {
           recordApplication(
@@ -1227,16 +1254,30 @@ export async function handleExtensionRoute(
       leaseToken = String(b.leaseToken || ''),
       tabId = Number(b.tabId),
       document = String(b.document || ''),
-      documentId = String(b.documentId || '')
+      documentId = String(b.documentId || ''),
+      rawStage = typeof b.stage === 'string' ? b.stage.trim().slice(0, 40) : '',
+      stage = /^[a-z0-9_-]{1,40}$/.test(rawStage) ? rawStage : ''
     const job = db
       .prepare(
-        `SELECT id,social_account_id accountId FROM publication_jobs
-         WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
-           AND execution_tab_id=? AND execution_document=? AND execution_document_id=?
-           AND datetime(lease_expires_at)>CURRENT_TIMESTAMP`,
+        `SELECT j.id,j.social_account_id accountId,j.started_at startedAt,
+          j.execution_stage executionStage,j.execution_stage_updated_at executionStageUpdatedAt,
+          COALESCE(s.stuck_timeout_minutes, 15) timeoutMinutes
+         FROM publication_jobs j
+         LEFT JOIN organization_settings s ON s.organization_id=j.organization_id
+         WHERE j.id=? AND j.organization_id=? AND j.status='filling' AND j.lease_token=?
+           AND j.execution_tab_id=? AND j.execution_document=? AND j.execution_document_id=?
+           AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP`,
       )
       .get(jobId, auth.organizationId, leaseToken, tabId, document, documentId) as
-      { id: number; accountId: number } | undefined
+      | {
+          id: number
+          accountId: number
+          startedAt: string | null
+          executionStage: string | null
+          executionStageUpdatedAt: string | null
+          timeoutMinutes: number
+        }
+      | undefined
     if (!job || !allowedExtensionAccount(job.accountId, auth))
       return send(res, 409, {
         error: 'O bloqueio desta execução expirou ou pertence a outra instância.',
@@ -1263,17 +1304,73 @@ export async function handleExtensionRoute(
         error: 'Renovação de reserva bloqueada pela política central de autonomia.',
         centralBlock: stepGuard.reason,
       })
+
+    const nowMs = Date.now()
+    const timeoutMinutes = Math.max(1, Number(job.timeoutMinutes) || 15)
+    const startedMs = parseSqliteTimestamp(job.startedAt)
+    if (startedMs !== null && nowMs - startedMs >= timeoutMinutes * 60 * 1000) {
+      return send(res, 409, {
+        error: 'Prazo máximo de execução atingido; renovação bloqueada para evitar travamento.',
+        code: 'execution_deadline_exceeded',
+      })
+    }
+    const effectiveStage = stage || job.executionStage || ''
+    const stageChanged = Boolean(stage && stage !== (job.executionStage || ''))
+    if (
+      !stageChanged &&
+      effectiveStage &&
+      effectiveStage !== 'publishing' &&
+      job.executionStageUpdatedAt
+    ) {
+      const stageUpdatedMs = parseSqliteTimestamp(job.executionStageUpdatedAt)
+      const stageTimeoutSeconds = Math.min(
+        STAGE_TIMEOUT_MAX_SECONDS,
+        Math.max(60, timeoutMinutes * 60),
+      )
+      if (stageUpdatedMs !== null && nowMs - stageUpdatedMs >= stageTimeoutSeconds * 1000) {
+        return send(res, 409, {
+          error: `A etapa "${effectiveStage}" excedeu o tempo máximo sem progresso.`,
+          code: 'stage_timeout_exceeded',
+        })
+      }
+    }
+
     const updated = db
       .prepare(
-        `UPDATE publication_jobs SET lease_expires_at=datetime('now','+120 seconds'),updated_at=CURRENT_TIMESTAMP
+        `UPDATE publication_jobs
+         SET lease_expires_at=datetime('now','+120 seconds'),
+             last_heartbeat_at=CURRENT_TIMESTAMP,
+             execution_stage=CASE WHEN ?!='' THEN ? ELSE execution_stage END,
+             execution_stage_updated_at=CASE WHEN ?!=0 THEN CURRENT_TIMESTAMP ELSE COALESCE(execution_stage_updated_at,CURRENT_TIMESTAMP) END,
+             updated_at=CURRENT_TIMESTAMP
         WHERE id=? AND organization_id=? AND status='filling' AND lease_token=? AND execution_tab_id=? AND execution_document=? AND execution_document_id=? AND datetime(lease_expires_at)>CURRENT_TIMESTAMP
         AND EXISTS (SELECT 1 FROM vehicles v WHERE v.id=publication_jobs.vehicle_id AND v.status!='Vendido' AND v.sold_at IS NULL)`,
       )
-      .run(jobId, auth.organizationId, leaseToken, tabId, document, documentId)
+      .run(
+        stage,
+        stage,
+        stageChanged ? 1 : 0,
+        jobId,
+        auth.organizationId,
+        leaseToken,
+        tabId,
+        document,
+        documentId,
+      )
     if (!updated.changes)
       return send(res, 409, {
         error: 'O bloqueio desta execução expirou ou pertence a outra instância.',
       })
+    if (stepGuard.managed) {
+      db.prepare(
+        `UPDATE central_execution_commands
+         SET last_heartbeat_at=CURRENT_TIMESTAMP,
+             stage=CASE WHEN ?!='' THEN ? ELSE stage END,
+             stage_updated_at=CASE WHEN ?!=0 THEN CURRENT_TIMESTAMP ELSE COALESCE(stage_updated_at,CURRENT_TIMESTAMP) END,
+             updated_at=CURRENT_TIMESTAMP
+         WHERE organization_id=? AND command_uid=? AND delivery_state='started'`,
+      ).run(stage, stage, stageChanged ? 1 : 0, auth.organizationId, stepGuard.commandUid)
+    }
     extendCampaignReservationsInTx(
       db,
       auth.organizationId,
@@ -1405,7 +1502,7 @@ export async function handleExtensionRoute(
     const job = db
       .prepare(
         `SELECT j.id,j.status,j.vehicle_id vehicleId,j.social_account_id accountId,j.publish_attempt_at publishAttemptAt,j.lease_token leaseToken,j.last_lease_token lastLeaseToken,j.lease_expires_at leaseExpiresAt,j.execution_tab_id executionTabId,j.execution_document executionDocument,j.execution_document_id executionDocumentId,j.fill_report fillReport,
-        j.attempt_count attemptCount,COALESCE(j.max_retries,3) maxRetries,j.retry_count retryCount,j.paused,j.extension_visible extensionVisible,a.automation_paused accountPaused,COALESCE(a.label,'Perfil não definido') accountLabel
+        j.attempt_count attemptCount,COALESCE(j.max_retries,3) maxRetries,j.retry_count retryCount,j.paused,j.extension_visible extensionVisible,j.recovery_state recoveryState,a.automation_paused accountPaused,COALESCE(a.label,'Perfil não definido') accountLabel
         FROM publication_jobs j LEFT JOIN social_accounts a ON a.id=j.social_account_id
         WHERE j.id=? AND j.organization_id=?`,
       )
@@ -1428,6 +1525,7 @@ export async function handleExtensionRoute(
           retryCount?: number
           paused: number
           extensionVisible: number
+          recoveryState?: string
           accountPaused: number | null
           accountLabel?: string
         }
@@ -1517,22 +1615,37 @@ export async function handleExtensionRoute(
               : 'status_changed',
       )
     }
+    let draftValidationCmd: { commandUid: string; selectorConfigVersion: string } | undefined
     if (activeLease && centralManaged(db, auth.organizationId)) {
       const activeCmd = db
         .prepare(
-          `SELECT command_uid commandUid,authorized_instance_id instanceId
+          `SELECT command_uid commandUid,authorized_instance_id instanceId,
+            COALESCE(command_purpose,'publish') commandPurpose,
+            COALESCE(selector_config_version,'') selectorConfigVersion
            FROM central_execution_commands
            WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
              AND reservation_token=? AND delivery_state='started'`,
         )
         .get(auth.organizationId, job.id, job.accountId, incomingLeaseToken) as
-        { commandUid: string; instanceId: string } | undefined
+        | {
+            commandUid: string
+            instanceId: string
+            commandPurpose: string
+            selectorConfigVersion: string
+          }
+        | undefined
       if (
         activeCmd &&
         ((typeof b.commandUid === 'string' && b.commandUid !== activeCmd.commandUid) ||
           (typeof b.instanceId === 'string' && b.instanceId !== activeCmd.instanceId))
       ) {
         return rejectResult('identity_mismatch')
+      }
+      if (activeCmd?.commandPurpose === 'draft_validation') {
+        draftValidationCmd = {
+          commandUid: activeCmd.commandUid,
+          selectorConfigVersion: activeCmd.selectorConfigVersion,
+        }
       }
     }
     if (latePublished && openResultConflict(db, auth.organizationId, job.id))
@@ -1586,6 +1699,91 @@ export async function handleExtensionRoute(
       // An unresolved conflict fences recovery even when this result has a valid lease.
       if (openResultConflict(db, auth.organizationId, job.id))
         return rejectResult('result_conflict')
+      if (
+        draftValidationCmd &&
+        !fullHistoryPublicationMayExist(db, auth.organizationId, job.id, job) &&
+        b.publishAttempted !== true &&
+        b.published !== true
+      ) {
+        const preValidationStatus =
+          job.recoveryState === 'validating_pending' ? 'pending' : 'awaiting_confirmation'
+        const loadedSelectorVersion = String(
+          b.selectorConfigVersion || draftValidationCmd.selectorConfigVersion || '',
+        ).slice(0, 50)
+        const failureVerdict = {
+          passed: false,
+          fieldsConfirmed: 0,
+          fieldsTotal: 0,
+          locationOk: false,
+          optionsOk: false,
+          dependenciesOk: false,
+          photosOk: false,
+          nativeFormValid: false,
+          groupsStageRecognized: false,
+          missingFields: [],
+          failureReason: error,
+        }
+        let outcome: ReturnType<typeof completeDraftValidationInTx>
+        db.exec('BEGIN IMMEDIATE')
+        let inTx = true
+        try {
+          outcome = completeDraftValidationInTx(db, {
+            organizationId: auth.organizationId,
+            accountId: job.accountId,
+            jobId: job.id,
+            commandUid: draftValidationCmd.commandUid,
+            leaseToken: incomingLeaseToken,
+            loadedSelectorVersion,
+            extensionVersion: String(b.extensionVersion || '').slice(0, 30),
+            verdict: failureVerdict,
+            report: { ...previousReport, draftValidationError: error, diagnostics },
+            preValidationStatus,
+            recordJobEvent,
+          })
+          completeExecutionCommand(
+            db,
+            auth.organizationId,
+            job.id,
+            incomingLeaseToken,
+            'error',
+            'draft_validation_error',
+          )
+          recordOrchestratorDecision(db, {
+            organizationId: auth.organizationId,
+            accountId: job.accountId,
+            jobId: job.id,
+            commandUid: draftValidationCmd.commandUid,
+            decision: 'selector_recovery_failed',
+            reason: outcome.summary,
+            details: { error, loadedSelectorVersion, nextJobStatus: outcome.nextJobStatus },
+          })
+          db.exec('COMMIT')
+          inTx = false
+        } catch (txError) {
+          if (inTx) {
+            try {
+              db.exec('ROLLBACK')
+            } catch {
+              /* ignore rollback failure */
+            }
+          }
+          throw txError
+        }
+        return send(res, 200, {
+          ok: true,
+          status: outcome.nextJobStatus,
+          draftValidation: { passed: false, failureReason: error },
+        })
+      }
+      if (draftValidationCmd) {
+        abortDraftValidationInTx(
+          db,
+          auth.organizationId,
+          job.accountId,
+          draftValidationCmd.commandUid,
+          error,
+        )
+      }
       const orgSettings = db
         .prepare(
           'SELECT auto_retry autoRetry, max_retries maxRetries FROM organization_settings WHERE organization_id=?',
@@ -1596,7 +1794,11 @@ export async function handleExtensionRoute(
             maxRetries?: number
           }
         | undefined
-      if (publicationMayExist(job) || b.publishAttempted === true || b.published === true) {
+      if (
+        fullHistoryPublicationMayExist(db, auth.organizationId, job.id, job) ||
+        b.publishAttempted === true ||
+        b.published === true
+      ) {
         const report = {
           ...previousReport,
           error,
@@ -1884,13 +2086,14 @@ export async function handleExtensionRoute(
       )
         recordSelectorHealth(db, auth.organizationId, job.accountId, job.id, selectorHealth)
       let circuit: { reason: string } | undefined
-      if (report.layoutDriftSuspected && selectorHealth.severe) {
+      if (report.layoutDriftSuspected && selectorHealth.severe && !draftValidationCmd) {
         circuit = openSelectorCircuitBreaker(
           db,
           auth.organizationId,
           job.accountId,
           job.id,
           report.notFoundFields,
+          report.selectorConfigVersion,
         )
         report.accountAutomationPaused = true
         recordJobEvent(auth.organizationId, job.id, 'selector_circuit_breaker_opened', null, {
@@ -1927,6 +2130,119 @@ export async function handleExtensionRoute(
       return circuit
     }
 
+    // Controlled post-update draft validation completion (NEVER publishes).
+    if (draftValidationCmd && !report.published && !report.publishAttempted) {
+      const expectedPhotoCount = Number(
+        (
+          db
+            .prepare('SELECT COUNT(*) n FROM vehicle_images WHERE vehicle_id=?')
+            .get(job.vehicleId) as { n?: number } | undefined
+        )?.n || 0,
+      )
+      const verdict = evaluateDraftValidationReport(
+        report,
+        selectorHealth,
+        b.draftValidation,
+        expectedPhotoCount,
+      )
+      const preValidationStatus =
+        job.recoveryState === 'validating_pending' ? 'pending' : 'awaiting_confirmation'
+      const loadedSelectorVersion =
+        report.selectorConfigVersion || draftValidationCmd.selectorConfigVersion
+      let outcome: ReturnType<typeof completeDraftValidationInTx>
+      db.exec('BEGIN IMMEDIATE')
+      let inTx = true
+      try {
+        if (
+          selectorHealth.criticalTotal > 0 ||
+          selectorHealth.missingFields.length > 0 ||
+          selectorHealth.configVersion
+        )
+          recordSelectorHealth(db, auth.organizationId, job.accountId, job.id, selectorHealth)
+        outcome = completeDraftValidationInTx(db, {
+          organizationId: auth.organizationId,
+          accountId: job.accountId,
+          jobId: job.id,
+          commandUid: draftValidationCmd.commandUid,
+          leaseToken: incomingLeaseToken,
+          loadedSelectorVersion,
+          extensionVersion: String(b.extensionVersion || '').slice(0, 30),
+          verdict,
+          report: {
+            ...report,
+            draftValidation: verdict,
+          },
+          preValidationStatus,
+          recordJobEvent,
+        })
+        completeExecutionCommand(
+          db,
+          auth.organizationId,
+          job.id,
+          incomingLeaseToken,
+          outcome.passed ? 'completed' : 'error',
+          outcome.passed ? 'draft_validation_passed' : 'draft_validation_failed',
+        )
+        recordOrchestratorDecision(db, {
+          organizationId: auth.organizationId,
+          accountId: job.accountId,
+          jobId: job.id,
+          commandUid: draftValidationCmd.commandUid,
+          decision: outcome.passed ? 'selector_recovery_passed' : 'selector_recovery_failed',
+          reason: outcome.summary,
+          details: {
+            loadedSelectorVersion,
+            fieldsConfirmed: verdict.fieldsConfirmed,
+            fieldsTotal: verdict.fieldsTotal,
+            locationOk: verdict.locationOk,
+            photosOk: verdict.photosOk,
+            groupsStageRecognized: verdict.groupsStageRecognized,
+            circuitBreakerClosed: outcome.circuitBreakerClosed,
+            recoveredJobIds: outcome.recoveredJobIds,
+            failureReason: verdict.failureReason || null,
+          },
+        })
+        db.exec('COMMIT')
+        inTx = false
+      } catch (txError) {
+        if (inTx) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            /* ignore rollback failure */
+          }
+        }
+        throw txError
+      }
+      return send(res, 200, {
+        ok: true,
+        status: outcome.nextJobStatus,
+        draftValidation: {
+          passed: outcome.passed,
+          recoveredJobIds: outcome.recoveredJobIds,
+          circuitBreakerClosed: outcome.circuitBreakerClosed,
+          fieldsConfirmed: verdict.fieldsConfirmed,
+          fieldsTotal: verdict.fieldsTotal,
+          locationOk: verdict.locationOk,
+          optionsOk: verdict.optionsOk,
+          dependenciesOk: verdict.dependenciesOk,
+          photosOk: verdict.photosOk,
+          nativeFormValid: verdict.nativeFormValid,
+          groupsStageRecognized: verdict.groupsStageRecognized,
+          failureReason: verdict.failureReason || null,
+        },
+      })
+    }
+    if (draftValidationCmd) {
+      abortDraftValidationInTx(
+        db,
+        auth.organizationId,
+        job.accountId,
+        draftValidationCmd.commandUid,
+        'unexpected_publish_signal_during_validation',
+      )
+    }
+
     if (report.published) {
       const vehicleId = (
         db
@@ -1941,11 +2257,12 @@ export async function handleExtensionRoute(
       try {
         selectorCircuit = applySelectorAndGroupTelemetry()
         db.prepare(
-          `UPDATE publication_jobs SET status='completed',publish_attempt_at=NULL,fill_report=?,extension_version=?,result_url=?,error_code=NULL,filled_at=CURRENT_TIMESTAMP,
-            last_lease_token=COALESCE(lease_token,last_lease_token),lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
+          `UPDATE publication_jobs SET status='completed',publish_attempt_at=NULL,fill_report=?,extension_version=?,selector_config_version=?,result_url=?,error_code=NULL,filled_at=CURRENT_TIMESTAMP,
+            last_lease_token=COALESCE(lease_token,last_lease_token),lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,execution_stage='',execution_stage_updated_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
         ).run(
           JSON.stringify(report),
           String(b.extensionVersion || '').slice(0, 30),
+          report.selectorConfigVersion,
           String(b.resultUrl || '').slice(0, 500),
           job.id,
           auth.organizationId,
@@ -2046,11 +2363,12 @@ export async function handleExtensionRoute(
     try {
       selectorCircuit = applySelectorAndGroupTelemetry()
       db.prepare(
-        `UPDATE publication_jobs SET status='awaiting_confirmation',fill_report=?,extension_version=?,error_code=NULL,filled_at=CURRENT_TIMESTAMP,
-          last_lease_token=COALESCE(lease_token,last_lease_token),lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
+        `UPDATE publication_jobs SET status='awaiting_confirmation',fill_report=?,extension_version=?,selector_config_version=?,error_code=NULL,filled_at=CURRENT_TIMESTAMP,
+          last_lease_token=COALESCE(lease_token,last_lease_token),lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,execution_stage='',execution_stage_updated_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?`,
       ).run(
         JSON.stringify(report),
         String(b.extensionVersion || '').slice(0, 30),
+        report.selectorConfigVersion,
         job.id,
         auth.organizationId,
       )

@@ -14,8 +14,11 @@ import { runCommanderIncidentDiagnostics } from './commander-incident-diagnostic
 import {
   completeExecutionCommand,
   expireStaleExecutionCommands,
+  HARD_DEADLINE_GRACE_SECONDS,
   recordOrchestratorDecision,
+  STAGE_TIMEOUT_MAX_SECONDS,
 } from './central-orchestrator.ts'
+import { fullHistoryPublicationMayExist } from './execution-reconciliation.ts'
 import { centralManagedIfConfigured } from './autonomy-guard.ts'
 import { calculateBackoff } from '../lib/retry.ts'
 import {
@@ -48,6 +51,22 @@ export interface HealthStatusReport {
 }
 
 let monitorTimer: NodeJS.Timeout | null = null
+const stageColumnsCache = new WeakMap<DatabaseSync, boolean>()
+
+function hasStageColumns(db: DatabaseSync): boolean {
+  const cached = stageColumnsCache.get(db)
+  if (cached !== undefined) return cached
+  try {
+    const cols = db.prepare('PRAGMA table_info(publication_jobs)').all() as Array<{ name: string }>
+    const ok =
+      cols.some((c) => c.name === 'execution_stage') &&
+      cols.some((c) => c.name === 'execution_stage_updated_at')
+    stageColumnsCache.set(db, ok)
+    return ok
+  } catch {
+    return false
+  }
+}
 
 export async function runHealthCheck(
   db: DatabaseSync,
@@ -74,7 +93,20 @@ export async function runHealthCheck(
     }
   }
 
-  // 1. Identificar trabalhos travados em 'filling' com lease expirado além do timeout
+  // 1. Identificar trabalhos travados em 'filling':
+  //    (a) lease expirado além de stuck_timeout_minutes,
+  //    (b) prazo máximo absoluto excedido (mesmo com heartbeats zumbis renovando lease), ou
+  //    (c) etapa travada sem progresso além do stage timeout com lease expirado.
+  const stageTracking = hasStageColumns(db)
+  const stageClause = stageTracking
+    ? `OR (
+          (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at) <= CURRENT_TIMESTAMP)
+          AND COALESCE(j.execution_stage, '') != ''
+          AND j.execution_stage != 'publishing'
+          AND j.execution_stage_updated_at IS NOT NULL
+          AND (strftime('%s', 'now') - strftime('%s', j.execution_stage_updated_at)) >= MIN(${STAGE_TIMEOUT_MAX_SECONDS}, MAX(60, COALESCE(s.stuck_timeout_minutes, 15) * 60))
+        )`
+    : ''
   const stuckRows = db
     .prepare(
       `
@@ -89,9 +121,15 @@ export async function runHealthCheck(
       LEFT JOIN social_accounts a ON a.id = j.social_account_id
       LEFT JOIN organization_settings s ON s.organization_id = j.organization_id
       WHERE j.status = 'filling'
-        AND (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at) <= CURRENT_TIMESTAMP)
         AND j.started_at IS NOT NULL
-        AND (strftime('%s', 'now') - strftime('%s', j.started_at)) >= COALESCE(s.stuck_timeout_minutes, 15) * 60
+        AND (
+          (
+            (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at) <= CURRENT_TIMESTAMP)
+            AND (strftime('%s', 'now') - strftime('%s', j.started_at)) >= COALESCE(s.stuck_timeout_minutes, 15) * 60
+          )
+          OR (strftime('%s', 'now') - strftime('%s', j.started_at)) >= (COALESCE(s.stuck_timeout_minutes, 15) * 60 + ${HARD_DEADLINE_GRACE_SECONDS})
+          ${stageClause}
+        )
     `,
     )
     .all() as Array<{
@@ -134,11 +172,20 @@ export async function runHealthCheck(
           ),
         )
 
-        // O checkpoint de publish-check foi registrado: o clique em "Publicar" pode já ter
+        // O checkpoint de publish-check ou histórico completo indica que o clique em "Publicar" pode já ter
         // acontecido antes de perdermos contato. Não é seguro assumir que nada foi publicado —
         // o job vai para confirmação manual em vez de voltar direto para a fila.
-        const possiblePublication = publicationMayExist(job)
+        const possiblePublication =
+          publicationMayExist(job) ||
+          fullHistoryPublicationMayExist(db, job.organizationId, job.id, job, {
+            includeOpenConflict: false,
+          })
         const conflictingResult = openResultConflict(db, job.organizationId, job.id)
+        const hardDeadlineSeconds =
+          Math.max(1, job.timeoutMinutes) * 60 + HARD_DEADLINE_GRACE_SECONDS
+        const clearStageSql = stageTracking
+          ? ", execution_stage = '', execution_stage_updated_at = NULL"
+          : ''
         if (possiblePublication || conflictingResult) {
           db.exec('BEGIN IMMEDIATE')
           try {
@@ -148,11 +195,15 @@ export async function runHealthCheck(
               UPDATE publication_jobs
               SET status = 'awaiting_confirmation', paused = 1, extension_visible = 0, error_code = NULL,
                 fill_report = ?, last_lease_token = COALESCE(lease_token,last_lease_token),
-                lease_token = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+                lease_token = NULL, lease_owner = NULL, lease_expires_at = NULL${clearStageSql}, updated_at = CURRENT_TIMESTAMP
               WHERE id = ? AND organization_id = ?
                 AND status='filling' AND lease_token IS ?
                 AND publish_attempt_at IS ? AND fill_report IS ?
-                AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
+                AND (
+                  lease_expires_at IS NULL
+                  OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP
+                  OR (started_at IS NOT NULL AND (strftime('%s','now') - strftime('%s',started_at)) >= ?)
+                )
             `,
               )
               .run(
@@ -164,6 +215,7 @@ export async function runHealthCheck(
                 job.leaseToken,
                 job.publishAttemptAt,
                 job.fillReport,
+                hardDeadlineSeconds,
               )
             if (updated.changes !== 1) {
               db.exec('ROLLBACK')
@@ -252,14 +304,25 @@ export async function runHealthCheck(
               SET status = 'awaiting_confirmation', paused = 1, extension_visible = 0,
                 error_code = 'Veículo marcado como vendido durante a execução.',
                 last_lease_token = COALESCE(lease_token,last_lease_token),
-                lease_token = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+                lease_token = NULL, lease_owner = NULL, lease_expires_at = NULL${clearStageSql}, updated_at = CURRENT_TIMESTAMP
               WHERE id = ? AND organization_id = ?
                 AND status='filling' AND lease_token IS ?
                 AND publish_attempt_at IS ? AND fill_report IS ?
-                AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
+                AND (
+                  lease_expires_at IS NULL
+                  OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP
+                  OR (started_at IS NOT NULL AND (strftime('%s','now') - strftime('%s',started_at)) >= ?)
+                )
             `,
               )
-              .run(job.id, job.organizationId, job.leaseToken, job.publishAttemptAt, job.fillReport)
+              .run(
+                job.id,
+                job.organizationId,
+                job.leaseToken,
+                job.publishAttemptAt,
+                job.fillReport,
+                hardDeadlineSeconds,
+              )
             if (soldUpdated.changes !== 1) {
               db.exec('ROLLBACK')
               continue
@@ -330,14 +393,25 @@ export async function runHealthCheck(
               UPDATE publication_jobs
               SET status = 'error', error_code = 'Travado repetidamente sem confirmação da extensão.',
                 last_lease_token = NULL, publish_attempt_at = NULL, lease_token = NULL,
-                lease_owner = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+                lease_owner = NULL, lease_expires_at = NULL${clearStageSql}, updated_at = CURRENT_TIMESTAMP
               WHERE id = ? AND organization_id = ?
                 AND status='filling' AND lease_token IS ?
                 AND publish_attempt_at IS ? AND fill_report IS ?
-                AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
+                AND (
+                  lease_expires_at IS NULL
+                  OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP
+                  OR (started_at IS NOT NULL AND (strftime('%s','now') - strftime('%s',started_at)) >= ?)
+                )
             `,
               )
-              .run(job.id, job.organizationId, job.leaseToken, job.publishAttemptAt, job.fillReport)
+              .run(
+                job.id,
+                job.organizationId,
+                job.leaseToken,
+                job.publishAttemptAt,
+                job.fillReport,
+                hardDeadlineSeconds,
+              )
             if (updated.changes !== 1) {
               db.exec('ROLLBACK')
               continue
@@ -385,11 +459,15 @@ export async function runHealthCheck(
                   SET status = 'pending', error_code = NULL, scheduled_at = ?,
                     fill_report = '', started_at = NULL, filled_at = NULL, last_lease_token = NULL,
                     publish_attempt_at = NULL, retry_count = retry_count + 1, lease_token = NULL,
-                    lease_owner = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+                    lease_owner = NULL, lease_expires_at = NULL${clearStageSql}, updated_at = CURRENT_TIMESTAMP
                   WHERE id = ? AND organization_id = ?
                     AND status='filling' AND lease_token IS ?
                     AND publish_attempt_at IS ? AND fill_report IS ?
-                    AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
+                    AND (
+                      lease_expires_at IS NULL
+                      OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP
+                      OR (started_at IS NOT NULL AND (strftime('%s','now') - strftime('%s',started_at)) >= ?)
+                    )
                 `,
                   )
                   .run(
@@ -399,6 +477,7 @@ export async function runHealthCheck(
                     job.leaseToken,
                     job.publishAttemptAt,
                     job.fillReport,
+                    hardDeadlineSeconds,
                   )
               : db
                   .prepare(
@@ -407,11 +486,15 @@ export async function runHealthCheck(
                   SET status = 'pending', error_code = NULL,
                     fill_report = '', started_at = NULL, filled_at = NULL, last_lease_token = NULL,
                     publish_attempt_at = NULL, retry_count = retry_count + 1, lease_token = NULL,
-                    lease_owner = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+                    lease_owner = NULL, lease_expires_at = NULL${clearStageSql}, updated_at = CURRENT_TIMESTAMP
                   WHERE id = ? AND organization_id = ?
                     AND status='filling' AND lease_token IS ?
                     AND publish_attempt_at IS ? AND fill_report IS ?
-                    AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
+                    AND (
+                      lease_expires_at IS NULL
+                      OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP
+                      OR (started_at IS NOT NULL AND (strftime('%s','now') - strftime('%s',started_at)) >= ?)
+                    )
                 `,
                   )
                   .run(
@@ -420,6 +503,7 @@ export async function runHealthCheck(
                     job.leaseToken,
                     job.publishAttemptAt,
                     job.fillReport,
+                    hardDeadlineSeconds,
                   )
             if (updated.changes !== 1) {
               db.exec('ROLLBACK')

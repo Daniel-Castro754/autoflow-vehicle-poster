@@ -7,6 +7,7 @@ import {
   centralReservationGuard,
   type ActiveAutonomyMode,
   type AutonomyMode,
+  type CommandPurpose,
 } from './autonomy-guard.ts'
 import {
   readLiveExecutorPresence,
@@ -26,6 +27,13 @@ import {
 } from './execution-diagnostics.ts'
 import { openResultConflict } from './result-conflicts.ts'
 import { ambiguousPublicationReport, publicationMayExist } from './publication-evidence.ts'
+import { fullHistoryPublicationMayExist } from './execution-reconciliation.ts'
+import { isSelectorCircuitBreakerPause, sanitizeVersionToken } from './selector-health.ts'
+import {
+  abortDraftValidationInTx,
+  evaluateSelectorRecoveryCandidate,
+  recordDraftValidationStartedInTx,
+} from './selector-recovery.ts'
 import { profileCapacity, parseSqliteTimestamp } from './profile-capacity.ts'
 import { calculateBackoff } from '../lib/retry.ts'
 import { PhotoCurationConflict, publicationPhotoPayload } from './photo-curation.ts'
@@ -45,6 +53,8 @@ import {
 export const CENTRAL_PROTOCOL_VERSION = 3
 export const COMMAND_TTL_MS = 120_000
 export const MANUAL_COMMAND_TTL_MS = 180_000
+export const STAGE_TIMEOUT_MAX_SECONDS = 300
+export const HARD_DEADLINE_GRACE_SECONDS = 120
 const DECISION_RETENTION_LIMIT = 500
 const INSTANCE_ID_PATTERN = /^[a-zA-Z0-9_-]{12,100}$/
 const COMMAND_UID_PATTERN = /^[a-zA-Z0-9_-]{12,120}$/
@@ -104,6 +114,8 @@ export type SerializedExecutionCommand = {
   policyRevision: number
   mode: ActiveAutonomyMode
   autoPublish: boolean
+  commandPurpose?: CommandPurpose
+  validationOnly?: boolean
   triggerSource: 'orchestrator' | 'manual_operator'
   reservationToken: string
   expiresAt: string
@@ -128,6 +140,8 @@ type CommandRow = {
   policyRevision: number
   autonomyMode: ActiveAutonomyMode
   autoPublish: number
+  commandPurpose: CommandPurpose
+  selectorConfigVersion: string
   triggerSource: 'orchestrator' | 'manual_operator'
   reservationToken: string
   deliveryState: string
@@ -143,12 +157,15 @@ type CommandRow = {
 const commandSelectColumns = `id,command_uid commandUid,organization_id organizationId,social_account_id accountId,
   publication_job_id jobId,authorized_instance_id instanceId,authorized_session_id sessionId,
   authorized_user_id userId,policy_revision policyRevision,autonomy_mode autonomyMode,
-  auto_publish autoPublish,trigger_source triggerSource,reservation_token reservationToken,
+  auto_publish autoPublish,COALESCE(command_purpose,'publish') commandPurpose,
+  COALESCE(selector_config_version,'') selectorConfigVersion,
+  trigger_source triggerSource,reservation_token reservationToken,
   delivery_state deliveryState,ack_state ackState,delivery_attempts deliveryAttempts,
   expires_at expiresAt,execution_tab_id tabId,execution_document document,
   execution_document_id documentId,decision_reason decisionReason`
 
 function serializeCommand(row: CommandRow, redelivered = false): SerializedExecutionCommand {
+  const isDraftValidation = row.commandPurpose === 'draft_validation'
   return {
     protocol: 3,
     commandId: row.id,
@@ -159,7 +176,10 @@ function serializeCommand(row: CommandRow, redelivered = false): SerializedExecu
     instanceId: row.instanceId,
     policyRevision: row.policyRevision,
     mode: row.autonomyMode,
-    autoPublish: row.autonomyMode === 'full' && row.autoPublish === 1,
+    autoPublish: !isDraftValidation && row.autonomyMode === 'full' && row.autoPublish === 1,
+    ...(isDraftValidation
+      ? { commandPurpose: 'draft_validation' as const, validationOnly: true }
+      : {}),
     triggerSource: row.triggerSource,
     reservationToken: row.reservationToken,
     expiresAt: row.expiresAt,
@@ -176,6 +196,11 @@ function serializeCommand(row: CommandRow, redelivered = false): SerializedExecu
 const alwaysRecordDecisions = new Set([
   'dispatched',
   'manual_dispatched',
+  'selector_recovery_dispatched',
+  'selector_recovery_passed',
+  'selector_recovery_failed',
+  'selector_recovery_aborted',
+  'execution_deadline_exceeded',
   'command_acknowledged',
   'command_rejected',
   'execution_started',
@@ -338,6 +363,8 @@ export function reconcileOrphanExecutionCommandsInTx(
         `SELECT j.id,j.status,j.started_at startedAt,j.lease_token leaseToken,
          j.lease_expires_at leaseExpiresAt,j.publish_attempt_at publishAttemptAt,
          j.fill_report fillReport,j.execution_document_id executionDocumentId,
+         j.execution_stage executionStage,j.execution_stage_updated_at executionStageUpdatedAt,
+         j.recovery_state recoveryState,
          j.retry_count retryCount,COALESCE(j.max_retries,s.max_retries,3) maxRetries,
          COALESCE(s.stuck_timeout_minutes,15) timeoutMinutes,
          v.status vehicleStatus,v.sold_at soldAt
@@ -356,6 +383,9 @@ export function reconcileOrphanExecutionCommandsInTx(
           publishAttemptAt: string | null
           fillReport: string | null
           executionDocumentId: string | null
+          executionStage: string | null
+          executionStageUpdatedAt: string | null
+          recoveryState: string | null
           retryCount: number
           maxRetries: number
           timeoutMinutes: number
@@ -471,19 +501,56 @@ export function reconcileOrphanExecutionCommandsInTx(
       continue
     }
 
-    // Case 4: Active 'filling' job matching this command's token whose lease expired.
+    // Case 4: Active 'filling' job matching this command's token whose lease expired,
+    // whose stage timed out without progress, OR whose hard maximum execution deadline elapsed.
     const leaseExpiresMs = parseSqliteTimestamp(job.leaseExpiresAt)
-    if (leaseExpiresMs !== null && leaseExpiresMs > now) continue
+    const leaseExpired = leaseExpiresMs === null || leaseExpiresMs <= now
+    const startedMs = parseSqliteTimestamp(job.startedAt)
+    const elapsedSeconds =
+      startedMs !== null
+        ? Math.max(0, Math.floor((now - startedMs) / 1000))
+        : job.timeoutMinutes * 60
+    const hardDeadlineExceeded =
+      startedMs !== null && elapsedSeconds >= job.timeoutMinutes * 60 + HARD_DEADLINE_GRACE_SECONDS
+    const stageUpdatedMs = parseSqliteTimestamp(job.executionStageUpdatedAt)
+    const stageTimeoutSeconds = Math.min(
+      STAGE_TIMEOUT_MAX_SECONDS,
+      Math.max(60, job.timeoutMinutes * 60),
+    )
+    const stageTimedOut =
+      leaseExpired &&
+      Boolean(job.executionStage) &&
+      job.executionStage !== 'publishing' &&
+      stageUpdatedMs !== null &&
+      now - stageUpdatedMs >= stageTimeoutSeconds * 1000
 
-    const possiblePublication = publicationMayExist(job)
+    if (!leaseExpired && !hardDeadlineExceeded) continue
+
+    const possiblePublication = fullHistoryPublicationMayExist(
+      db,
+      cmd.organizationId,
+      cmd.jobId,
+      job,
+      { includeOpenConflict: false },
+    )
     const conflictingResult = openResultConflict(db, cmd.organizationId, cmd.jobId)
     if (possiblePublication || conflictingResult) {
+      if (cmd.commandPurpose === 'draft_validation') {
+        abortDraftValidationInTx(
+          db,
+          cmd.organizationId,
+          cmd.accountId,
+          cmd.commandUid,
+          conflictingResult ? 'open_result_conflict' : 'publication_uncertain',
+        )
+      }
       const fenced = db
         .prepare(
           `UPDATE publication_jobs
            SET status='awaiting_confirmation',paused=1,extension_visible=0,error_code=NULL,
                fill_report=?,last_lease_token=COALESCE(lease_token,last_lease_token),
-               lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
+               lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+               execution_stage='',execution_stage_updated_at=NULL,updated_at=CURRENT_TIMESTAMP
            WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?`,
         )
         .run(
@@ -511,6 +578,7 @@ export function reconcileOrphanExecutionCommandsInTx(
           commandUid: cmd.commandUid,
           recoveredBy: 'orphan_reconciler',
           reason: fenceReason,
+          hardDeadlineExceeded,
         })
         recordOrchestratorDecision(db, {
           organizationId: cmd.organizationId,
@@ -523,20 +591,30 @@ export function reconcileOrphanExecutionCommandsInTx(
             : `Comando órfão #${cmd.jobId} com publicação incerta mantido bloqueado; nunca liberado por expiração.`,
           policyRevision: cmd.policyRevision,
           autonomyMode: cmd.autonomyMode,
-          details: { orphanReason: fenceReason },
+          details: { orphanReason: fenceReason, hardDeadlineExceeded },
         })
       }
       continue
     }
 
     if (job.vehicleStatus === 'Vendido' || job.soldAt !== null) {
+      if (cmd.commandPurpose === 'draft_validation') {
+        abortDraftValidationInTx(
+          db,
+          cmd.organizationId,
+          cmd.accountId,
+          cmd.commandUid,
+          'vehicle_sold',
+        )
+      }
       const fencedSold = db
         .prepare(
           `UPDATE publication_jobs
            SET status='awaiting_confirmation',paused=1,extension_visible=0,
                error_code='Veículo marcado como vendido durante a execução.',
                last_lease_token=COALESCE(lease_token,last_lease_token),
-               lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
+               lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+               execution_stage='',execution_stage_updated_at=NULL,updated_at=CURRENT_TIMESTAMP
            WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?`,
         )
         .run(cmd.jobId, cmd.organizationId, cmd.reservationToken)
@@ -572,14 +650,64 @@ export function reconcileOrphanExecutionCommandsInTx(
     }
 
     // No publish evidence and vehicle not sold. Recover immediately if document
-    // was never bound (e.g. lost /start response) or executor session died, or
-    // once stuck_timeout_minutes has elapsed.
+    // was never bound (e.g. lost /start response), executor session died, stage
+    // timed out without progress, hard deadline elapsed, or stuck_timeout_minutes elapsed.
     const unboundDocument = !job.executionDocumentId && !cmd.documentId
     const sessionDead = !isSessionActive(db, cmd.organizationId, cmd.userId, cmd.sessionId)
-    const startedMs = parseSqliteTimestamp(job.startedAt)
     const elapsedMinutes =
       startedMs !== null ? Math.max(0, Math.floor((now - startedMs) / 60000)) : job.timeoutMinutes
-    if (!unboundDocument && !sessionDead && elapsedMinutes < job.timeoutMinutes) continue
+    if (
+      !unboundDocument &&
+      !sessionDead &&
+      !hardDeadlineExceeded &&
+      !stageTimedOut &&
+      elapsedMinutes < job.timeoutMinutes
+    )
+      continue
+
+    // Controlled draft validation expired/stalled: restore job to pre-validation status cleanly.
+    if (cmd.commandPurpose === 'draft_validation') {
+      const restoreStatus =
+        job.recoveryState === 'validating_pending' ? 'pending' : 'awaiting_confirmation'
+      const abortReason = hardDeadlineExceeded
+        ? 'draft_validation_deadline_exceeded'
+        : stageTimedOut
+          ? 'draft_validation_stage_timeout'
+          : 'draft_validation_lease_expired'
+      const restored = db
+        .prepare(
+          `UPDATE publication_jobs
+           SET status=?,started_at=NULL,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+               execution_stage='',execution_stage_updated_at=NULL,
+               recovery_state='validation_failed',recovery_attempts=COALESCE(recovery_attempts,0)+1,
+               last_recovery_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
+             AND publish_attempt_at IS NULL`,
+        )
+        .run(restoreStatus, cmd.jobId, cmd.organizationId, cmd.reservationToken)
+      if (restored.changes === 1) {
+        db.prepare(
+          `UPDATE central_execution_commands
+           SET delivery_state='expired',completed_at=CURRENT_TIMESTAMP,
+               decision_reason=?,updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND delivery_state='started'`,
+        ).run(abortReason, cmd.id)
+        abortDraftValidationInTx(db, cmd.organizationId, cmd.accountId, cmd.commandUid, abortReason)
+        reconciledCount++
+        recordOrchestratorDecision(db, {
+          organizationId: cmd.organizationId,
+          accountId: cmd.accountId,
+          jobId: cmd.jobId,
+          commandUid: cmd.commandUid,
+          decision: 'selector_recovery_aborted',
+          reason: `Validação em rascunho do trabalho #${cmd.jobId} expirou (${abortReason}); estado original (${restoreStatus}) preservado.`,
+          policyRevision: cmd.policyRevision,
+          autonomyMode: cmd.autonomyMode,
+          details: { abortReason, restoreStatus, hardDeadlineExceeded, stageTimedOut },
+        })
+      }
+      continue
+    }
 
     const exhausted = job.retryCount >= Math.max(1, job.maxRetries)
     if (exhausted) {
@@ -729,6 +857,15 @@ export function expireStaleExecutionCommandsInTx(
         .run(cmd.id)
       if (updated.changes === 1) {
         expiredCount++
+        if (cmd.commandPurpose === 'draft_validation') {
+          abortDraftValidationInTx(
+            db,
+            cmd.organizationId,
+            cmd.accountId,
+            cmd.commandUid,
+            'command_expired',
+          )
+        }
         recordOrchestratorDecision(db, {
           organizationId: cmd.organizationId,
           accountId: cmd.accountId,
@@ -756,7 +893,8 @@ export function expireStaleExecutionCommandsInTx(
       .get(cmd.organizationId) as { managed: number; enabled: number; revision: number } | undefined
     const account = db
       .prepare(
-        `SELECT a.automation_paused paused,a.status,a.platform,a.browser_profile profile,
+        `SELECT a.automation_paused paused,a.automation_pause_source pauseSource,
+         a.automation_pause_reason pauseReason,a.status,a.platform,a.browser_profile profile,
          COALESCE(ap.mode,'disabled') mode,u.active ownerActive
          FROM social_accounts a JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
          LEFT JOIN autonomy_profile_policies ap ON ap.account_id=a.id AND ap.organization_id=a.organization_id
@@ -766,6 +904,8 @@ export function expireStaleExecutionCommandsInTx(
       .get(cmd.accountId, cmd.organizationId) as
       | {
           paused: number
+          pauseSource: string | null
+          pauseReason: string | null
           status: string
           platform: string
           profile: string | null
@@ -792,6 +932,13 @@ export function expireStaleExecutionCommandsInTx(
         }
       | undefined
 
+    const isDraftValidation = cmd.commandPurpose === 'draft_validation'
+    const allowedPausedValidation =
+      isDraftValidation && Boolean(account && isSelectorCircuitBreakerPause(account))
+    const jobStatusAllowed = isDraftValidation
+      ? Boolean(job && ['pending', 'awaiting_confirmation'].includes(job.status))
+      : Boolean(job && job.status === 'pending')
+
     let revokeReason = ''
     if (!policy || policy.managed !== 1 || policy.enabled !== 1) revokeReason = 'central_disabled'
     else if (policy.revision !== cmd.policyRevision) revokeReason = 'policy_revision_changed'
@@ -800,17 +947,20 @@ export function expireStaleExecutionCommandsInTx(
       account.platform !== 'facebook' ||
       account.ownerActive !== 1 ||
       !account.profile?.trim() ||
-      account.paused !== 0 ||
+      (account.paused !== 0 && !allowedPausedValidation) ||
       account.status !== 'connected'
     )
       revokeReason = 'profile_unavailable'
     else if (account.mode !== cmd.autonomyMode) revokeReason = 'profile_mode_changed'
     else if (!isSessionActive(db, cmd.organizationId, cmd.userId, cmd.sessionId))
       revokeReason = 'executor_session_revoked'
-    else if (!job || job.status !== 'pending' || job.paused !== 0 || job.visible !== 1)
+    else if (!job || !jobStatusAllowed || job.paused !== 0 || job.visible !== 1)
       revokeReason = 'job_no_longer_pending'
     else if (job.vehicleStatus === 'Vendido' || job.soldAt !== null) revokeReason = 'vehicle_sold'
-    else if (publicationMayExist(job) || openResultConflict(db, cmd.organizationId, cmd.jobId))
+    else if (
+      fullHistoryPublicationMayExist(db, cmd.organizationId, cmd.jobId, job) ||
+      openResultConflict(db, cmd.organizationId, cmd.jobId)
+    )
       revokeReason = 'publication_evidence_or_conflict'
 
     if (revokeReason) {
@@ -823,6 +973,15 @@ export function expireStaleExecutionCommandsInTx(
         .run(revokeReason, cmd.id)
       if (updated.changes === 1) {
         revokedCount++
+        if (isDraftValidation) {
+          abortDraftValidationInTx(
+            db,
+            cmd.organizationId,
+            cmd.accountId,
+            cmd.commandUid,
+            revokeReason,
+          )
+        }
         recordOrchestratorDecision(db, {
           organizationId: cmd.organizationId,
           accountId: cmd.accountId,
@@ -955,6 +1114,8 @@ export function pollExecutionCommand(
     : null
   const hasPendingWork = body.hasPendingWork === true
   const hasUnresolvedResults = body.hasUnresolvedResults === true
+  const loadedExtensionVersion = sanitizeVersionToken(body.extensionVersion)
+  const loadedSelectorVersion = sanitizeVersionToken(body.selectorConfigVersion)
 
   const currentPolicy = autonomyProfilePolicy(db, auth.organizationId, accountId)
   if (receivedRevision !== null && receivedRevision > currentPolicy.revision) {
@@ -1020,6 +1181,8 @@ export function pollExecutionCommand(
       sessionId: auth.sessionId,
       facebookReady,
       facebookReason,
+      ...(loadedExtensionVersion ? { extensionVersion: loadedExtensionVersion } : {}),
+      ...(loadedSelectorVersion ? { selectorConfigVersion: loadedSelectorVersion } : {}),
     },
   )
   if (recorded && body.autonomyApplication !== undefined) {
@@ -1147,8 +1310,9 @@ export function pollExecutionCommand(
 
     const account = db
       .prepare(
-        `SELECT a.automation_paused paused,a.automation_pause_reason pauseReason,a.status,a.platform,
-         a.browser_profile profile,COALESCE(ap.mode,'disabled') mode,u.active ownerActive
+        `SELECT a.automation_paused paused,a.automation_pause_source pauseSource,
+         a.automation_pause_reason pauseReason,a.automation_pause_selector_version pauseSelectorVersion,
+         a.status,a.platform,a.browser_profile profile,COALESCE(ap.mode,'disabled') mode,u.active ownerActive
          FROM social_accounts a JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
          LEFT JOIN autonomy_profile_policies ap ON ap.account_id=a.id AND ap.organization_id=a.organization_id
            AND ap.owner_user_id=a.user_id AND ap.browser_profile=a.browser_profile
@@ -1157,7 +1321,9 @@ export function pollExecutionCommand(
       .get(accountId, auth.organizationId) as
       | {
           paused: number
+          pauseSource: string | null
           pauseReason: string | null
+          pauseSelectorVersion: string | null
           status: string
           platform: string
           profile: string | null
@@ -1179,7 +1345,178 @@ export function pollExecutionCommand(
         account?.mode || 'disabled',
       )
     }
-    if (account.paused !== 0) {
+
+    const issueDraftValidationCommand = (recovery: {
+      trigger: 'selector_circuit_breaker' | 'pre_publish_review'
+      jobId: number
+      previousSelectorVersion: string
+      loadedSelectorVersion: string
+      reason: string
+    }) => {
+      const activeMode: ActiveAutonomyMode = account.mode === 'full' ? 'full' : 'supervised'
+      const commandUid = randomUUID().replace(/-/g, '')
+      const reservationToken = randomBytes(24).toString('hex')
+      const expiresAt = new Date(now + COMMAND_TTL_MS).toISOString()
+      const inserted = db
+        .prepare(
+          `INSERT INTO central_execution_commands
+            (command_uid,organization_id,social_account_id,publication_job_id,
+             authorized_instance_id,authorized_session_id,authorized_user_id,
+             policy_revision,autonomy_mode,auto_publish,command_purpose,selector_config_version,
+             trigger_source,reservation_token,delivery_state,ack_state,delivery_attempts,
+             expires_at,delivered_at,decision_reason)
+           VALUES (?,?,?,?,?,?,?,?,?,0,'draft_validation',?,'orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
+        )
+        .run(
+          commandUid,
+          auth.organizationId,
+          accountId,
+          recovery.jobId,
+          instanceId,
+          auth.sessionId!,
+          auth.userId,
+          policy.revision,
+          activeMode,
+          recovery.loadedSelectorVersion,
+          reservationToken,
+          expiresAt,
+          `selector_recovery_${recovery.trigger}`,
+        )
+      const createdRow = db
+        .prepare(`SELECT ${commandSelectColumns} FROM central_execution_commands WHERE id=?`)
+        .get(Number(inserted.lastInsertRowid)) as CommandRow
+      recordDraftValidationStartedInTx(db, {
+        organizationId: auth.organizationId,
+        accountId,
+        jobId: recovery.jobId,
+        commandUid,
+        previousSelectorVersion: recovery.previousSelectorVersion,
+        loadedSelectorVersion: recovery.loadedSelectorVersion,
+        extensionVersion: loadedExtensionVersion,
+      })
+      recordOrchestratorDecision(db, {
+        organizationId: auth.organizationId,
+        accountId,
+        jobId: recovery.jobId,
+        commandUid,
+        decision: 'selector_recovery_dispatched',
+        reason: recovery.reason,
+        policyRevision: policy.revision,
+        autonomyMode: activeMode,
+        details: {
+          commandPurpose: 'draft_validation',
+          autoPublish: false,
+          trigger: recovery.trigger,
+          previousSelectorVersion: recovery.previousSelectorVersion,
+          loadedSelectorVersion: recovery.loadedSelectorVersion,
+          expiresAt,
+        },
+      })
+      recordJobEventInline(
+        db,
+        auth.organizationId,
+        recovery.jobId,
+        'selector_recovery_started',
+        null,
+        {
+          commandUid,
+          accountId,
+          trigger: recovery.trigger,
+          previousSelectorVersion: recovery.previousSelectorVersion,
+          loadedSelectorVersion: recovery.loadedSelectorVersion,
+          autoPublish: false,
+        },
+      )
+      db.exec('COMMIT')
+      inTx = false
+      return {
+        managed: true,
+        protocol: CENTRAL_PROTOCOL_VERSION,
+        centralPolicy: refreshedPolicy,
+        policySync: buildPolicySync(refreshedPolicy.revision),
+        capacity,
+        nextAllowedAt: capacity.nextAllowedAt,
+        nextScheduledAt,
+        decision: 'selector_recovery_dispatched',
+        reason: recovery.reason,
+        command: serializeCommand(createdRow),
+        ...(autonomyRelease ? { autonomyRelease } : {}),
+      }
+    }
+
+    // Check existing active command on this profile first (so an active draft_validation
+    // on a circuit-breaker paused profile is redelivered/tracked cleanly).
+    const existingForAccount = db
+      .prepare(
+        `SELECT ${commandSelectColumns} FROM central_execution_commands
+         WHERE organization_id=? AND social_account_id=?
+           AND delivery_state IN ('issued','delivered','acknowledged','started')
+         LIMIT 1`,
+      )
+      .get(auth.organizationId, accountId) as CommandRow | undefined
+
+    const activeDraftValidationOnPausedProfile =
+      account.paused !== 0 &&
+      existingForAccount?.commandPurpose === 'draft_validation' &&
+      isSelectorCircuitBreakerPause(account)
+
+    if (account.paused !== 0 && !activeDraftValidationOnPausedProfile) {
+      if (
+        ['supervised', 'full'].includes(account.mode) &&
+        localPause === 'none' &&
+        !hasPendingWork &&
+        !hasUnresolvedResults &&
+        !existingForAccount &&
+        facebookReady !== false
+      ) {
+        const instanceBusy = db
+          .prepare(
+            `SELECT id FROM central_execution_commands
+             WHERE organization_id=? AND authorized_instance_id=?
+               AND delivery_state IN ('issued','delivered','acknowledged','started')
+             LIMIT 1`,
+          )
+          .get(auth.organizationId, instanceId)
+        if (!instanceBusy) {
+          const recovery = evaluateSelectorRecoveryCandidate(
+            db,
+            auth.organizationId,
+            {
+              id: accountId,
+              paused: account.paused,
+              pauseSource: account.pauseSource,
+              pauseReason: account.pauseReason,
+              pauseSelectorVersion: account.pauseSelectorVersion,
+              mode: account.mode,
+            },
+            loadedSelectorVersion,
+            {
+              quarantinedJobIds,
+              publicationDuplicateRisk: deps.publicationDuplicateRisk,
+              now,
+            },
+          )
+          if (recovery.eligible) {
+            if (receivedRevision !== policy.revision) {
+              return finishNoCommand(
+                'awaiting_policy_confirmation',
+                'Aguardando confirmação da política central antes de iniciar validação controlada dos seletores.',
+                account.mode,
+                { sentRevision: policy.revision, receivedRevision },
+              )
+            }
+            return issueDraftValidationCommand(recovery)
+          }
+          if (recovery.state !== 'manual_pause' && recovery.state !== 'idle') {
+            return finishNoCommand('blocked_pause', recovery.reason, account.mode, {
+              recoveryState: recovery.state,
+              previousSelectorVersion: recovery.previousSelectorVersion,
+              loadedSelectorVersion: recovery.loadedSelectorVersion,
+              nextEligibleAt: recovery.nextEligibleAt,
+            })
+          }
+        }
+      }
       return finishNoCommand(
         'blocked_pause',
         account.pauseReason || 'Automação deste perfil pausada no servidor.',
@@ -1209,16 +1546,6 @@ export function pollExecutionCommand(
         { hasPendingWork, hasUnresolvedResults },
       )
     }
-
-    // Check existing active command on this profile or executor instance.
-    const existingForAccount = db
-      .prepare(
-        `SELECT ${commandSelectColumns} FROM central_execution_commands
-         WHERE organization_id=? AND social_account_id=?
-           AND delivery_state IN ('issued','delivered','acknowledged','started')
-         LIMIT 1`,
-      )
-      .get(auth.organizationId, accountId) as CommandRow | undefined
 
     if (existingForAccount) {
       if (existingForAccount.deliveryState === 'started') {
@@ -1474,6 +1801,48 @@ export function pollExecutionCommand(
       )
       .get(auth.organizationId, accountId) as { id: number; status: string } | undefined
     if (unresolved) {
+      if (unresolved.status === 'awaiting_confirmation' && facebookReady !== false) {
+        const recovery = evaluateSelectorRecoveryCandidate(
+          db,
+          auth.organizationId,
+          {
+            id: accountId,
+            paused: account.paused,
+            pauseSource: account.pauseSource,
+            pauseReason: account.pauseReason,
+            pauseSelectorVersion: account.pauseSelectorVersion,
+            mode: account.mode,
+          },
+          loadedSelectorVersion,
+          {
+            quarantinedJobIds,
+            publicationDuplicateRisk: deps.publicationDuplicateRisk,
+            now,
+          },
+        )
+        if (recovery.eligible) {
+          return issueDraftValidationCommand(recovery)
+        }
+        return finishNoCommand(
+          'blocked_unresolved_work',
+          recovery.state === 'outdated_extension' ||
+            recovery.state === 'validation_backoff' ||
+            recovery.state === 'validation_exhausted' ||
+            recovery.state === 'fenced_uncertain'
+            ? recovery.reason
+            : `Trabalho #${unresolved.id} (${unresolved.status}) impede novo despacho neste perfil.`,
+          account.mode,
+          {
+            blockingJobId: unresolved.id,
+            blockingStatus: unresolved.status,
+            recoveryState: recovery.state,
+            classification: recovery.classification,
+            previousSelectorVersion: recovery.previousSelectorVersion,
+            loadedSelectorVersion: recovery.loadedSelectorVersion,
+            nextEligibleAt: recovery.nextEligibleAt,
+          },
+        )
+      }
       return finishNoCommand(
         'blocked_unresolved_work',
         `Trabalho #${unresolved.id} (${unresolved.status}) impede novo despacho neste perfil.`,
@@ -1543,7 +1912,7 @@ export function pollExecutionCommand(
         lastSkipReason = `Trabalho #${candidate.id} possui conflito de resultado aberto.`
         continue
       }
-      if (publicationMayExist(candidate)) {
+      if (fullHistoryPublicationMayExist(db, auth.organizationId, candidate.id, candidate)) {
         lastSkipReason = `Trabalho #${candidate.id} possui evidência de publicação incerta.`
         continue
       }
@@ -1811,9 +2180,11 @@ export function acknowledgeExecutionCommand(
           { centralBlock: 'revision_required' },
         )
       }
+      const isDraftValidation = cmd.commandPurpose === 'draft_validation'
       const account = db
         .prepare(
-          `SELECT a.automation_paused paused,a.status,a.platform,a.browser_profile profile,
+          `SELECT a.automation_paused paused,a.automation_pause_source pauseSource,
+           a.automation_pause_reason pauseReason,a.status,a.platform,a.browser_profile profile,
            COALESCE(ap.mode,'disabled') mode,u.active ownerActive
            FROM social_accounts a JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
            LEFT JOIN autonomy_profile_policies ap ON ap.account_id=a.id AND ap.organization_id=a.organization_id
@@ -1823,6 +2194,8 @@ export function acknowledgeExecutionCommand(
         .get(accountId, auth.organizationId) as
         | {
             paused: number
+            pauseSource: string | null
+            pauseReason: string | null
             status: string
             platform: string
             profile: string | null
@@ -1830,18 +2203,28 @@ export function acknowledgeExecutionCommand(
             ownerActive: number
           }
         | undefined
+      const allowedPausedValidation =
+        isDraftValidation && Boolean(account && isSelectorCircuitBreakerPause(account))
       if (
         !account ||
         account.platform !== 'facebook' ||
         account.ownerActive !== 1 ||
         !account.profile?.trim() ||
-        account.paused !== 0 ||
+        (account.paused !== 0 && !allowedPausedValidation) ||
         account.status !== 'connected' ||
         account.mode !== cmd.autonomyMode
       ) {
         db.prepare(
           `UPDATE central_execution_commands SET delivery_state='revoked',decision_reason='profile_changed_before_ack',updated_at=CURRENT_TIMESTAMP WHERE id=?`,
         ).run(cmd.id)
+        if (isDraftValidation)
+          abortDraftValidationInTx(
+            db,
+            auth.organizationId,
+            accountId,
+            commandUid,
+            'profile_changed_before_ack',
+          )
         db.exec('COMMIT')
         inTx = false
         throw new CentralCommandError(
@@ -1869,19 +2252,30 @@ export function acknowledgeExecutionCommand(
             soldAt: string | null
           }
         | undefined
+      const jobStatusAllowed = isDraftValidation
+        ? Boolean(pendingJob && ['pending', 'awaiting_confirmation'].includes(pendingJob.status))
+        : Boolean(pendingJob && pendingJob.status === 'pending')
       if (
         !pendingJob ||
-        pendingJob.status !== 'pending' ||
+        !jobStatusAllowed ||
         pendingJob.paused !== 0 ||
         pendingJob.visible !== 1 ||
         pendingJob.vehicleStatus === 'Vendido' ||
         pendingJob.soldAt !== null ||
-        publicationMayExist(pendingJob) ||
+        fullHistoryPublicationMayExist(db, auth.organizationId, cmd.jobId, pendingJob) ||
         openResultConflict(db, auth.organizationId, cmd.jobId)
       ) {
         db.prepare(
           `UPDATE central_execution_commands SET delivery_state='revoked',decision_reason='job_changed_before_ack',updated_at=CURRENT_TIMESTAMP WHERE id=?`,
         ).run(cmd.id)
+        if (isDraftValidation)
+          abortDraftValidationInTx(
+            db,
+            auth.organizationId,
+            accountId,
+            commandUid,
+            'job_changed_before_ack',
+          )
         db.exec('COMMIT')
         inTx = false
         throw new CentralCommandError(
@@ -1944,6 +2338,9 @@ export function acknowledgeExecutionCommand(
        SET delivery_state='rejected',ack_state='rejected',decision_reason=?,updated_at=CURRENT_TIMESTAMP
        WHERE id=?`,
     ).run(cleanReason, cmd.id)
+    if (cmd.commandPurpose === 'draft_validation') {
+      abortDraftValidationInTx(db, auth.organizationId, accountId, commandUid, cleanReason)
+    }
     recordOrchestratorDecision(db, {
       organizationId: auth.organizationId,
       accountId,
@@ -2060,14 +2457,6 @@ export function startExecutionCommand(
       'Este perfil do Brave não está disponível para o usuário conectado.',
       'account_forbidden',
     )
-  if (extensionAccount.automationPaused)
-    throw new CentralCommandError(
-      423,
-      extensionAccount.automationPauseReason ||
-        'A automação deste perfil foi pausada após falhas de seletores.',
-      'account_paused',
-      { accountPaused: true, pausedAt: extensionAccount.automationPausedAt || null },
-    )
 
   const cmd = db
     .prepare(
@@ -2077,6 +2466,29 @@ export function startExecutionCommand(
     .get(commandUid, auth.organizationId, accountId) as CommandRow | undefined
   if (!cmd)
     throw new CentralCommandError(404, 'Comando de execução não encontrado.', 'command_not_found')
+
+  const isDraftValidation = cmd.commandPurpose === 'draft_validation'
+  if (extensionAccount.automationPaused) {
+    const pauseRow = db
+      .prepare(
+        `SELECT automation_paused paused, automation_pause_source pauseSource,
+          automation_pause_reason pauseReason
+         FROM social_accounts WHERE id=? AND organization_id=?`,
+      )
+      .get(accountId, auth.organizationId) as
+      { paused: number; pauseSource?: string | null; pauseReason?: string | null } | undefined
+    const allowedPausedValidation =
+      isDraftValidation && Boolean(pauseRow && isSelectorCircuitBreakerPause(pauseRow))
+    if (!allowedPausedValidation) {
+      throw new CentralCommandError(
+        423,
+        extensionAccount.automationPauseReason ||
+          'A automação deste perfil foi pausada após falhas de seletores.',
+        'account_paused',
+        { accountPaused: true, pausedAt: extensionAccount.automationPausedAt || null },
+      )
+    }
+  }
 
   const isStartRecovery = cmd.deliveryState === 'started'
   if (isStartRecovery) {
@@ -2228,7 +2640,7 @@ export function startExecutionCommand(
       'Resultado em conflito. Resolva a ocorrência antes de nova execução.',
       'result_conflict',
     )
-  if (publicationMayExist(job))
+  if (fullHistoryPublicationMayExist(db, auth.organizationId, job.id, job))
     throw new CentralCommandError(
       409,
       'Esta execução pode já ter publicado o anúncio. Reconcilie o resultado antes de iniciar outra tentativa.',
@@ -2360,7 +2772,8 @@ export function startExecutionCommand(
         throw new CentralCommandError(401, 'Sessão da extensão revogada.', 'session_invalid')
       const liveAcc = db
         .prepare(
-          `SELECT a.automation_paused paused,a.status,a.platform,a.browser_profile profile,
+          `SELECT a.automation_paused paused,a.automation_pause_source pauseSource,
+           a.automation_pause_reason pauseReason,a.status,a.platform,a.browser_profile profile,
            COALESCE(ap.mode,'disabled') mode,u.active ownerActive
            FROM social_accounts a JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
            LEFT JOIN autonomy_profile_policies ap ON ap.account_id=a.id AND ap.organization_id=a.organization_id
@@ -2370,6 +2783,8 @@ export function startExecutionCommand(
         .get(accountId, auth.organizationId) as
         | {
             paused: number
+            pauseSource: string | null
+            pauseReason: string | null
             status: string
             platform: string
             profile: string | null
@@ -2377,12 +2792,15 @@ export function startExecutionCommand(
             ownerActive: number
           }
         | undefined
+      const allowedPausedRecovery =
+        liveCmd.commandPurpose === 'draft_validation' &&
+        Boolean(liveAcc && isSelectorCircuitBreakerPause(liveAcc))
       if (
         !liveAcc ||
         liveAcc.platform !== 'facebook' ||
         liveAcc.ownerActive !== 1 ||
         !liveAcc.profile?.trim() ||
-        liveAcc.paused !== 0 ||
+        (liveAcc.paused !== 0 && !allowedPausedRecovery) ||
         liveAcc.status !== 'connected' ||
         liveAcc.mode !== liveCmd.autonomyMode
       )
@@ -2433,23 +2851,37 @@ export function startExecutionCommand(
           'lease_conflict',
         )
 
-      const campaignGroups = reserveCampaignGroupsForJobInTx(
-        db,
-        auth.organizationId,
-        job.id,
-        accountId,
-        reservationToken,
-        new Date(now + leaseSeconds * 1000).toISOString(),
-        { groupTarget: deps.groupTarget, now },
-      )
-      const effectiveTargetGroups = campaignGroups.hasCampaignAssignments
-        ? campaignGroups.targetGroups
-        : targetGroups
-      const autoPublish = liveCmd.autonomyMode === 'full' && liveCmd.autoPublish === 1
-      const autoAdvance = Boolean(settings?.autoAdvance) || autoPublish
-      const fillGroups = campaignGroups.hasCampaignAssignments
-        ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
-        : Boolean(settings?.fillGroups)
+      const isRecoveryValidation = liveCmd.commandPurpose === 'draft_validation'
+      const campaignGroups = isRecoveryValidation
+        ? {
+            hasCampaignAssignments: false,
+            campaignId: null,
+            targetGroups: [] as string[],
+            reservedGroupIds: [] as number[],
+            skippedLockedGroupIds: [] as number[],
+          }
+        : reserveCampaignGroupsForJobInTx(
+            db,
+            auth.organizationId,
+            job.id,
+            accountId,
+            reservationToken,
+            new Date(now + leaseSeconds * 1000).toISOString(),
+            { groupTarget: deps.groupTarget, now },
+          )
+      const effectiveTargetGroups = isRecoveryValidation
+        ? []
+        : campaignGroups.hasCampaignAssignments
+          ? campaignGroups.targetGroups
+          : targetGroups
+      const autoPublish =
+        !isRecoveryValidation && liveCmd.autonomyMode === 'full' && liveCmd.autoPublish === 1
+      const autoAdvance = isRecoveryValidation || Boolean(settings?.autoAdvance) || autoPublish
+      const fillGroups = isRecoveryValidation
+        ? false
+        : campaignGroups.hasCampaignAssignments
+          ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
+          : Boolean(settings?.fillGroups)
       deps.recordJobEvent(auth.organizationId, job.id, 'execution_start_recovered', null, {
         accountId,
         instanceId,
@@ -2458,6 +2890,7 @@ export function startExecutionCommand(
         centralProtocol: CENTRAL_PROTOCOL_VERSION,
         centralRevision: livePolicy.revision,
         centralMode: liveCmd.autonomyMode,
+        ...(isRecoveryValidation ? { commandPurpose: 'draft_validation' } : {}),
         ...(campaignGroups.campaignId ? { campaignId: campaignGroups.campaignId } : {}),
       })
       recordOrchestratorDecision(db, {
@@ -2469,7 +2902,7 @@ export function startExecutionCommand(
         reason: `Resposta perdida de /start recuperada de forma idempotente para o trabalho #${job.id} na aba ${tabId}.`,
         policyRevision: livePolicy.revision,
         autonomyMode: liveCmd.autonomyMode,
-        details: { tabId, autoPublish, recovered: true },
+        details: { tabId, autoPublish, recovered: true, commandPurpose: liveCmd.commandPurpose },
       })
       db.exec('COMMIT')
       inTx = false
@@ -2489,6 +2922,7 @@ export function startExecutionCommand(
           revision: livePolicy.revision,
           mode: liveCmd.autonomyMode,
           autoPublish,
+          ...(isRecoveryValidation ? { commandPurpose: 'draft_validation' as const } : {}),
           triggerSource: liveCmd.triggerSource,
         },
         vehicle: { ...vehicle, title: preparedTitle, description: preparedDescription, images },
@@ -2497,6 +2931,7 @@ export function startExecutionCommand(
           fillGroups,
           targetGroups: effectiveTargetGroups,
           autoPublish,
+          ...(isRecoveryValidation ? { validationOnly: true } : {}),
         },
       }
     }
@@ -2541,31 +2976,42 @@ export function startExecutionCommand(
         'result_conflict',
       )
     }
-    const currentCapacity = profileCapacity(db, auth.organizationId, accountId, now)
-    if (currentCapacity.blockedByDailyLimit || currentCapacity.retryAfterSeconds > 0) {
-      throw new CentralCommandError(
-        409,
-        currentCapacity.blockedByDailyLimit
-          ? 'O perfil atingiu o limite diário de execuções.'
-          : 'O intervalo operacional deste perfil ainda não terminou.',
-        'capacity_blocked',
-        { capacity: currentCapacity },
+    const startIsDraftValidation = guardResult.commandPurpose === 'draft_validation'
+    if (!startIsDraftValidation) {
+      const currentCapacity = profileCapacity(db, auth.organizationId, accountId, now)
+      if (currentCapacity.blockedByDailyLimit || currentCapacity.retryAfterSeconds > 0) {
+        throw new CentralCommandError(
+          409,
+          currentCapacity.blockedByDailyLimit
+            ? 'O perfil atingiu o limite diário de execuções.'
+            : 'O intervalo operacional deste perfil ainda não terminou.',
+          'capacity_blocked',
+          { capacity: currentCapacity },
+        )
+      }
+      const latestListing = listingSnapshotForVehicle(
+        db,
+        auth.organizationId,
+        job.vehicleId,
+        job.variantSeed ?? undefined,
       )
+      if (!latestListing || calculateListingHash(latestListing) !== preparedListingHash) {
+        throw new CentralCommandError(
+          409,
+          'Os dados do anúncio mudaram enquanto a fila era preparada.',
+          'listing_changed',
+        )
+      }
+      reserveListingHash(db, auth.organizationId, job.vehicleId, job.id, preparedListingHash)
     }
-    const latestListing = listingSnapshotForVehicle(
-      db,
-      auth.organizationId,
-      job.vehicleId,
-      job.variantSeed ?? undefined,
-    )
-    if (!latestListing || calculateListingHash(latestListing) !== preparedListingHash) {
-      throw new CentralCommandError(
-        409,
-        'Os dados do anúncio mudaram enquanto a fila era preparada.',
-        'listing_changed',
+
+    const timeoutRow = db
+      .prepare(
+        'SELECT COALESCE(stuck_timeout_minutes, 15) timeoutMinutes FROM organization_settings WHERE organization_id=?',
       )
-    }
-    reserveListingHash(db, auth.organizationId, job.vehicleId, job.id, preparedListingHash)
+      .get(auth.organizationId) as { timeoutMinutes?: number } | undefined
+    const maxTimeoutMinutes = Math.max(1, Number(timeoutRow?.timeoutMinutes) || 15)
+    const maxExecutionDeadlineAt = new Date(now + maxTimeoutMinutes * 60_000).toISOString()
 
     const updatedCmd = db
       .prepare(
@@ -2573,11 +3019,13 @@ export function startExecutionCommand(
          SET delivery_state='started',ack_state='acknowledged',
              acknowledged_at=COALESCE(acknowledged_at,CURRENT_TIMESTAMP),
              started_at=CURRENT_TIMESTAMP,execution_tab_id=?,execution_document=?,
-             execution_document_id='',updated_at=CURRENT_TIMESTAMP
+             execution_document_id='',stage='initializing',stage_updated_at=CURRENT_TIMESTAMP,
+             max_execution_deadline_at=?,last_heartbeat_at=CURRENT_TIMESTAMP,
+             updated_at=CURRENT_TIMESTAMP
          WHERE id=? AND organization_id=? AND reservation_token=?
            AND delivery_state IN ('issued','delivered','acknowledged')`,
       )
-      .run(tabId, document, cmd.id, auth.organizationId, reservationToken)
+      .run(tabId, document, maxExecutionDeadlineAt, cmd.id, auth.organizationId, reservationToken)
     if (updatedCmd.changes !== 1) {
       throw new CentralCommandError(
         409,
@@ -2586,37 +3034,76 @@ export function startExecutionCommand(
       )
     }
 
-    const acquired = db
-      .prepare(
-        `UPDATE publication_jobs
-         SET status='filling',attempt_count=attempt_count+1,error_code=NULL,started_at=CURRENT_TIMESTAMP,
-             lease_token=?,lease_owner=?,execution_tab_id=?,execution_document=?,execution_document_id=NULL,
-             lease_expires_at=datetime('now',?),updated_at=CURRENT_TIMESTAMP
-         WHERE id=? AND organization_id=? AND social_account_id=? AND paused=0 AND extension_visible=1
-           AND publish_attempt_at IS NULL AND status='pending'
-           AND (scheduled_at IS NULL OR datetime(scheduled_at)<=CURRENT_TIMESTAMP)
-           AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
-           AND NOT EXISTS (
-             SELECT 1 FROM publication_jobs active
-             WHERE active.organization_id=? AND active.id<>? AND active.status='filling'
-               AND datetime(active.lease_expires_at)>CURRENT_TIMESTAMP
-               AND (active.social_account_id=? OR active.lease_owner=?)
-           )`,
-      )
-      .run(
-        reservationToken,
-        instanceId,
-        tabId,
-        document,
-        `+${leaseSeconds} seconds`,
-        job.id,
-        auth.organizationId,
-        accountId,
-        auth.organizationId,
-        job.id,
-        accountId,
-        instanceId,
-      )
+    const validationRecoveryState =
+      job.status === 'pending' ? 'validating_pending' : 'validating_review'
+    const acquired = startIsDraftValidation
+      ? db
+          .prepare(
+            `UPDATE publication_jobs
+             SET status='filling',error_code=NULL,started_at=CURRENT_TIMESTAMP,
+                 lease_token=?,lease_owner=?,execution_tab_id=?,execution_document=?,execution_document_id=NULL,
+                 lease_expires_at=datetime('now',?),
+                 execution_stage='initializing',execution_stage_updated_at=CURRENT_TIMESTAMP,
+                 last_heartbeat_at=CURRENT_TIMESTAMP,
+                 recovery_state=?,updated_at=CURRENT_TIMESTAMP
+             WHERE id=? AND organization_id=? AND social_account_id=? AND paused=0 AND extension_visible=1
+               AND publish_attempt_at IS NULL AND status IN ('pending','awaiting_confirmation')
+               AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
+               AND NOT EXISTS (
+                 SELECT 1 FROM publication_jobs active
+                 WHERE active.organization_id=? AND active.id<>? AND active.status='filling'
+                   AND datetime(active.lease_expires_at)>CURRENT_TIMESTAMP
+                   AND (active.social_account_id=? OR active.lease_owner=?)
+               )`,
+          )
+          .run(
+            reservationToken,
+            instanceId,
+            tabId,
+            document,
+            `+${leaseSeconds} seconds`,
+            validationRecoveryState,
+            job.id,
+            auth.organizationId,
+            accountId,
+            auth.organizationId,
+            job.id,
+            accountId,
+            instanceId,
+          )
+      : db
+          .prepare(
+            `UPDATE publication_jobs
+             SET status='filling',attempt_count=attempt_count+1,error_code=NULL,started_at=CURRENT_TIMESTAMP,
+                 lease_token=?,lease_owner=?,execution_tab_id=?,execution_document=?,execution_document_id=NULL,
+                 lease_expires_at=datetime('now',?),
+                 execution_stage='initializing',execution_stage_updated_at=CURRENT_TIMESTAMP,
+                 last_heartbeat_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+             WHERE id=? AND organization_id=? AND social_account_id=? AND paused=0 AND extension_visible=1
+               AND publish_attempt_at IS NULL AND status='pending'
+               AND (scheduled_at IS NULL OR datetime(scheduled_at)<=CURRENT_TIMESTAMP)
+               AND (lease_expires_at IS NULL OR datetime(lease_expires_at)<=CURRENT_TIMESTAMP)
+               AND NOT EXISTS (
+                 SELECT 1 FROM publication_jobs active
+                 WHERE active.organization_id=? AND active.id<>? AND active.status='filling'
+                   AND datetime(active.lease_expires_at)>CURRENT_TIMESTAMP
+                   AND (active.social_account_id=? OR active.lease_owner=?)
+               )`,
+          )
+          .run(
+            reservationToken,
+            instanceId,
+            tabId,
+            document,
+            `+${leaseSeconds} seconds`,
+            job.id,
+            auth.organizationId,
+            accountId,
+            auth.organizationId,
+            job.id,
+            accountId,
+            instanceId,
+          )
     if (acquired.changes !== 1) {
       throw new CentralCommandError(
         409,
@@ -2625,56 +3112,86 @@ export function startExecutionCommand(
       )
     }
 
-    const campaignGroups = reserveCampaignGroupsForJobInTx(
-      db,
+    const campaignGroups = startIsDraftValidation
+      ? {
+          hasCampaignAssignments: false,
+          campaignId: null,
+          targetGroups: [] as string[],
+          reservedGroupIds: [] as number[],
+          skippedLockedGroupIds: [] as number[],
+        }
+      : reserveCampaignGroupsForJobInTx(
+          db,
+          auth.organizationId,
+          job.id,
+          accountId,
+          reservationToken,
+          new Date(now + leaseSeconds * 1000).toISOString(),
+          { groupTarget: deps.groupTarget, now },
+        )
+    const effectiveTargetGroups = startIsDraftValidation
+      ? []
+      : campaignGroups.hasCampaignAssignments
+        ? campaignGroups.targetGroups
+        : targetGroups
+    const autoAdvance =
+      startIsDraftValidation || Boolean(settings?.autoAdvance) || guardResult.autoPublish
+    const fillGroups = startIsDraftValidation
+      ? false
+      : campaignGroups.hasCampaignAssignments
+        ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
+        : Boolean(settings?.fillGroups)
+    deps.recordJobEvent(
       auth.organizationId,
       job.id,
-      accountId,
-      reservationToken,
-      new Date(now + leaseSeconds * 1000).toISOString(),
-      { groupTarget: deps.groupTarget, now },
-    )
-    const effectiveTargetGroups = campaignGroups.hasCampaignAssignments
-      ? campaignGroups.targetGroups
-      : targetGroups
-    const autoAdvance = Boolean(settings?.autoAdvance) || guardResult.autoPublish
-    const fillGroups = campaignGroups.hasCampaignAssignments
-      ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
-      : Boolean(settings?.fillGroups)
-    deps.recordJobEvent(auth.organizationId, job.id, 'filling_started', null, {
-      accountId,
-      instanceId,
-      commandUid,
-      centralProtocol: CENTRAL_PROTOCOL_VERSION,
-      centralRevision: guardResult.revision,
-      centralMode: guardResult.mode,
-      triggerSource: guardResult.triggerSource,
-      ...(campaignGroups.campaignId
-        ? {
-            campaignId: campaignGroups.campaignId,
-            reservedGroupCount: campaignGroups.reservedGroupIds.length,
-            skippedLockedGroupCount: campaignGroups.skippedLockedGroupIds.length,
-          }
-        : {}),
-      automation: {
-        autoAdvance,
-        fillGroups,
-        autoPublish: guardResult.autoPublish,
-        configuredGroupCount: Math.min(effectiveTargetGroups.length, 20),
+      startIsDraftValidation ? 'draft_validation_started' : 'filling_started',
+      null,
+      {
+        accountId,
+        instanceId,
+        commandUid,
+        centralProtocol: CENTRAL_PROTOCOL_VERSION,
+        centralRevision: guardResult.revision,
+        centralMode: guardResult.mode,
+        triggerSource: guardResult.triggerSource,
+        ...(startIsDraftValidation
+          ? {
+              commandPurpose: 'draft_validation',
+              selectorConfigVersion: cmd.selectorConfigVersion,
+            }
+          : {}),
+        ...(campaignGroups.campaignId
+          ? {
+              campaignId: campaignGroups.campaignId,
+              reservedGroupCount: campaignGroups.reservedGroupIds.length,
+              skippedLockedGroupCount: campaignGroups.skippedLockedGroupIds.length,
+            }
+          : {}),
+        automation: {
+          autoAdvance,
+          fillGroups,
+          autoPublish: guardResult.autoPublish,
+          ...(startIsDraftValidation ? { validationOnly: true } : {}),
+          configuredGroupCount: Math.min(effectiveTargetGroups.length, 20),
+        },
       },
-    })
+    )
     recordOrchestratorDecision(db, {
       organizationId: auth.organizationId,
       accountId,
       jobId: job.id,
       commandUid,
       decision: 'execution_started',
-      reason: `Execução iniciada na aba ${tabId} (modo ${guardResult.mode}, autoPublish=${guardResult.autoPublish}).`,
+      reason: startIsDraftValidation
+        ? `Validação controlada em rascunho iniciada na aba ${tabId} (seletores ${cmd.selectorConfigVersion || 'novos'}, autoPublish=false).`
+        : `Execução iniciada na aba ${tabId} (modo ${guardResult.mode}, autoPublish=${guardResult.autoPublish}).`,
       policyRevision: guardResult.revision,
       autonomyMode: guardResult.mode,
       details: {
         tabId,
         autoPublish: guardResult.autoPublish,
+        commandPurpose: guardResult.commandPurpose,
+        maxExecutionDeadlineAt,
         triggerSource: guardResult.triggerSource,
         ...(campaignGroups.campaignId
           ? {
@@ -2700,12 +3217,14 @@ export function startExecutionCommand(
       leaseSeconds,
       tabId,
       document,
+      maxExecutionDeadlineAt,
       centralReservation: {
         protocol: CENTRAL_PROTOCOL_VERSION,
         commandUid,
         revision: guardResult.revision,
         mode: guardResult.mode,
         autoPublish: guardResult.autoPublish,
+        ...(startIsDraftValidation ? { commandPurpose: 'draft_validation' as const } : {}),
         triggerSource: guardResult.triggerSource,
       },
       vehicle: { ...vehicle, title: preparedTitle, description: preparedDescription, images },
@@ -2714,6 +3233,7 @@ export function startExecutionCommand(
         fillGroups,
         targetGroups: effectiveTargetGroups,
         autoPublish: guardResult.autoPublish,
+        ...(startIsDraftValidation ? { validationOnly: true } : {}),
       },
     }
   } catch (error) {

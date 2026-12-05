@@ -765,11 +765,28 @@ export function CentralAutonomyPanel({
                       <dt>Capacidade operacional</dt>
                       <dd>{card.capacitySummary}</dd>
                     </div>
+                    <div>
+                      <dt>Versão carregada</dt>
+                      <dd>{card.loadedVersionLabel}</dd>
+                    </div>
+                    <div>
+                      <dt>Estado da recuperação</dt>
+                      <dd>{card.recoveryStateLabel}</dd>
+                    </div>
                   </dl>
 
-                  {(card.policyOutdated || profile.pauseRelease?.pending) && (
-                    <div>
-                      <span className="sa-pill sa-pill--warning">{card.policyStatusLabel}</span>
+                  {(card.policyOutdated ||
+                    card.selectorOutdated ||
+                    profile.pauseRelease?.pending) && (
+                    <div className="sa-control-actions">
+                      {(card.policyOutdated || profile.pauseRelease?.pending) && (
+                        <span className="sa-pill sa-pill--warning">{card.policyStatusLabel}</span>
+                      )}
+                      {card.selectorOutdated && (
+                        <span className="sa-pill sa-pill--warning">
+                          Seletores desatualizados no navegador
+                        </span>
+                      )}
                     </div>
                   )}
 
@@ -785,6 +802,7 @@ export function CentralAutonomyPanel({
                       }
                     >
                       <strong>Bloqueio:</strong> {card.mainBlockReason}
+                      {card.exactBlockCode ? ` (${card.exactBlockCode})` : ''}
                     </div>
                   )}
 
@@ -890,6 +908,10 @@ export function CentralAutonomyPanel({
                           <dd>{card.protocolLabel}</dd>
                         </div>
                         <div>
+                          <dt>Versão carregada:</dt>
+                          <dd>{card.loadedVersionLabel}</dd>
+                        </div>
+                        <div>
                           <dt>Situação da política:</dt>
                           <dd>{card.policyStatusLabel}</dd>
                         </div>
@@ -897,6 +919,26 @@ export function CentralAutonomyPanel({
                           <dt>Última comunicação:</dt>
                           <dd>{formatShortDateTime(lastContact)}</dd>
                         </div>
+                        <div>
+                          <dt>Última validação:</dt>
+                          <dd>{card.lastValidationLabel}</dd>
+                        </div>
+                        <div>
+                          <dt>Próxima tentativa elegível:</dt>
+                          <dd>{card.nextEligibleLabel}</dd>
+                        </div>
+                        {card.executionElapsedLabel && (
+                          <div>
+                            <dt>Tempo em execução:</dt>
+                            <dd>{card.executionElapsedLabel}</dd>
+                          </div>
+                        )}
+                        {card.evidenceSummaryLabel && (
+                          <div>
+                            <dt>Evidências disponíveis:</dt>
+                            <dd>{card.evidenceSummaryLabel}</dd>
+                          </div>
+                        )}
                         <div>
                           <dt>Instância técnica:</dt>
                           <dd>Omitida no painel por segurança (validada no servidor)</dd>

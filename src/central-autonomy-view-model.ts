@@ -7,6 +7,55 @@ export type PendingJobOption = {
   queuePriority: number
 }
 
+export type SelectorValidationSummary = {
+  id: number
+  jobId: number | null
+  commandUid: string
+  previousSelectorVersion: string
+  loadedSelectorVersion: string
+  extensionVersion: string
+  status: string
+  fieldsConfirmed: number
+  fieldsTotal: number
+  locationOk: boolean
+  optionsOk: boolean
+  dependenciesOk: boolean
+  photosOk: boolean
+  nativeFormValid: boolean
+  groupsStageRecognized: boolean
+  missingFields: string[]
+  failureReason: string
+  startedAt: string
+  completedAt: string | null
+}
+
+export type ExecutorRecoveryDiagnostics = {
+  state:
+    | 'idle'
+    | 'manual_pause'
+    | 'outdated_extension'
+    | 'unknown_baseline_version'
+    | 'fenced_uncertain'
+    | 'not_recoverable'
+    | 'validation_pending'
+    | 'validating'
+    | 'validation_backoff'
+    | 'validation_exhausted'
+    | 'no_validation_job'
+    | 'recovered'
+  reason: string
+  attempts: number
+  maxAttempts: number
+  previousSelectorVersion: string | null
+  loadedSelectorVersion: string | null
+  compiledSelectorVersion: string | null
+  selectorVersionOutdated: boolean
+  nextEligibleAt: string | null
+  blockingJobId: number | null
+  classification: string | null
+  lastValidation: SelectorValidationSummary | null
+}
+
 export type ExecutorDiagnostics = {
   availability:
     | 'available'
@@ -32,6 +81,14 @@ export type ExecutorDiagnostics = {
   lastSeenAt: string | null
   protocolVersion: number | null
   protocolCompatible: boolean
+  loadedExtensionVersion?: string | null
+  loadedSelectorVersion?: string | null
+  compiledExtensionVersion?: string | null
+  compiledSelectorVersion?: string | null
+  selectorVersionOutdated?: boolean
+  exactBlockCode?: string | null
+  nextEligibleAt?: string | null
+  recovery?: ExecutorRecoveryDiagnostics | null
   authState:
     | 'ok'
     | 'extension_auth_required'
@@ -50,6 +107,28 @@ export type ExecutorDiagnostics = {
     vehicleTitle: string
     status: string
     startedAt: string | null
+    elapsedSeconds?: number | null
+    stage?: string | null
+    stageUpdatedAt?: string | null
+    lastHeartbeatAt?: string | null
+    selectorConfigVersion?: string | null
+    recoveryState?: string | null
+    reconciliationClassification?: string | null
+    reconciliationReason?: string | null
+    publicationMayExist?: boolean
+    missingFields?: string[]
+    evidence?: {
+      eventsChecked: number
+      commandsChecked: number
+      selectorEventsChecked: number
+      ledgerActive: boolean
+      openConflict: boolean
+      publishAttemptObserved: boolean
+      publishNotClickedCleared: boolean
+      vehicleSold: boolean
+      errorCode: string | null
+      failedSelectorVersion: string | null
+    } | null
     commandUid: string | null
   } | null
   queue: {
@@ -227,8 +306,17 @@ export type ProfileCardSummary = {
   policyOutdated: boolean
   capacitySummary: string
   mainBlockReason: string | null
+  exactBlockCode: string | null
   nextRelevantAction: string
   currentWorkLabel: string | null
+  loadedVersionLabel: string
+  selectorOutdated: boolean
+  recoveryStateLabel: string
+  recoveryTone: Tone
+  executionElapsedLabel: string | null
+  lastValidationLabel: string
+  nextEligibleLabel: string
+  evidenceSummaryLabel: string | null
 }
 
 export type PendingSeverity = 'blocker' | 'attention' | 'info'
@@ -282,6 +370,44 @@ export const executionStageLabels: Record<ExecutorDiagnostics['executionState'],
   filling: 'Preenchendo',
   awaiting_confirmation: 'Aguardando confirmação',
   error: 'Com erro',
+}
+
+export const recoveryStateLabels: Record<string, string> = {
+  idle: 'Normal',
+  manual_pause: 'Pausa manual (preservada)',
+  outdated_extension: 'Extensão desatualizada',
+  unknown_baseline_version: 'Versão anterior não identificada',
+  fenced_uncertain: 'Bloqueado (publicação incerta)',
+  not_recoverable: 'Aguardando revisão',
+  validation_pending: 'Validação de seletores pronta',
+  validating: 'Validando rascunho',
+  validation_backoff: 'Em espera (backoff de validação)',
+  validation_exhausted: 'Validação falhou (limite atingido)',
+  no_validation_job: 'Sem trabalho elegível para validar',
+  recovered: 'Recuperado automaticamente',
+}
+
+export const reconciliationClassificationLabels: Record<string, string> = {
+  publication_confirmed: 'Publicação confirmada',
+  publication_uncertain: 'Publicação incerta',
+  platform_restriction: 'Restrição da plataforma',
+  communication_failure: 'Falha de comunicação/timeout',
+  selector_or_form_failure: 'Falha de seletor/formulário',
+  pre_publish_fill_failure: 'Falha pré-publicação',
+  manual_review_required: 'Revisão manual necessária',
+}
+
+export function formatElapsedDuration(seconds: number | null | undefined): string | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return null
+  const mins = Math.floor(seconds / 60)
+  const secs = Math.floor(seconds % 60)
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60)
+    const remMins = mins % 60
+    return `${hrs}h ${String(remMins).padStart(2, '0')}m`
+  }
+  if (mins > 0) return `${mins}m ${String(secs).padStart(2, '0')}s`
+  return `${secs}s`
 }
 
 export function formatShortDateTime(value: string | null | undefined): string {
@@ -617,11 +743,69 @@ export function summarizeProfileCard(
     mainBlockReason = policyStatusLabel + '.'
   }
 
+  const elapsedFormatted = formatElapsedDuration(exec?.currentJob?.elapsedSeconds)
+  const stageTag = exec?.currentJob?.stage ? ` · etapa ${exec.currentJob.stage}` : ''
   const currentWorkLabel = exec?.currentJob
-    ? `#${exec.currentJob.id} — ${exec.currentJob.vehicleTitle} (${executionStageLabels[exec.executionState]})`
+    ? `#${exec.currentJob.id} — ${exec.currentJob.vehicleTitle} (${executionStageLabels[exec.executionState]}${elapsedFormatted ? ` · ${elapsedFormatted}` : ''}${stageTag})`
     : profile.activeCommand
       ? `Comando #${profile.activeCommand.jobId} (${profile.activeCommand.deliveryState})`
       : null
+
+  const loadedExt = exec?.loadedExtensionVersion ? `v${exec.loadedExtensionVersion}` : null
+  const loadedSel = exec?.loadedSelectorVersion || null
+  const compiledSel = exec?.compiledSelectorVersion || null
+  const selectorOutdated = Boolean(exec?.selectorVersionOutdated)
+  const loadedVersionLabel = loadedSel
+    ? `${loadedExt ? `${loadedExt} · ` : ''}seletores ${loadedSel}${selectorOutdated && compiledSel ? ` (compilado ${compiledSel})` : ''}`
+    : loadedExt
+      ? `${loadedExt} · seletores não reportados`
+      : 'Versão não reportada'
+
+  const rec = exec?.recovery
+  const recoveryState = rec?.state ?? (exec?.profileRecovering ? 'validation_backoff' : 'idle')
+  const recoveryStateLabel = recoveryStateLabels[recoveryState] ?? recoveryState
+  const recoveryTone: Tone =
+    recoveryState === 'recovered'
+      ? 'ok'
+      : recoveryState === 'validating' || recoveryState === 'validation_pending'
+        ? 'active'
+        : recoveryState === 'fenced_uncertain' || recoveryState === 'validation_exhausted'
+          ? 'danger'
+          : recoveryState === 'outdated_extension' ||
+              recoveryState === 'validation_backoff' ||
+              recoveryState === 'not_recoverable'
+            ? 'warning'
+            : 'neutral'
+
+  const lastVal = rec?.lastValidation
+  const lastValidationLabel = lastVal
+    ? `${lastVal.status === 'passed' ? 'Aprovada' : lastVal.status === 'pending' ? 'Em andamento' : 'Falhou'} (${lastVal.fieldsConfirmed}/${lastVal.fieldsTotal} campos · sel. ${lastVal.loadedSelectorVersion || '—'} · ${formatShortDateTime(lastVal.completedAt || lastVal.startedAt)})`
+    : 'Nenhuma validação registrada'
+
+  const nextEligibleLabel = exec?.nextEligibleAt
+    ? formatShortDateTime(exec.nextEligibleAt)
+    : exec?.profileEligibleForExecution
+      ? 'Elegível agora'
+      : '—'
+
+  const evidenceSummaryLabel = exec?.currentJob?.reconciliationClassification
+    ? [
+        reconciliationClassificationLabels[exec.currentJob.reconciliationClassification] ??
+          exec.currentJob.reconciliationClassification,
+        exec.currentJob.publicationMayExist
+          ? 'publicação possível (bloqueado)'
+          : 'sem tentativa de publicação',
+        exec.currentJob.evidence?.openConflict ? 'conflito aberto' : null,
+        exec.currentJob.evidence?.failedSelectorVersion
+          ? `sel. falha ${exec.currentJob.evidence.failedSelectorVersion}`
+          : null,
+        exec.currentJob.missingFields?.length
+          ? `ausentes: ${exec.currentJob.missingFields.slice(0, 4).join(', ')}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : null
 
   return {
     tone,
@@ -637,8 +821,19 @@ export function summarizeProfileCard(
     policyOutdated,
     capacitySummary,
     mainBlockReason,
+    exactBlockCode: exec?.exactBlockCode ?? null,
     nextRelevantAction: exec?.nextPlannedAction || 'Aguardando atualização do executor.',
     currentWorkLabel,
+    loadedVersionLabel,
+    selectorOutdated,
+    recoveryStateLabel,
+    recoveryTone,
+    executionElapsedLabel: elapsedFormatted
+      ? `${elapsedFormatted}${exec?.currentJob?.stage ? ` (${exec.currentJob.stage})` : ''}`
+      : null,
+    lastValidationLabel,
+    nextEligibleLabel,
+    evidenceSummaryLabel,
   }
 }
 

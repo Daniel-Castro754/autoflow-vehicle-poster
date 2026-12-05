@@ -21,8 +21,11 @@ export function operationalHealth(db: DatabaseSync, organizationId: number) {
       `SELECT
     COALESCE(SUM(j.status='error' AND datetime(j.updated_at)>=datetime('now','-2 hours')),0) recentErrorsCount,
     COALESCE(SUM(j.status='filling' AND j.lease_expires_at IS NOT NULL AND datetime(j.lease_expires_at)<=CURRENT_TIMESTAMP),0) expiredLeasesCount,
-    COALESCE(SUM(j.status='filling' AND (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at)<=CURRENT_TIMESTAMP)
-      AND unixepoch('now')-unixepoch(j.started_at)>=COALESCE(s.stuck_timeout_minutes,15)*60),0) stuckJobsCount,
+    COALESCE(SUM(j.status='filling' AND (
+      (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at)<=CURRENT_TIMESTAMP)
+      AND unixepoch('now')-unixepoch(j.started_at)>=COALESCE(s.stuck_timeout_minutes,15)*60
+      OR unixepoch('now')-unixepoch(j.started_at)>=COALESCE(s.stuck_timeout_minutes,15)*60+120
+    )),0) stuckJobsCount,
     COALESCE(SUM(j.status='filling' AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP
       AND unixepoch('now')-unixepoch(j.started_at)>=COALESCE(s.stuck_timeout_minutes,15)*45),0) slowJobsCount
     FROM publication_jobs j LEFT JOIN organization_settings s ON s.organization_id=j.organization_id

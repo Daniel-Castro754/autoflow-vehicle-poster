@@ -7,6 +7,7 @@ import {
   queuePauseRelease,
   pauseReleaseStatus,
   readLiveExecutorPresence,
+  readLastKnownExecutorPresence,
 } from './autonomy-sync.ts'
 import {
   activeCommandForAccount,
@@ -14,6 +15,13 @@ import {
   listCentralOrchestratorHistory,
 } from './central-orchestrator.ts'
 import { profileCapacity, parseSqliteTimestamp } from './profile-capacity.ts'
+import { classifyJobReconciliation } from './execution-reconciliation.ts'
+import {
+  getCompiledExtensionVersion,
+  getCompiledSelectorConfigVersion,
+  isSelectorCircuitBreakerPause,
+} from './selector-health.ts'
+import { summarizeProfileRecoveryState } from './selector-recovery.ts'
 
 const modes = ['disabled', 'manual', 'supervised', 'full'] as const
 type Mode = (typeof modes)[number]
@@ -29,6 +37,8 @@ type Profile = {
   lastSeenAt: string | null
   automationPaused: number
   automationPauseReason: string | null
+  automationPauseSource?: string | null
+  automationPauseSelectorVersion?: string | null
   mode: Mode
   updatedAt: string | null
 }
@@ -97,10 +107,33 @@ function policy(db: DatabaseSync, org: number) {
   if (!row) throw new AutonomyPolicyError(404, 'Organização sem política de autonomia.')
   return row
 }
-const profileSelect = `SELECT a.id,substr(a.label,1,120) label,a.browser_profile browserProfile,a.user_id ownerId,
+const pauseMetaColsCache = new WeakMap<DatabaseSync, boolean>()
+function hasPauseMetaColumns(db: DatabaseSync): boolean {
+  const cached = pauseMetaColsCache.get(db)
+  if (cached !== undefined) return cached
+  try {
+    const cols = db.prepare('PRAGMA table_info(social_accounts)').all() as Array<{ name: string }>
+    const ok =
+      cols.some((c) => c.name === 'automation_pause_source') &&
+      cols.some((c) => c.name === 'automation_pause_selector_version')
+    pauseMetaColsCache.set(db, ok)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+function profileSelect(db: DatabaseSync) {
+  const pauseCols = hasPauseMetaColumns(db)
+    ? `a.automation_pause_source automationPauseSource,
+  a.automation_pause_selector_version automationPauseSelectorVersion,`
+    : `'' automationPauseSource,
+  '' automationPauseSelectorVersion,`
+  return `SELECT a.id,substr(a.label,1,120) label,a.browser_profile browserProfile,a.user_id ownerId,
   COALESCE(u.active,0) ownerActive,a.platform,
   a.status accountStatus,a.last_seen_at lastSeenAt,COALESCE(a.automation_paused,0) automationPaused,
   a.automation_pause_reason automationPauseReason,
+  ${pauseCols}
   COALESCE(p.mode,'disabled') mode,p.updated_at updatedAt
   FROM social_accounts a
   LEFT JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
@@ -108,6 +141,7 @@ const profileSelect = `SELECT a.id,substr(a.label,1,120) label,a.browser_profile
     ON p.account_id=a.id AND p.organization_id=a.organization_id AND p.owner_user_id=a.user_id
       AND p.browser_profile=a.browser_profile
   WHERE a.organization_id=?`
+}
 function viewProfile(row: Profile, enabled: boolean) {
   return {
     accountId: row.id,
@@ -209,6 +243,11 @@ function profileExecutorDiagnostics(
   now: number,
 ) {
   const livePresence = readLiveExecutorPresence(db, org, row.id, now)
+  const lastKnownPresence = livePresence || readLastKnownExecutorPresence(db, org, row.id)
+  const loadedExtensionVersion = lastKnownPresence?.extensionVersion || null
+  const loadedSelectorVersion = lastKnownPresence?.selectorConfigVersion || null
+  const compiledExtensionVersion = getCompiledExtensionVersion() || null
+  const compiledSelectorVersion = getCompiledSelectorConfigVersion() || null
   const seenMs = parseSqliteTimestamp(row.lastSeenAt)
   const extensionConnected =
     row.accountStatus === 'connected' &&
@@ -219,7 +258,9 @@ function profileExecutorDiagnostics(
 
   const currentJobRow = db
     .prepare(
-      `SELECT j.id,j.status,j.started_at startedAt,
+      `SELECT j.id,j.status,j.started_at startedAt,j.execution_stage executionStage,
+       j.execution_stage_updated_at executionStageUpdatedAt,j.last_heartbeat_at lastHeartbeatAt,
+       j.selector_config_version selectorConfigVersion,j.recovery_state recoveryState,
        printf('%d %s %s',v.year,v.make,v.model) vehicleTitle
        FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
        WHERE j.organization_id=? AND j.social_account_id=?
@@ -228,7 +269,41 @@ function profileExecutorDiagnostics(
        LIMIT 1`,
     )
     .get(org, row.id) as
-    { id: number; status: string; startedAt: string | null; vehicleTitle: string } | undefined
+    | {
+        id: number
+        status: string
+        startedAt: string | null
+        executionStage: string | null
+        executionStageUpdatedAt: string | null
+        lastHeartbeatAt: string | null
+        selectorConfigVersion: string | null
+        recoveryState: string | null
+        vehicleTitle: string
+      }
+    | undefined
+
+  const currentJobReconciliation = currentJobRow
+    ? classifyJobReconciliation(db, org, currentJobRow.id)
+    : null
+  const startedMs = parseSqliteTimestamp(currentJobRow?.startedAt)
+  const currentJobElapsedSeconds =
+    currentJobRow?.status === 'filling' && startedMs !== null
+      ? Math.max(0, Math.floor((now - startedMs) / 1000))
+      : null
+  const recovery = summarizeProfileRecoveryState(
+    db,
+    org,
+    {
+      id: row.id,
+      paused: row.automationPaused,
+      pauseSource: row.automationPauseSource,
+      pauseReason: row.automationPauseReason,
+      pauseSelectorVersion: row.automationPauseSelectorVersion,
+      mode: row.mode,
+    },
+    loadedSelectorVersion || '',
+    now,
+  )
 
   const pendingJobs = db
     .prepare(
@@ -471,6 +546,54 @@ function profileExecutorDiagnostics(
               ? 'available_standby'
               : 'offline'
 
+  const exactBlockCode = (() => {
+    if (!row.browserProfile?.trim()) return 'blocked_missing_browser_profile'
+    if (row.ownerActive !== 1) return 'blocked_inactive_owner'
+    if (row.automationPaused) {
+      if (
+        isSelectorCircuitBreakerPause({
+          paused: row.automationPaused,
+          pauseSource: row.automationPauseSource,
+          pauseReason: row.automationPauseReason,
+        })
+      ) {
+        if (recovery.state === 'outdated_extension') return 'blocked_extension_outdated'
+        return 'blocked_selector_circuit_breaker'
+      }
+      return 'blocked_manual_pause'
+    }
+    if (authState === 'security_checkpoint') return 'blocked_security_checkpoint'
+    if (authState === 'extension_auth_required') return 'blocked_extension_auth'
+    if (authState === 'facebook_auth_required') return 'blocked_facebook_auth'
+    if (currentJobRow?.status === 'awaiting_confirmation' || (observed?.reviewJobs ?? 0) > 0) {
+      if (currentJobReconciliation?.classification === 'publication_uncertain')
+        return 'blocked_uncertain_publication'
+      if (currentJobReconciliation?.classification === 'platform_restriction')
+        return 'blocked_platform_restriction'
+      if (recovery.state === 'outdated_extension') return 'blocked_extension_outdated'
+      if (
+        currentJobReconciliation?.classification === 'pre_publish_fill_failure' ||
+        currentJobReconciliation?.classification === 'selector_or_form_failure'
+      )
+        return 'blocked_pre_publish_review'
+      return 'blocked_unresolved_work'
+    }
+    if (!extensionConnected) return 'blocked_offline'
+    if (sync.localPause && sync.localPause !== 'none') return `blocked_local_${sync.localPause}`
+    if (p.centralManaged === 1 && p.enabled !== 1) return 'blocked_policy_disabled'
+    if (p.centralManaged === 1 && row.mode === 'disabled') return 'blocked_profile_disabled'
+    if (capacity.blockedByDailyLimit) return 'blocked_daily_limit'
+    if (capacity.retryAfterSeconds > 0) return 'blocked_interval'
+    return null
+  })()
+
+  const nextEligibleAt =
+    recovery.nextEligibleAt ??
+    recoveringRetryRow?.scheduledAt ??
+    capacity.nextAllowedAt ??
+    pendingCountRow.nextScheduledAt ??
+    null
+
   return {
     executor: {
       availability,
@@ -488,6 +611,14 @@ function profileExecutorDiagnostics(
       lastSeenAt: row.lastSeenAt,
       protocolVersion: sync.protocol,
       protocolCompatible: sync.protocol === 3,
+      loadedExtensionVersion,
+      loadedSelectorVersion,
+      compiledExtensionVersion,
+      compiledSelectorVersion,
+      selectorVersionOutdated: recovery.selectorVersionOutdated,
+      exactBlockCode,
+      nextEligibleAt,
+      recovery,
       authState,
       executionState,
       currentJob: currentJobRow
@@ -496,6 +627,17 @@ function profileExecutorDiagnostics(
             vehicleTitle: currentJobRow.vehicleTitle,
             status: currentJobRow.status,
             startedAt: currentJobRow.startedAt,
+            elapsedSeconds: currentJobElapsedSeconds,
+            stage: currentJobRow.executionStage || null,
+            stageUpdatedAt: currentJobRow.executionStageUpdatedAt || null,
+            lastHeartbeatAt: currentJobRow.lastHeartbeatAt || null,
+            selectorConfigVersion: currentJobRow.selectorConfigVersion || null,
+            recoveryState: currentJobRow.recoveryState || null,
+            reconciliationClassification: currentJobReconciliation?.classification ?? null,
+            reconciliationReason: currentJobReconciliation?.reason ?? null,
+            publicationMayExist: currentJobReconciliation?.publicationMayExist ?? false,
+            missingFields: currentJobReconciliation?.missingFields ?? [],
+            evidence: currentJobReconciliation?.evidence ?? null,
             commandUid: activeCommand?.commandUid ?? null,
           }
         : null,
@@ -519,7 +661,7 @@ function profileExecutorDiagnostics(
 export function autonomyPolicyReport(db: DatabaseSync, org: number) {
   const now = Date.now()
   const p = policy(db, org)
-  const rows = db.prepare(profileSelect + ' ORDER BY a.id LIMIT 251').all(org) as Profile[]
+  const rows = db.prepare(profileSelect(db) + ' ORDER BY a.id LIMIT 251').all(org) as Profile[]
   const observed = new Map(
     profileSupervisionReport(db, org, now).profiles.map((row) => [row.id, row]),
   )
@@ -647,7 +789,8 @@ export function autonomyPolicyReport(db: DatabaseSync, org: number) {
   }
 }
 export function autonomyProfilePolicy(db: DatabaseSync, org: number, accountId: number) {
-  const row = db.prepare(profileSelect + ' AND a.id=?').get(org, accountId) as Profile | undefined
+  const row = db.prepare(profileSelect(db) + ' AND a.id=?').get(org, accountId) as
+    Profile | undefined
   if (!row) throw new AutonomyPolicyError(404, 'Perfil não encontrado.')
   const p = policy(db, org)
   return { ...common(p), profile: viewProfile(row, Boolean(p.enabled)) }
@@ -693,7 +836,9 @@ export function activateCentralManagement(
         409,
         'Controle central já ativado; não é possível retornar ao modo legado.',
       )
-    const inventory = db.prepare(profileSelect + ' ORDER BY a.id LIMIT 251').all(org) as Profile[]
+    const inventory = db
+      .prepare(profileSelect(db) + ' ORDER BY a.id LIMIT 251')
+      .all(org) as Profile[]
     const readiness = managementReadiness(db, org, before, inventory)
     const messages: Record<string, string> = {
       command_state_unavailable:
@@ -886,7 +1031,7 @@ export function updateAutonomyPolicy(
     const changes: { accountId: number; before: Mode; after: Mode }[] = []
     // A foreign or missing ID rolls back the entire transaction, including previous batch items.
     for (const item of patch.profiles) {
-      const row = db.prepare(profileSelect + ' AND a.id=?').get(org, item.accountId) as
+      const row = db.prepare(profileSelect(db) + ' AND a.id=?').get(org, item.accountId) as
         Profile | undefined
       if (!row || row.platform !== 'facebook')
         throw new AutonomyPolicyError(404, 'Perfil não encontrado nesta organização.')

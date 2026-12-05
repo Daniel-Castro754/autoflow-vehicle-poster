@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { sanitizeVersionToken } from './selector-health.ts'
 
 // Advisory negotiation and persisted executor presence telemetry. Never treat
 // presence or receipt alone as authorization to dispatch or publish; every
@@ -38,6 +39,8 @@ type PresenceMeta = {
   facebookReady?: boolean | null
   facebookReason?: string
   lastError?: string
+  extensionVersion?: string
+  selectorConfigVersion?: string
 }
 export type LiveExecutorPresence = {
   instanceId: string
@@ -51,6 +54,12 @@ export type LiveExecutorPresence = {
   facebookReady: boolean | null
   facebookReason: string
   lastError: string
+  extensionVersion: string
+  selectorConfigVersion: string
+  lastValidationStatus: string
+  lastValidationAt: string | null
+  lastValidationSelectorVersion: string
+  lastValidationSummary: string
   observedAt: number
 }
 
@@ -58,6 +67,7 @@ const applications = new WeakMap<DatabaseSync, Map<string, Application>>()
 const applicationTtl = 90000
 const observations = new WeakMap<DatabaseSync, Map<string, Observation>>()
 const presenceTableCache = new WeakMap<DatabaseSync, boolean>()
+const presenceVersionColumnsCache = new WeakMap<DatabaseSync, boolean>()
 const ttl = 300000
 
 function hasPresenceTable(db: DatabaseSync): boolean {
@@ -72,6 +82,25 @@ function hasPresenceTable(db: DatabaseSync): boolean {
     const exists = row?.ok === 1
     if (exists) presenceTableCache.set(db, true)
     return exists
+  } catch {
+    return false
+  }
+}
+
+function hasPresenceVersionColumns(db: DatabaseSync): boolean {
+  const cached = presenceVersionColumnsCache.get(db)
+  if (cached !== undefined) return cached
+  if (!hasPresenceTable(db)) return false
+  try {
+    const cols = db.prepare('PRAGMA table_info(central_executor_presence)').all() as Array<{
+      name: string
+    }>
+    const ok =
+      cols.some((c) => c.name === 'extension_version') &&
+      cols.some((c) => c.name === 'selector_config_version') &&
+      cols.some((c) => c.name === 'last_validation_status')
+    if (ok) presenceVersionColumnsCache.set(db, true)
+    return ok
   } catch {
     return false
   }
@@ -136,39 +165,82 @@ export function recordStagedObservation(
       const fbReady = meta?.facebookReady === true ? 1 : meta?.facebookReady === false ? 0 : null
       const fbReason = String(meta?.facebookReason || '').slice(0, 160)
       const lastError = String(meta?.lastError || '').slice(0, 200)
-      db.prepare(
-        `INSERT INTO central_executor_presence
-          (organization_id,account_id,instance_id,session_id,user_id,protocol,received_revision,
-           applied_revision,applied_running,local_pause,facebook_ready,facebook_reason,last_error,observed_at,updated_at)
-         VALUES (?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,CURRENT_TIMESTAMP)
-         ON CONFLICT(organization_id,account_id) DO UPDATE SET
-          instance_id=excluded.instance_id,
-          session_id=CASE WHEN excluded.session_id!='' THEN excluded.session_id ELSE central_executor_presence.session_id END,
-          user_id=COALESCE(excluded.user_id,central_executor_presence.user_id),
-          protocol=excluded.protocol,
-          received_revision=excluded.received_revision,
-          applied_revision=NULL,
-          applied_running=NULL,
-          local_pause=excluded.local_pause,
-          facebook_ready=CASE WHEN excluded.facebook_ready IS NOT NULL THEN excluded.facebook_ready ELSE central_executor_presence.facebook_ready END,
-          facebook_reason=CASE WHEN excluded.facebook_ready IS NOT NULL THEN excluded.facebook_reason ELSE central_executor_presence.facebook_reason END,
-          last_error=CASE WHEN excluded.last_error!='' THEN excluded.last_error ELSE central_executor_presence.last_error END,
-          observed_at=excluded.observed_at,
-          updated_at=CURRENT_TIMESTAMP`,
-      ).run(
-        org,
-        account,
-        value.instanceId,
-        String(meta?.sessionId || '').slice(0, 120),
-        typeof meta?.userId === 'number' ? meta.userId : null,
-        value.protocol,
-        value.receivedRevision,
-        value.localPause,
-        fbReady,
-        fbReason,
-        lastError,
-        now,
-      )
+      const extVersion = sanitizeVersionToken(meta?.extensionVersion)
+      const selectorVersion = sanitizeVersionToken(meta?.selectorConfigVersion)
+      if (hasPresenceVersionColumns(db)) {
+        db.prepare(
+          `INSERT INTO central_executor_presence
+            (organization_id,account_id,instance_id,session_id,user_id,protocol,received_revision,
+             applied_revision,applied_running,local_pause,facebook_ready,facebook_reason,last_error,
+             extension_version,selector_config_version,observed_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+           ON CONFLICT(organization_id,account_id) DO UPDATE SET
+            instance_id=excluded.instance_id,
+            session_id=CASE WHEN excluded.session_id!='' THEN excluded.session_id ELSE central_executor_presence.session_id END,
+            user_id=COALESCE(excluded.user_id,central_executor_presence.user_id),
+            protocol=excluded.protocol,
+            received_revision=excluded.received_revision,
+            applied_revision=NULL,
+            applied_running=NULL,
+            local_pause=excluded.local_pause,
+            facebook_ready=CASE WHEN excluded.facebook_ready IS NOT NULL THEN excluded.facebook_ready ELSE central_executor_presence.facebook_ready END,
+            facebook_reason=CASE WHEN excluded.facebook_ready IS NOT NULL THEN excluded.facebook_reason ELSE central_executor_presence.facebook_reason END,
+            last_error=CASE WHEN excluded.last_error!='' THEN excluded.last_error ELSE central_executor_presence.last_error END,
+            extension_version=CASE WHEN excluded.extension_version!='' THEN excluded.extension_version ELSE central_executor_presence.extension_version END,
+            selector_config_version=CASE WHEN excluded.selector_config_version!='' THEN excluded.selector_config_version ELSE central_executor_presence.selector_config_version END,
+            observed_at=excluded.observed_at,
+            updated_at=CURRENT_TIMESTAMP`,
+        ).run(
+          org,
+          account,
+          value.instanceId,
+          String(meta?.sessionId || '').slice(0, 120),
+          typeof meta?.userId === 'number' ? meta.userId : null,
+          value.protocol,
+          value.receivedRevision,
+          value.localPause,
+          fbReady,
+          fbReason,
+          lastError,
+          extVersion,
+          selectorVersion,
+          now,
+        )
+      } else {
+        db.prepare(
+          `INSERT INTO central_executor_presence
+            (organization_id,account_id,instance_id,session_id,user_id,protocol,received_revision,
+             applied_revision,applied_running,local_pause,facebook_ready,facebook_reason,last_error,observed_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,CURRENT_TIMESTAMP)
+           ON CONFLICT(organization_id,account_id) DO UPDATE SET
+            instance_id=excluded.instance_id,
+            session_id=CASE WHEN excluded.session_id!='' THEN excluded.session_id ELSE central_executor_presence.session_id END,
+            user_id=COALESCE(excluded.user_id,central_executor_presence.user_id),
+            protocol=excluded.protocol,
+            received_revision=excluded.received_revision,
+            applied_revision=NULL,
+            applied_running=NULL,
+            local_pause=excluded.local_pause,
+            facebook_ready=CASE WHEN excluded.facebook_ready IS NOT NULL THEN excluded.facebook_ready ELSE central_executor_presence.facebook_ready END,
+            facebook_reason=CASE WHEN excluded.facebook_ready IS NOT NULL THEN excluded.facebook_reason ELSE central_executor_presence.facebook_reason END,
+            last_error=CASE WHEN excluded.last_error!='' THEN excluded.last_error ELSE central_executor_presence.last_error END,
+            observed_at=excluded.observed_at,
+            updated_at=CURRENT_TIMESTAMP`,
+        ).run(
+          org,
+          account,
+          value.instanceId,
+          String(meta?.sessionId || '').slice(0, 120),
+          typeof meta?.userId === 'number' ? meta.userId : null,
+          value.protocol,
+          value.receivedRevision,
+          value.localPause,
+          fbReady,
+          fbReason,
+          lastError,
+          now,
+        )
+      }
     } catch {
       // Presence table may be unavailable in bare unit-test databases.
     }
@@ -180,7 +252,13 @@ export function updateExecutorFeedback(
   db: DatabaseSync,
   org: number,
   account: number,
-  feedback: { facebookReady?: boolean | null; facebookReason?: string; lastError?: string },
+  feedback: {
+    facebookReady?: boolean | null
+    facebookReason?: string
+    lastError?: string
+    extensionVersion?: string
+    selectorConfigVersion?: string
+  },
 ) {
   if (!hasPresenceTable(db)) return
   try {
@@ -198,11 +276,53 @@ export function updateExecutorFeedback(
       sets.push('last_error=?')
       params.push(String(feedback.lastError || '').slice(0, 200))
     }
+    if (hasPresenceVersionColumns(db)) {
+      const extVersion = sanitizeVersionToken(feedback.extensionVersion)
+      if (extVersion) {
+        sets.push('extension_version=?')
+        params.push(extVersion)
+      }
+      const selectorVersion = sanitizeVersionToken(feedback.selectorConfigVersion)
+      if (selectorVersion) {
+        sets.push('selector_config_version=?')
+        params.push(selectorVersion)
+      }
+    }
     if (sets.length === 1) return
     params.push(org, account)
     db.prepare(
       `UPDATE central_executor_presence SET ${sets.join(',')} WHERE organization_id=? AND account_id=?`,
     ).run(...params)
+  } catch {
+    // Advisory telemetry only.
+  }
+}
+
+export function recordExecutorValidationResult(
+  db: DatabaseSync,
+  org: number,
+  account: number,
+  validation: {
+    status: 'pending' | 'passed' | 'failed' | 'aborted'
+    selectorConfigVersion: string
+    summary: string
+    extensionVersion?: string
+  },
+) {
+  if (!hasPresenceVersionColumns(db)) return
+  try {
+    const ext = sanitizeVersionToken(validation.extensionVersion)
+    const sel = sanitizeVersionToken(validation.selectorConfigVersion)
+    const summary = String(validation.summary || '').slice(0, 300)
+    db.prepare(
+      `UPDATE central_executor_presence
+       SET last_validation_status=?,last_validation_at=CURRENT_TIMESTAMP,
+           last_validation_selector_version=?,last_validation_summary=?,
+           extension_version=CASE WHEN ?!='' THEN ? ELSE extension_version END,
+           selector_config_version=CASE WHEN ?!='' THEN ? ELSE selector_config_version END,
+           updated_at=CURRENT_TIMESTAMP
+       WHERE organization_id=? AND account_id=?`,
+    ).run(validation.status, sel, summary, ext, ext, sel, sel, org, account)
   } catch {
     // Advisory telemetry only.
   }
@@ -216,13 +336,23 @@ export function readLiveExecutorPresence(
 ): LiveExecutorPresence | null {
   if (!hasPresenceTable(db)) return null
   try {
+    const withVersions = hasPresenceVersionColumns(db)
     const row = db
       .prepare(
-        `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
-         received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
-         local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
-         last_error lastError,observed_at observedAt
-         FROM central_executor_presence WHERE organization_id=? AND account_id=?`,
+        withVersions
+          ? `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
+             received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
+             local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
+             last_error lastError,extension_version extensionVersion,selector_config_version selectorConfigVersion,
+             last_validation_status lastValidationStatus,last_validation_at lastValidationAt,
+             last_validation_selector_version lastValidationSelectorVersion,last_validation_summary lastValidationSummary,
+             observed_at observedAt
+             FROM central_executor_presence WHERE organization_id=? AND account_id=?`
+          : `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
+             received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
+             local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
+             last_error lastError,observed_at observedAt
+             FROM central_executor_presence WHERE organization_id=? AND account_id=?`,
       )
       .get(org, account) as
       | {
@@ -237,6 +367,12 @@ export function readLiveExecutorPresence(
           facebookReady: number | null
           facebookReason: string
           lastError: string
+          extensionVersion?: string
+          selectorConfigVersion?: string
+          lastValidationStatus?: string
+          lastValidationAt?: string | null
+          lastValidationSelectorVersion?: string
+          lastValidationSummary?: string
           observedAt: number
         }
       | undefined
@@ -253,6 +389,85 @@ export function readLiveExecutorPresence(
       facebookReady: row.facebookReady === null ? null : Boolean(row.facebookReady),
       facebookReason: row.facebookReason || '',
       lastError: row.lastError || '',
+      extensionVersion: row.extensionVersion || '',
+      selectorConfigVersion: row.selectorConfigVersion || '',
+      lastValidationStatus: row.lastValidationStatus || '',
+      lastValidationAt: row.lastValidationAt || null,
+      lastValidationSelectorVersion: row.lastValidationSelectorVersion || '',
+      lastValidationSummary: row.lastValidationSummary || '',
+      observedAt: row.observedAt,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function readLastKnownExecutorPresence(
+  db: DatabaseSync,
+  org: number,
+  account: number,
+): LiveExecutorPresence | null {
+  if (!hasPresenceTable(db)) return null
+  try {
+    const withVersions = hasPresenceVersionColumns(db)
+    const row = db
+      .prepare(
+        withVersions
+          ? `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
+             received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
+             local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
+             last_error lastError,extension_version extensionVersion,selector_config_version selectorConfigVersion,
+             last_validation_status lastValidationStatus,last_validation_at lastValidationAt,
+             last_validation_selector_version lastValidationSelectorVersion,last_validation_summary lastValidationSummary,
+             observed_at observedAt
+             FROM central_executor_presence WHERE organization_id=? AND account_id=?`
+          : `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
+             received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
+             local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
+             last_error lastError,observed_at observedAt
+             FROM central_executor_presence WHERE organization_id=? AND account_id=?`,
+      )
+      .get(org, account) as
+      | {
+          instanceId: string
+          sessionId: string
+          userId: number | null
+          protocol: AutonomyProtocol
+          receivedRevision: number | null
+          appliedRevision: number | null
+          appliedRunning: number | null
+          localPause: PauseReason
+          facebookReady: number | null
+          facebookReason: string
+          lastError: string
+          extensionVersion?: string
+          selectorConfigVersion?: string
+          lastValidationStatus?: string
+          lastValidationAt?: string | null
+          lastValidationSelectorVersion?: string
+          lastValidationSummary?: string
+          observedAt: number
+        }
+      | undefined
+    if (!row) return null
+    return {
+      instanceId: row.instanceId,
+      sessionId: row.sessionId,
+      userId: row.userId,
+      protocol: row.protocol,
+      receivedRevision: row.receivedRevision,
+      appliedRevision: row.appliedRevision,
+      appliedRunning: row.appliedRunning === null ? null : Boolean(row.appliedRunning),
+      localPause: reasons.includes(row.localPause) ? row.localPause : 'legacy_unknown',
+      facebookReady: row.facebookReady === null ? null : Boolean(row.facebookReady),
+      facebookReason: row.facebookReason || '',
+      lastError: row.lastError || '',
+      extensionVersion: row.extensionVersion || '',
+      selectorConfigVersion: row.selectorConfigVersion || '',
+      lastValidationStatus: row.lastValidationStatus || '',
+      lastValidationAt: row.lastValidationAt || null,
+      lastValidationSelectorVersion: row.lastValidationSelectorVersion || '',
+      lastValidationSummary: row.lastValidationSummary || '',
       observedAt: row.observedAt,
     }
   } catch {

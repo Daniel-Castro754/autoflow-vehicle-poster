@@ -391,6 +391,52 @@ for (const legacy of [true, false]) {
   }
 }
 
+// Upgrade 43 -> 44: preserves all 43 prior checksums and adds selector recovery validation & execution tracking.
+{
+  const db = new DatabaseSync(':memory:')
+  try {
+    initializeBaseSchema(db)
+    applyMigrations(db)
+    db.exec(`
+      DROP TABLE IF EXISTS selector_recovery_validations;
+      DELETE FROM schema_migrations WHERE version>=44;
+      INSERT INTO organizations(id,name) VALUES(1,'Schema43');
+      INSERT INTO users(id,organization_id,name,email,password_hash)
+        VALUES(1,1,'Owner','schema43@example.local','fixture');
+      INSERT INTO social_accounts(id,organization_id,user_id,label,browser_profile,automation_paused,automation_pause_reason)
+        VALUES(1,1,1,'Pai','Profile 1',1,'Possível mudança no formulário do Facebook: Localização.');
+    `)
+    const prior = db
+      .prepare('SELECT version,checksum FROM schema_migrations ORDER BY version')
+      .all()
+    assert.equal(prior.length, 43)
+    applyMigrations(db)
+    applyMigrations(db)
+    assert.deepEqual(
+      db
+        .prepare(
+          'SELECT version,checksum FROM schema_migrations WHERE version<=43 ORDER BY version',
+        )
+        .all(),
+      prior,
+    )
+    assert.equal(
+      db.prepare('SELECT COUNT(*) n FROM schema_migrations').get().n,
+      EXPECTED_SCHEMA_VERSION,
+    )
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM selector_recovery_validations').get().n, 0)
+    const preserved = db
+      .prepare(
+        'SELECT automation_paused paused, automation_pause_reason reason FROM social_accounts WHERE id=1',
+      )
+      .get()
+    assert.equal(preserved.paused, 1)
+    assert.match(preserved.reason, /Possível mudança/)
+  } finally {
+    db.close()
+  }
+}
+
 const port = await pickFreePort()
 const base = `http://127.0.0.1:${port}/api`
 const dataDir = await mkdtemp(join(tmpdir(), 'autoflow-safety-test-'))
@@ -518,6 +564,7 @@ async function createReadyVehicle(token, overrides = {}) {
   return vehicle
 }
 
+let testDb
 try {
   await waitForServer()
   const adminToken = await login(adminEmail, adminPassword)
@@ -543,7 +590,7 @@ try {
       browserProfile: 'Brave Perfil Teste',
     }),
   })
-  const testDb = new DatabaseSync(join(dataDir, 'autoflow.db'))
+  testDb = new DatabaseSync(join(dataDir, 'autoflow.db'))
   const jobRow = (id) =>
     testDb
       .prepare(
@@ -1498,6 +1545,11 @@ try {
     ),
   )
 } finally {
+  try {
+    testDb?.close()
+  } catch {
+    /* ignore */
+  }
   if (!closed) {
     if (server.exitCode === null && server.signalCode === null && !spawnError) server.kill()
     await serverClosed
