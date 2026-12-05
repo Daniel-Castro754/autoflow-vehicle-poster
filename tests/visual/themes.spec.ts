@@ -38,7 +38,9 @@ test.describe('AutoFlow Multi-Theme System — 10 paletas oficiais, persistênci
     await navigateSidebar(page, 'Configurações')
 
     const appearanceCard = page.locator('#settings-appearance')
-    await appearanceCard.scrollIntoViewIfNeeded()
+    await appearanceCard.evaluate((el) =>
+      el.scrollIntoView({ block: 'start', behavior: 'instant' }),
+    )
     await expect(appearanceCard.locator('.theme-gallery')).toBeVisible()
     await expect(appearanceCard.locator('[data-theme-option]')).toHaveCount(10)
 
@@ -95,7 +97,9 @@ test.describe('AutoFlow Multi-Theme System — 10 paletas oficiais, persistênci
       await assertNoHorizontalOverflow(page)
 
       // 3. Screenshot controlado de regressão visual para cada um dos 10 temas
-      await appearanceCard.scrollIntoViewIfNeeded()
+      await appearanceCard.evaluate((el) =>
+        el.scrollIntoView({ block: 'start', behavior: 'instant' }),
+      )
       await expect(page).toHaveScreenshot(`theme-${theme.id}.png`, {
         mask: dynamicMasks(page),
       })

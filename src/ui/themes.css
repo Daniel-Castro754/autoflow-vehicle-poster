@@ -1536,14 +1536,17 @@
 }
 
 .theme-card__name {
-  font-size: 13px;
+  font-size: 12.5px;
+  line-height: 1.25;
   font-weight: 700;
+  white-space: nowrap;
   color: var(--af-text);
 }
 
 .theme-card__active {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 3px;
   padding: 1px 7px;
   border-radius: 999px;

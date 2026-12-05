@@ -431,6 +431,7 @@ test.describe('AutoFlow Design System 1.1 — Matriz integral 88 combinações (
     await page.keyboard.press('Control+k')
     const palette = page.locator('.af-cmd-dialog')
     await expect(palette).toBeVisible()
+    await expect(palette.locator('input')).toBeFocused()
     const palStyles = await palette.evaluate((el) => ({
       bg: getComputedStyle(el).backgroundColor,
       fg: getComputedStyle(el).color,
