@@ -69,3 +69,15 @@ Executar isoladamente:
 `npm run test:e2e -- extension-core-lab.spec.ts`
 
 O arquivo de medições contém valores nulos quando não disponíveis. Antes de utilizar o resumo comparativo, omitir essas métricas opcionais e gerar os pares baseline/candidate com oráculo independente. Não promover a instrumentação ao runtime da extensão sem uma revisão separada de privacidade, custo e segurança.
+
+## Contrato de evidências — terceira etapa
+
+O módulo tests/helpers/extension-evidence-contract.mjs é um protótipo puro para fixtures inventadas. Ele recebe expectativas independentes e um snapshot de teste, verifica vínculo com a fixture e revisão, e exige identidade observada, valor exato, controles conectados, visíveis, habilitados e estáveis. Estados desconhecidos, duplicidades, elementos ausentes ou extras e transições incompletas resultam em reprovação.
+
+O resultado só descreve a consistência de dados fornecidos ao laboratório. Não comprova a procedência das observações, não equivale a autorização e não pode liberar publicação. Nenhuma função do runtime da extensão importa esse módulo. A coleta real, vínculo de comando e documento, permissões e reconciliação continuam sujeitos às políticas existentes.
+
+Os testes incluem um cenário sintético de 20 controles, com uma variante de três observações ausentes, além de divergência de identidade, revisão obsoleta, valores incorretos, estados desconhecidos e duplicidades. Não há acesso a redes sociais nem a dados de produção.
+
+Executar: `npm run test:extension-evidence-contract`.
+
+A branch desta etapa parte do commit de formatação 27b9821 do PR #262 para evitar reintroduzir a falha conhecida. A integração depende da aprovação e integração do PR #262. Não é uma alteração operacional nem uma homologação do Extension Core.
