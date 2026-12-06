@@ -1356,13 +1356,29 @@ export function evaluateDraftValidationReport(
     groupOutcomes
       .filter((item) => {
         const outcome = asRecord(item)
-        return outcome?.status === 'confirmed'
+        if (
+          !outcome ||
+          outcome.status !== 'confirmed' ||
+          outcome.identityMatched !== true ||
+          outcome.availability !== 'selected'
+        )
+          return false
+        const expected = canonicalGroupTarget(outcome.expected)
+        if (!authorizedGroups.has(expected)) return false
+        if (expected.startsWith('id:')) {
+          const expectedId = String(outcome.expectedGroupId || '').trim().toLowerCase()
+          const observedId = String(outcome.observedGroupId || '').trim().toLowerCase()
+          return expectedId === expected.slice(3) && observedId === expectedId
+        }
+        const observedName = String(outcome.observedName || '').trim()
+        return Boolean(observedName) && canonicalGroupTarget(observedName) === expected
       })
       .map((item) => canonicalGroupTarget(asRecord(item)?.expected))
       .filter(Boolean),
   )
   const authorizedGroupsMatch =
     authorizedGroups.size > 0 &&
+    groupOutcomes.length === authorizedGroups.size &&
     selectedGroups.size === authorizedGroups.size &&
     [...authorizedGroups].every((target) => selectedGroups.has(target)) &&
     confirmedGroupOutcomes.size === authorizedGroups.size &&

@@ -4341,7 +4341,7 @@
       raw: value,
       name,
       normalizedName: normalize(name),
-      groupId: normalize(idMatch?.[1] || ''),
+      groupId: String(idMatch?.[1] || '').trim().toLowerCase(),
     }
   }
 
@@ -4423,12 +4423,15 @@
       if (!row) continue
       const link = row.querySelector('a[href*="/groups/"]')
       const href = String(link?.getAttribute?.('href') || '')
-      const observedGroupId = normalize(
-        href.match(/\/groups\/([^/?#]+)/i)?.[1] ||
-          row.getAttribute?.('data-group-id') ||
-          checkbox.getAttribute?.('data-group-id') ||
-          '',
-      )
+      const observedIds = [
+        href.match(/\/groups\/([^/?#]+)/i)?.[1],
+        row.getAttribute?.('data-group-id'),
+        checkbox.getAttribute?.('data-group-id'),
+      ]
+        .map((value) => String(value || '').trim().toLowerCase())
+        .filter(Boolean)
+      const distinctIds = [...new Set(observedIds)]
+      const observedGroupId = distinctIds[0] || ''
       const observedName = normalize(
         String(
           link?.innerText || link?.textContent || checkbox.getAttribute?.('aria-label') || '',
@@ -4438,6 +4441,11 @@
       const nameMatch = Boolean(
         !target.groupId && observedName && observedName === target.normalizedName,
       )
+      if (distinctIds.length > 1) {
+        if (idMatch || nameMatch || observedName === target.normalizedName)
+          sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
+        continue
+      }
       if (idMatch || nameMatch) matches.push({ checkbox, row, observedGroupId, observedName })
       else if (
         target.groupId &&
@@ -4448,11 +4456,11 @@
       )
         sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
     }
-    if (matches.length === 1) return matches[0]
-    if (matches.length > 1) return { ambiguous: true, candidates: matches }
     if (sameNameDifferentIdentity.length) {
       return { identityMismatch: true, candidates: sameNameDifferentIdentity }
     }
+    if (matches.length === 1) return matches[0]
+    if (matches.length > 1) return { ambiguous: true, candidates: matches }
     return null
   }
 
@@ -4653,7 +4661,7 @@
     const targets = []
     for (const configured of groups) {
       const target = groupTarget(configured)
-      const key = target.groupId || target.normalizedName || normalize(target.raw)
+      const key = normalize(target.groupId) || target.normalizedName || normalize(target.raw)
       if (!key || seen.has(key)) continue
       seen.add(key)
       targets.push(target)
@@ -4703,10 +4711,11 @@
           })
           continue
         }
-        if (checkboxState(match.checkbox)) {
+        if (checkboxState(match.checkbox) && !checkboxDisabled(match.checkbox)) {
           selected.push(target.raw)
           addOutcome(target, {
             observedGroupId: match.observedGroupId || '',
+            observedName: match.observedName || '',
             status: 'confirmed',
             identityMatched: true,
             availability: 'selected',
@@ -4741,11 +4750,13 @@
           finalMatch &&
           !finalMatch.ambiguous &&
           !finalMatch.identityMismatch &&
+          !checkboxDisabled(finalMatch.checkbox) &&
           checkboxState(finalMatch.checkbox)
         ) {
           selected.push(target.raw)
           addOutcome(target, {
             observedGroupId: finalMatch.observedGroupId || '',
+            observedName: finalMatch.observedName || '',
             status: 'confirmed',
             identityMatched: true,
             availability: 'selected',
@@ -4788,6 +4799,29 @@
         identityMatched: false,
         availability: 'not_visible_or_unavailable',
       })
+    }
+    // A previously selected checkbox is not proof of its final state.
+    // Inspect only current controls; do not select additional destinations or infer hidden state.
+    for (const target of targets) {
+      const index = selected.indexOf(target.raw)
+      if (index < 0) continue
+      const current = groupRow(target)
+      if (
+        current &&
+        !current.ambiguous &&
+        !current.identityMismatch &&
+        !checkboxDisabled(current.checkbox) &&
+        checkboxState(current.checkbox)
+      )
+        continue
+      selected.splice(index, 1)
+      missing.push(target.raw)
+      const outcome = outcomes.find((item) => item.expected === target.raw)
+      if (outcome) {
+        outcome.status = 'selection_unverified'
+        outcome.identityMatched = false
+        outcome.availability = 'final_state_unknown'
+      }
     }
     return {
       selected,
