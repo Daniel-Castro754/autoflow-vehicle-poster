@@ -4758,16 +4758,21 @@
             status: 'identity_ambiguous',
             identityMatched: false,
             availability: 'ambiguous',
+            permission: 'unknown',
+            failureReason: 'identity_ambiguous',
           })
           continue
         }
         if (match.identityMismatch) {
           missing.push(target.raw)
           addOutcome(target, {
+            observedName: match.candidates?.[0]?.observedName || '',
             observedGroupId: match.candidates?.[0]?.observedGroupId || '',
             status: 'identity_mismatch',
             identityMatched: false,
             availability: 'identity_conflict',
+            permission: 'unknown',
+            failureReason: 'identity_mismatch',
           })
           continue
         }
@@ -4779,6 +4784,8 @@
             status: 'confirmed',
             identityMatched: true,
             availability: 'selected',
+            permission: 'allowed',
+            failureReason: '',
           })
           continue
         }
@@ -4790,6 +4797,8 @@
             status: checkboxDisabled(match.checkbox) ? 'permission_denied' : 'limit_reached',
             identityMatched: true,
             availability: checkboxDisabled(match.checkbox) ? 'disabled' : 'limit',
+            permission: checkboxDisabled(match.checkbox) ? 'denied' : 'allowed',
+            failureReason: checkboxDisabled(match.checkbox) ? 'permission_denied' : 'limit_reached',
           })
           continue
         }
@@ -4820,6 +4829,8 @@
             status: 'confirmed',
             identityMatched: true,
             availability: 'selected',
+            permission: 'allowed',
+            failureReason: '',
           })
         } else {
           missing.push(target.raw)
@@ -4830,6 +4841,8 @@
               finalMatch && !finalMatch.ambiguous && !finalMatch.identityMismatch,
             ),
             availability: 'click_rejected',
+            permission: 'unknown',
+            failureReason: 'not_confirmed',
           })
         }
       }
@@ -4858,6 +4871,8 @@
         status: 'not_found',
         identityMatched: false,
         availability: 'not_visible_or_unavailable',
+        permission: 'unknown',
+        failureReason: 'not_found',
       })
     }
     // A previously selected checkbox is not proof of its final state.
@@ -6384,7 +6399,9 @@
             finalPhotoState?.acceptedPhotoCount === expectedImageCount,
           ),
           photoEvidence: normalizedPhotoEvidence,
-          nativeFormValid: flowIssues.length === 0 && finalFormInvalidCount === 0,
+          // Audience loading and group outcomes are reported independently and must not turn a
+          // valid vehicle form into an invalid native form.
+          nativeFormValid: fillQuality.nativeFormValid,
           formInvalidCount: finalFormInvalidCount,
           // Keep stage recognition strictly separate from group selection completeness so a
           // partial group failure never causes a false contradiction with `advanced: true`.

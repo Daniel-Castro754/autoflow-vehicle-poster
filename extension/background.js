@@ -2142,6 +2142,11 @@ async function consumeQueue() {
       const leaseRemainingSeconds = Number.isFinite(leaseExpiresAt)
         ? Math.max(0, Math.floor((leaseExpiresAt - Date.now()) / 1000))
         : 0
+      const leaseState = Number.isFinite(leaseExpiresAt)
+        ? leaseRemainingSeconds > 0
+          ? 'active'
+          : 'expired'
+        : 'unknown'
       const stageCode =
         {
           advance_dispatched: 2,
@@ -2161,7 +2166,7 @@ async function consumeQueue() {
         jobId: pendingJob.jobId,
         commandUid: pendingJob.commandUid || pendingJob.centralReservation?.commandUid || '',
         executionStage: pendingJob.executionStage || '',
-        leaseState: leaseRemainingSeconds > 0 ? 'active' : 'expired_or_unknown',
+        leaseState,
         leaseRemainingSeconds,
         pendingResultCount,
         stageCode,
@@ -2455,6 +2460,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       'activeCommandInit',
       'pendingPublishes',
       'pendingPublish',
+      'pendingResults',
     ])
     .then(
       async ({
@@ -2463,6 +2469,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
         activeCommandInit,
         pendingPublishes: stored,
         pendingPublish,
+        pendingResults,
       }) => {
         const wasTrackedMarketplace =
           pendingJob?.tabId === tabId ||
@@ -2472,7 +2479,36 @@ chrome.tabs.onRemoved.addListener((tabId) => {
             (entry) => entry.tabId === tabId,
           ) ||
           knownMarketplaceTabIds.delete(tabId)
-        if (pendingJob?.tabId === tabId) await clearPendingExecution(pendingJob)
+        if (pendingJob?.tabId === tabId) {
+          if (pendingJob.commandPurpose === 'draft_validation') {
+            const resultReceived = Object.values(pendingResults || {}).some(
+              (entry) => entry?.jobId === pendingJob.jobId,
+            )
+            const transitionPending = [
+              'advance_dispatched',
+              'audience_loading',
+              'audience_mounted',
+              'groups_validating',
+            ].includes(String(pendingJob.executionStage || ''))
+            await chrome.storage.local.set({
+              lastValidationTabClosure: {
+                jobId: pendingJob.jobId,
+                commandUid:
+                  pendingJob.commandUid || pendingJob.centralReservation?.commandUid || '',
+                reason: transitionPending
+                  ? 'tab_closed_with_transition_pending'
+                  : resultReceived
+                    ? 'tab_closed_result_pending_delivery'
+                    : 'tab_closed_before_result',
+                stage: pendingJob.executionStage || '',
+                resultReceived,
+                transitionPending,
+                closedAt: Date.now(),
+              },
+            })
+          }
+          await clearPendingExecution(pendingJob)
+        }
         if (pendingCommandStart?.tabId === tabId)
           await chrome.storage.local.remove('pendingCommandStart')
         if (activeCommandInit?.tabId === tabId)
@@ -3003,7 +3039,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               })
               return
             }
-            sendResponse({ ok: true })
+            const current = await chrome.storage.local.get('pendingJob')
+            if (
+              current.pendingJob?.jobId === pendingJob.jobId &&
+              current.pendingJob.leaseToken === pendingJob.leaseToken
+            ) {
+              await chrome.storage.local.set({
+                pendingJob: {
+                  ...current.pendingJob,
+                  ...(result.leaseExpiresAt ? { leaseExpiresAt: result.leaseExpiresAt } : {}),
+                  ...(result.executionStage ? { executionStage: result.executionStage } : {}),
+                  lastHeartbeatAt: Date.now(),
+                },
+              })
+            }
+            sendResponse({ ok: true, leaseExpiresAt: result.leaseExpiresAt || null })
           })
           .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }))
       },

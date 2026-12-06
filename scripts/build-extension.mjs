@@ -196,6 +196,29 @@ async function computeBuildMetadata(dir, buildCommit) {
   return { manifest, identity, fileHashes, declaredFiles }
 }
 
+function quoteBuildString(value) {
+  return `'${String(value)
+    .replaceAll('\\', '\\\\')
+    .replaceAll("'", "\\'")
+    .replaceAll('\r', '\\r')
+    .replaceAll('\n', '\\n')}'`
+}
+
+function renderBuildValue(value, indent = 0) {
+  if (typeof value === 'string') return quoteBuildString(value)
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const padding = ' '.repeat(indent)
+    const childPadding = ' '.repeat(indent + 2)
+    const lines = ['{']
+    for (const [key, child] of Object.entries(value))
+      lines.push(`${childPadding}${key}: ${renderBuildValue(child, indent + 2)},`)
+    lines.push(`${padding}}`)
+    return lines.join('\n')
+  }
+  return 'null'
+}
+
 function renderBuildInfoJs(identity, { includeCommit = true } = {}) {
   const payload = {
     extensionVersion: identity.extensionVersion,
@@ -209,7 +232,7 @@ function renderBuildInfoJs(identity, { includeCommit = true } = {}) {
   }
   return (
     '// Auto-generated deterministically by scripts/build-extension.mjs. Do not edit manually.\n' +
-    `globalThis.AUTOFLOW_EXTENSION_BUILD = Object.freeze(${JSON.stringify(payload, null, 2)})\n`
+    `globalThis.AUTOFLOW_EXTENSION_BUILD = Object.freeze(${renderBuildValue(payload)})\n`
   )
 }
 

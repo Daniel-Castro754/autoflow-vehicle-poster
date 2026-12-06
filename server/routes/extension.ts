@@ -1315,12 +1315,12 @@ export async function handleExtensionRoute(
       .prepare(
         `SELECT j.id,j.social_account_id accountId,j.started_at startedAt,
           j.execution_stage executionStage,j.execution_stage_updated_at executionStageUpdatedAt,
+          j.lease_expires_at leaseExpiresAt,j.last_heartbeat_at lastHeartbeatAt,
           COALESCE(s.stuck_timeout_minutes, 15) timeoutMinutes
          FROM publication_jobs j
          LEFT JOIN organization_settings s ON s.organization_id=j.organization_id
          WHERE j.id=? AND j.organization_id=? AND j.status='filling' AND j.lease_token=?
-           AND j.execution_tab_id=? AND j.execution_document=? AND j.execution_document_id=?
-           AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP`,
+           AND j.execution_tab_id=? AND j.execution_document=? AND j.execution_document_id=?`,
       )
       .get(jobId, auth.organizationId, leaseToken, tabId, document, documentId) as
       | {
@@ -1329,12 +1329,27 @@ export async function handleExtensionRoute(
           startedAt: string | null
           executionStage: string | null
           executionStageUpdatedAt: string | null
+          leaseExpiresAt: string | null
+          lastHeartbeatAt: string | null
           timeoutMinutes: number
         }
       | undefined
     if (!job || !allowedExtensionAccount(job.accountId, auth))
       return send(res, 409, {
         error: 'O bloqueio desta execução expirou ou pertence a outra instância.',
+        code: 'command_not_active',
+      })
+    const nowMs = Date.now()
+    const leaseExpiresMs = parseSqliteTimestamp(job.leaseExpiresAt)
+    if (leaseExpiresMs === null || leaseExpiresMs <= nowMs)
+      return send(res, 409, {
+        error: 'O bloqueio desta execução expirou antes do heartbeat.',
+        code: leaseExpiresMs === null ? 'lease_state_unknown' : 'lease_expired',
+        commandUid: typeof b.commandUid === 'string' ? b.commandUid.slice(0, 120) : '',
+        jobId,
+        executionStage: job.executionStage || '',
+        lastHeartbeatAt: job.lastHeartbeatAt || null,
+        leaseExpiresAt: job.leaseExpiresAt || null,
       })
     const stepGuard = centralExecutionStepGuard(
       db,
@@ -1359,13 +1374,17 @@ export async function handleExtensionRoute(
         centralBlock: stepGuard.reason,
       })
 
-    const nowMs = Date.now()
     const timeoutMinutes = Math.max(1, Number(job.timeoutMinutes) || 15)
     const startedMs = parseSqliteTimestamp(job.startedAt)
     if (startedMs !== null && nowMs - startedMs >= timeoutMinutes * 60 * 1000) {
       return send(res, 409, {
         error: 'Prazo máximo de execução atingido; renovação bloqueada para evitar travamento.',
         code: 'execution_deadline_exceeded',
+        jobId,
+        executionStage: job.executionStage || '',
+        startedAt: job.startedAt || null,
+        lastHeartbeatAt: job.lastHeartbeatAt || null,
+        timeoutMinutes,
       })
     }
     const effectiveStage = stage || job.executionStage || ''
@@ -1385,6 +1404,11 @@ export async function handleExtensionRoute(
         return send(res, 409, {
           error: `A etapa "${effectiveStage}" excedeu o tempo máximo sem progresso.`,
           code: 'stage_timeout_exceeded',
+          jobId,
+          executionStage: effectiveStage,
+          stageUpdatedAt: job.executionStageUpdatedAt || null,
+          lastHeartbeatAt: job.lastHeartbeatAt || null,
+          timeoutMinutes,
         })
       }
     }
@@ -1432,7 +1456,13 @@ export async function handleExtensionRoute(
       leaseToken,
       new Date(Date.now() + 120_000).toISOString(),
     )
-    return send(res, 200, { ok: true, leaseSeconds: 120 })
+    return send(res, 200, {
+      ok: true,
+      leaseSeconds: 120,
+      leaseExpiresAt: new Date(Date.now() + 120_000).toISOString(),
+      executionStage: effectiveStage,
+      commandUid: 'commandUid' in stepGuard ? stepGuard.commandUid : null,
+    })
   }
   const publishNotClicked = url.pathname.match(
     /^\/api\/extension\/jobs\/(\d+)\/publish-not-clicked$/,
@@ -2740,6 +2770,8 @@ export async function handleExtensionRoute(
           identityMatched: value.identityMatched === true,
           availability: String(value.availability || '').slice(0, 30),
           observedName: String(value.observedName || '').slice(0, 240),
+          permission: String(value.permission || '').slice(0, 20),
+          failureReason: String(value.failureReason || '').slice(0, 40),
           durationMs:
             typeof value.durationMs === 'number' && Number.isSafeInteger(value.durationMs)
               ? Math.max(0, Math.min(600000, value.durationMs))
