@@ -1,8 +1,17 @@
-if (typeof globalThis.importScripts === 'function' && !globalThis.AUTOFLOW_SELECTOR_CONFIG) {
-  try {
-    globalThis.importScripts('selector-config.js')
-  } catch {
-    // Fallback when executed outside a browser service worker context (e.g. unit tests).
+if (typeof globalThis.importScripts === 'function') {
+  if (!globalThis.AUTOFLOW_EXTENSION_BUILD) {
+    try {
+      globalThis.importScripts('build-info.js')
+    } catch {
+      // Fallback when build-info.js is absent in minimal unit test environments.
+    }
+  }
+  if (!globalThis.AUTOFLOW_SELECTOR_CONFIG) {
+    try {
+      globalThis.importScripts('selector-config.js')
+    } catch {
+      // Fallback when executed outside a browser service worker context (e.g. unit tests).
+    }
   }
 }
 
@@ -11,6 +20,9 @@ const API = `${API_ORIGIN}/api`
 const HEARTBEAT_ALARM = 'autoflow-heartbeat'
 const MAX_LOCAL_EXECUTION_MS = 15 * 60 * 1000
 const MAX_PENDING_COMMAND_START_MS = 3 * 60 * 1000
+const MANAGED_APPLICATION_TTL_MS = 5 * 60 * 1000
+const DISPATCH_FAILED_BACKOFF_MS = 2 * 60 * 1000
+const MAX_DISPATCH_FAILED_AUTO_RECOVERIES = 3
 let queueConsumerRunning = false
 let manualLaunchRunning = false
 let refreshInFlight = null
@@ -18,6 +30,8 @@ let recoveryInFlight = null
 let stagedPolicyReceipt = null
 let managedApplication = null
 let stagedPresenceSequence = 0
+const lastSentDiagnosticDigestByAccount = new Map()
+const knownMarketplaceTabIds = new Set()
 
 function loadedRuntimeVersions() {
   let extensionVersion = ''
@@ -28,10 +42,50 @@ function loadedRuntimeVersions() {
   } catch {
     // Manifest unavailable in isolated mock environments.
   }
-  const selectorConfigVersion = String(globalThis.AUTOFLOW_SELECTOR_CONFIG?.version || '')
+  const build = globalThis.AUTOFLOW_EXTENSION_BUILD || null
+  const selectorConfigVersion = String(
+    globalThis.AUTOFLOW_SELECTOR_CONFIG?.version || build?.selectorConfigVersion || '',
+  )
     .trim()
     .slice(0, 50)
-  return { extensionVersion, selectorConfigVersion }
+  const executionEngineVersion = String(build?.executionEngineVersion || '')
+    .trim()
+    .slice(0, 50)
+  const evidenceContractVersion = String(build?.evidenceContractVersion || '')
+    .trim()
+    .slice(0, 50)
+  const buildCommit = String(build?.buildCommit || '')
+    .trim()
+    .slice(0, 40)
+  const buildFingerprint = String(build?.buildFingerprint || '')
+    .trim()
+    .slice(0, 64)
+  const componentHashes =
+    build?.componentHashes && typeof build.componentHashes === 'object'
+      ? build.componentHashes
+      : undefined
+  return {
+    extensionVersion,
+    selectorConfigVersion,
+    executionEngineVersion,
+    evidenceContractVersion,
+    buildCommit,
+    buildFingerprint,
+    componentHashes,
+  }
+}
+
+function runtimeBuildPayload() {
+  const v = loadedRuntimeVersions()
+  return {
+    ...(v.extensionVersion ? { extensionVersion: v.extensionVersion } : {}),
+    ...(v.selectorConfigVersion ? { selectorConfigVersion: v.selectorConfigVersion } : {}),
+    ...(v.executionEngineVersion ? { executionEngineVersion: v.executionEngineVersion } : {}),
+    ...(v.evidenceContractVersion ? { evidenceContractVersion: v.evidenceContractVersion } : {}),
+    ...(v.buildCommit ? { buildCommit: v.buildCommit } : {}),
+    ...(v.buildFingerprint ? { buildFingerprint: v.buildFingerprint } : {}),
+    ...(v.componentHashes ? { componentHashes: v.componentHashes } : {}),
+  }
 }
 
 // Only the extension process uses the refresh secret; content scripts never receive it.
@@ -495,11 +549,23 @@ function classifiedLocalPause(state) {
 function stagedObservation(state) {
   if (typeof state.instanceId !== 'string' || !/^[a-zA-Z0-9_-]{1,120}$/.test(state.instanceId))
     return undefined
-  const receipt =
+  const activeApplication =
     managedApplication?.accountId === state.activeAccountId &&
     managedApplication?.instanceId === state.instanceId
       ? managedApplication
-      : stagedPolicyReceipt
+      : state.managedApplicationSnapshot?.accountId === state.activeAccountId &&
+          state.managedApplicationSnapshot?.instanceId === state.instanceId
+        ? state.managedApplicationSnapshot
+        : null
+  const receipt =
+    activeApplication ||
+    (stagedPolicyReceipt?.accountId === state.activeAccountId &&
+    stagedPolicyReceipt?.instanceId === state.instanceId
+      ? stagedPolicyReceipt
+      : state.stagedPolicyReceiptSnapshot?.accountId === state.activeAccountId &&
+          state.stagedPolicyReceiptSnapshot?.instanceId === state.instanceId
+        ? state.stagedPolicyReceiptSnapshot
+        : null)
   return {
     protocol: /^[a-zA-Z0-9_-]{12,100}$/.test(state.instanceId) ? 3 : 1,
     instanceId: state.instanceId,
@@ -512,7 +578,14 @@ function stagedObservation(state) {
 }
 function buildCentralSyncMetadata(state) {
   const autonomySync = stagedObservation(state)
-  const application = managedApplication
+  const application =
+    managedApplication?.accountId === state.activeAccountId &&
+    managedApplication?.instanceId === state.instanceId
+      ? managedApplication
+      : state.managedApplicationSnapshot?.accountId === state.activeAccountId &&
+          state.managedApplicationSnapshot?.instanceId === state.instanceId
+        ? state.managedApplicationSnapshot
+        : null
   const autonomyApplication =
     application &&
     application.accountId === state.activeAccountId &&
@@ -521,7 +594,7 @@ function buildCentralSyncMetadata(state) {
     application.running === Boolean(state.autoRun) &&
     (!application.running || classifiedLocalPause(state) === 'none') &&
     Date.now() >= application.checkedAt &&
-    Date.now() - application.checkedAt <= 60000
+    Date.now() - application.checkedAt <= MANAGED_APPLICATION_TTL_MS
       ? {
           instanceId: application.instanceId,
           revision: application.revision,
@@ -602,6 +675,8 @@ async function reportExtensionPresence(previousReport) {
     'centralManagedSeen',
     'releasedVoluntaryPause',
     'releasedEmergencyPause',
+    'stagedPolicyReceiptSnapshot',
+    'managedApplicationSnapshot',
   ])
   if (!state.activeAccountId || (!state.token && !state.refreshToken)) return
   // Compare only operational metadata, never credentials.
@@ -613,7 +688,11 @@ async function reportExtensionPresence(previousReport) {
     diagnosticHistory,
     facebookSession,
   } = buildCentralSyncMetadata(state)
-  const { extensionVersion, selectorConfigVersion } = loadedRuntimeVersions()
+  const buildFields = runtimeBuildPayload()
+  const diagDigest = `${diagnosticHistory.length}:${diagnosticHistory[diagnosticHistory.length - 1]?.at || ''}:${diagnosticHistory[diagnosticHistory.length - 1]?.code || ''}`
+  const shouldSendHistory =
+    diagnosticHistory.length > 0 &&
+    lastSentDiagnosticDigestByAccount.get(state.activeAccountId) !== diagDigest
   const reportKey = JSON.stringify([
     state.activeAccountId,
     Boolean(state.autoRun),
@@ -622,8 +701,9 @@ async function reportExtensionPresence(previousReport) {
     autonomyApplication,
     autonomyPause,
     facebookSession,
-    extensionVersion,
-    selectorConfigVersion,
+    buildFields.extensionVersion || '',
+    buildFields.selectorConfigVersion || '',
+    buildFields.buildFingerprint || '',
   ])
   if (reportKey === previousReport) return reportKey
   const sequence = ++stagedPresenceSequence
@@ -634,20 +714,30 @@ async function reportExtensionPresence(previousReport) {
       body: JSON.stringify({
         accountId: state.activeAccountId,
         autoRun: Boolean(state.autoRun),
-        ...(extensionVersion ? { extensionVersion } : {}),
-        ...(selectorConfigVersion ? { selectorConfigVersion } : {}),
+        ...buildFields,
         autonomySync,
         autonomyApplication,
         autonomyPause,
         facebookSession,
         diagnostic,
-        // Re-send the bounded local buffer on heartbeat; the server deduplicates.
-        diagnosticHistory,
+        // Send full local buffer only when diagnostics actually changed since last delivery.
+        ...(shouldSendHistory ? { diagnosticHistory } : {}),
       }),
     })
     if (response.ok) {
+      if (shouldSendHistory)
+        lastSentDiagnosticDigestByAccount.set(state.activeAccountId, diagDigest)
       const data = await response.json().catch(() => null)
-      const current = await chrome.storage.local.get(['activeAccountId', 'instanceId'])
+      const current = await chrome.storage.local.get([
+        'activeAccountId',
+        'instanceId',
+        'autoRun',
+        'autoRunManuallyPaused',
+        'localPauseReason',
+        'releasedVoluntaryPause',
+        'releasedEmergencyPause',
+        'authNeeded',
+      ])
       if (
         sequence === stagedPresenceSequence &&
         current.activeAccountId === state.activeAccountId &&
@@ -658,24 +748,58 @@ async function reportExtensionPresence(previousReport) {
           data.autonomyPolicy.profile?.accountId === state.activeAccountId
         ) {
           // Sticky installation-wide fence: a missing or downgraded response cannot restore legacy consumption.
-          await chrome.storage.local.set({
+          const serverPaused = Boolean(data.autonomyPolicy.profile.serverPaused)
+          const pausedOrStopped = Boolean(
+            serverPaused ||
+            !data.autonomyPolicy.enabled ||
+            !['supervised', 'full'].includes(data.autonomyPolicy.profile.desiredMode) ||
+            localPaused(current) ||
+            current.authNeeded,
+          )
+          const snapshot = {
+            accountId: state.activeAccountId,
+            revision: data.autonomyPolicy.revision,
+            enabled: Boolean(data.autonomyPolicy.enabled),
+            mode: data.autonomyPolicy.profile.desiredMode,
+            serverPaused,
+            updatedAt: Date.now(),
+          }
+          const receiptSnapshot = {
+            accountId: state.activeAccountId,
+            instanceId: state.instanceId,
+            revision: data.autonomyPolicy.revision,
+          }
+          const storagePatch = {
             centralManagedSeen: true,
-            centralPolicySnapshot: {
+            centralPolicySnapshot: snapshot,
+            stagedPolicyReceiptSnapshot: receiptSnapshot,
+          }
+          // When the profile is paused (locally or by the server) or disabled, confirm the
+          // non-running application immediately so server policySync leaves received_not_applied.
+          if (pausedOrStopped) {
+            const stoppedApp = {
               accountId: state.activeAccountId,
+              instanceId: state.instanceId,
               revision: data.autonomyPolicy.revision,
-              enabled: Boolean(data.autonomyPolicy.enabled),
-              mode: data.autonomyPolicy.profile.desiredMode,
-              updatedAt: Date.now(),
-            },
-          })
+              running: false,
+              checkedAt: Date.now(),
+            }
+            managedApplication = stoppedApp
+            storagePatch.autoRun = false
+            storagePatch.autoRunManaged = true
+            storagePatch.managedApplicationSnapshot = stoppedApp
+          }
+          await chrome.storage.local.set(storagePatch)
         }
         if (
           managedApplication &&
           (!isKnownPolicy(data?.autonomyPolicy, state.activeAccountId) ||
             data.autonomyPolicy.enforcement !== 'managed_guard' ||
             data.autonomyPolicy.revision !== managedApplication.revision)
-        )
+        ) {
           managedApplication = null
+          await chrome.storage.local.remove('managedApplicationSnapshot').catch(() => {})
+        }
         stagedPolicyReceipt = isKnownPolicy(data?.autonomyPolicy, state.activeAccountId)
           ? {
               accountId: state.activeAccountId,
@@ -710,7 +834,10 @@ function scheduleConsumer(nextAt) {
 // create a permanent local pause. The next alarm must obtain fresh policy.
 async function markManagedUnavailable(original) {
   managedApplication = null
-  if (!original) return false
+  if (!original) {
+    await chrome.storage.local.remove('managedApplicationSnapshot').catch(() => {})
+    return false
+  }
   try {
     const current = await chrome.storage.local.get([
       'activeAccountId',
@@ -721,9 +848,15 @@ async function markManagedUnavailable(original) {
       !current.centralManagedSeen ||
       current.activeAccountId !== original.activeAccountId ||
       current.instanceId !== original.instanceId
-    )
+    ) {
+      await chrome.storage.local.remove('managedApplicationSnapshot').catch(() => {})
       return false
-    await chrome.storage.local.set({ autoRun: false, autoRunManaged: true })
+    }
+    await chrome.storage.local.set({
+      autoRun: false,
+      autoRunManaged: true,
+      managedApplicationSnapshot: null,
+    })
     return true
   } catch {
     return Boolean(original.centralManagedSeen)
@@ -820,7 +953,7 @@ async function acknowledgeCentralCommand(
   reason = '',
   policyRevision = undefined,
 ) {
-  const { selectorConfigVersion } = loadedRuntimeVersions()
+  const buildFields = runtimeBuildPayload()
   return authorizedFetch(`${API}/extension/commands/${encodeURIComponent(commandUid)}/ack`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -829,7 +962,7 @@ async function acknowledgeCentralCommand(
       instanceId,
       status,
       ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),
-      ...(selectorConfigVersion ? { selectorConfigVersion } : {}),
+      ...buildFields,
       ...(reason ? { reason } : {}),
     }),
   })
@@ -837,7 +970,8 @@ async function acknowledgeCentralCommand(
 async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {}) {
   const accountId = Number(state.activeAccountId) || 0
   const purpose = cmd.commandPurpose === 'draft_validation' ? 'draft_validation' : 'publish'
-  const { selectorConfigVersion } = loadedRuntimeVersions()
+  const buildFields = runtimeBuildPayload()
+  knownMarketplaceTabIds.add(tabId)
   const checkpoint = {
     commandUid: cmd.commandUid,
     accountId,
@@ -870,7 +1004,7 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
           document: '/marketplace/create/vehicle',
           reservationToken: cmd.reservationToken,
           policyRevision: cmd.policyRevision,
-          ...(selectorConfigVersion ? { selectorConfigVersion } : {}),
+          ...buildFields,
         }),
       },
     )
@@ -955,6 +1089,7 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
     }
 
     await sendManualFill(tabId, pendingTask)
+    await chrome.storage.local.remove('dispatchFailedRecoveryCount').catch(() => {})
     await recordConsumerDecision(accountId, 'dispatch_confirmed', { jobId: cmd.jobId })
     return true
   } catch (error) {
@@ -963,7 +1098,12 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
       await chrome.storage.local.set({
         autoRun: false,
         autoRunManuallyPaused: true,
-        localPauseReason: { accountId, code: 'dispatch_failed' },
+        localPauseReason: {
+          accountId,
+          code: 'dispatch_failed',
+          at: Date.now(),
+          jobId: cmd.jobId,
+        },
         lastManualLaunchError: {
           jobId: cmd.jobId,
           message: error instanceof Error ? error.message : String(error),
@@ -1031,7 +1171,13 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
     Object.keys(state.pendingPublishes || {}).length > 0,
   )
   const openMarketplaceTabIds = await listOpenMarketplaceTabIds()
-  const { extensionVersion, selectorConfigVersion } = loadedRuntimeVersions()
+  if (Array.isArray(openMarketplaceTabIds)) {
+    for (const id of openMarketplaceTabIds) knownMarketplaceTabIds.add(id)
+  }
+  const buildFields = runtimeBuildPayload()
+  const diagDigest = `${diagnosticHistory.length}:${diagnosticHistory[diagnosticHistory.length - 1]?.at || ''}:${diagnosticHistory[diagnosticHistory.length - 1]?.code || ''}`
+  const shouldSendHistory =
+    diagnosticHistory.length > 0 && lastSentDiagnosticDigestByAccount.get(accountId) !== diagDigest
   const pollResponse = await authorizedFetch(`${API}/extension/commands/poll`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1042,8 +1188,7 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
       receivedRevision: autonomySync?.receivedRevision ?? null,
       localPause: classifiedLocalPause(state),
       autoRun: Boolean(state.autoRun),
-      ...(extensionVersion ? { extensionVersion } : {}),
-      ...(selectorConfigVersion ? { selectorConfigVersion } : {}),
+      ...buildFields,
       facebookSession,
       hasPendingWork,
       hasUnresolvedResults,
@@ -1052,9 +1197,12 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
       autonomyApplication,
       autonomyPause,
       diagnostic,
-      diagnosticHistory,
+      ...(shouldSendHistory ? { diagnosticHistory } : {}),
     }),
   })
+  if (pollResponse.ok && shouldSendHistory) {
+    lastSentDiagnosticDigestByAccount.set(accountId, diagDigest)
+  }
   if (pollResponse.status === 401) {
     const { authNeeded } = await chrome.storage.local.get('authNeeded')
     if (authNeeded)
@@ -1087,23 +1235,27 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
     return
   }
   const policy = poll.centralPolicy
+  const serverPaused = Boolean(policy.profile.serverPaused)
+  const receiptSnapshot = {
+    accountId,
+    instanceId: state.instanceId,
+    revision: policy.revision,
+  }
   await chrome.storage.local.set({
     centralManagedSeen: true,
+    stagedPolicyReceiptSnapshot: receiptSnapshot,
     centralPolicySnapshot: {
       accountId,
       revision: policy.revision,
       enabled: Boolean(policy.enabled),
       mode: policy.profile.desiredMode,
+      serverPaused,
       decision: String(poll.decision || ''),
       reason: String(poll.reason || ''),
       updatedAt: Date.now(),
     },
   })
-  stagedPolicyReceipt = {
-    accountId,
-    instanceId: state.instanceId,
-    revision: policy.revision,
-  }
+  stagedPolicyReceipt = receiptSnapshot
   await acceptVoluntaryRelease(poll.autonomyRelease, policy, state, autonomyPause)
 
   const current = await chrome.storage.local.get([
@@ -1135,12 +1287,12 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
   const automaticRunning = Boolean(
     policy.enabled &&
     ['supervised', 'full'].includes(policy.profile.desiredMode) &&
+    !serverPaused &&
     !localPaused(current) &&
     !current.authNeeded &&
     (current.token || current.refreshToken) &&
     !currentUnresolved,
   )
-  await chrome.storage.local.set({ autoRun: automaticRunning, autoRunManaged: true })
   managedApplication = {
     accountId: current.activeAccountId,
     instanceId: current.instanceId,
@@ -1148,9 +1300,18 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
     running: automaticRunning,
     checkedAt: Date.now(),
   }
+  await chrome.storage.local.set({
+    autoRun: automaticRunning,
+    autoRunManaged: true,
+    managedApplicationSnapshot: managedApplication,
+  })
 
-  if (poll.nextScheduledAt) scheduleConsumer(poll.nextScheduledAt)
-  if (poll.nextAllowedAt) scheduleConsumer(poll.nextAllowedAt)
+  const nextWakeups = [poll.nextScheduledAt, poll.nextAllowedAt]
+    .map((ts) => Date.parse(String(ts || '')))
+    .filter((ms) => Number.isFinite(ms))
+  if (nextWakeups.length) {
+    scheduleConsumer(new Date(Math.min(...nextWakeups)).toISOString())
+  }
 
   // Cold-restart recovery after lost /start response when even pendingCommandStart
   // was not persisted: server identifies the already-started open tab and requests
@@ -1173,18 +1334,24 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
   }
 
   // Two-step policy revision confirmation: once the executor receives and applies a
-  // new policy revision, perform one immediate confirmation poll.
+  // new policy revision (running OR legitimately paused/disabled), perform one immediate
+  // confirmation poll so server policySync leaves received_not_applied immediately.
   if (
     poll.decision === 'awaiting_policy_confirmation' &&
     !retriedAfterPolicySync &&
-    policy.enabled &&
-    ['manual', 'supervised', 'full'].includes(policy.profile.desiredMode) &&
-    !localPaused(current) &&
     !current.authNeeded &&
     (current.token || current.refreshToken) &&
     !currentUnresolved
   ) {
-    await consumeManagedCommand({ ...state, ...current, autoRun: automaticRunning }, true)
+    await consumeManagedCommand(
+      {
+        ...state,
+        ...current,
+        autoRun: automaticRunning,
+        managedApplicationSnapshot: managedApplication,
+      },
+      true,
+    )
     return
   }
 
@@ -1458,10 +1625,44 @@ async function consumeQueue() {
       'pendingPublishes',
       'pendingPublish',
       'pendingResults',
+      'stagedPolicyReceiptSnapshot',
+      'managedApplicationSnapshot',
+      'dispatchFailedRecoveryCount',
     ])
     consumerScope = state
     accountId = Number(state.activeAccountId) || 0
     if (!accountId) return
+    // Controlled technical auto-recovery for transient dispatch_failed ONLY after backoff
+    // expires, when no pending work/publish/result remains and recovery attempts are bounded.
+    // Manual operator_pause, emergency_pause and legacy pauses without timestamp are NEVER cleared.
+    if (
+      state.centralManagedSeen &&
+      state.localPauseReason?.accountId === accountId &&
+      state.localPauseReason?.code === 'dispatch_failed' &&
+      Number.isFinite(state.localPauseReason.at) &&
+      Date.now() - state.localPauseReason.at >= DISPATCH_FAILED_BACKOFF_MS
+    ) {
+      const hasOpenWork = Boolean(
+        state.pendingJob ||
+        state.pendingCommandStart ||
+        state.pendingPublish ||
+        Object.keys(state.pendingPublishes || {}).length > 0 ||
+        Object.values(state.pendingResults || {}).some((entry) => !entry.resolvedAt),
+      )
+      const count = Number(state.dispatchFailedRecoveryCount) || 0
+      if (!hasOpenWork && count < MAX_DISPATCH_FAILED_AUTO_RECOVERIES) {
+        await chrome.storage.local.set({
+          autoRunManuallyPaused: false,
+          localPauseReason: null,
+          dispatchFailedRecoveryCount: count + 1,
+        })
+        state.autoRunManuallyPaused = false
+        state.localPauseReason = null
+        await recordConsumerDecision(accountId, 'dispatch_failed_auto_recovered', {
+          jobId: Number(state.localPauseReason?.jobId) || undefined,
+        })
+      }
+    }
     if ((!state.autoRun && !state.centralManagedSeen) || localPaused(state) || state.authNeeded) {
       await recordConsumerDecision(accountId, 'consumer_paused')
       return
@@ -1756,7 +1957,7 @@ async function validatePendingTab() {
   if (
     !tab ||
     tab.discarded ||
-    !/^https:\/\/(?:www\.)?facebook\.com\/marketplace\/(?:create\/vehicle|item\/)/.test(
+    !/^https:\/\/(?:www\.)?facebook\.com\/marketplace\/(?:create\/vehicle|item\/|you\/selling|you\/dashboard)/.test(
       String(tab.url || ''),
     )
   ) {
@@ -1777,11 +1978,20 @@ async function validatePendingTab() {
 }
 chrome.tabs.onRemoved.addListener((tabId) => {
   void chrome.storage.local
-    .get(['pendingJob', 'pendingCommandStart'])
-    .then(async ({ pendingJob, pendingCommandStart }) => {
+    .get(['pendingJob', 'pendingCommandStart', 'pendingPublishes', 'pendingPublish'])
+    .then(async ({ pendingJob, pendingCommandStart, pendingPublishes: stored, pendingPublish }) => {
+      const wasTrackedMarketplace =
+        pendingJob?.tabId === tabId ||
+        pendingCommandStart?.tabId === tabId ||
+        Object.values(pendingPublishes({ pendingPublishes: stored, pendingPublish })).some(
+          (entry) => entry.tabId === tabId,
+        ) ||
+        knownMarketplaceTabIds.delete(tabId)
       if (pendingJob?.tabId === tabId) await clearPendingExecution(pendingJob)
       if (pendingCommandStart?.tabId === tabId)
         await chrome.storage.local.remove('pendingCommandStart')
+      // Avoid redundant /commands/poll traffic when unrelated browser tabs close.
+      if (!wasTrackedMarketplace) return
       // Publication evidence and the result outbox survive tab closure.
       await consumeQueue()
     })
@@ -1795,15 +2005,13 @@ async function recoverConsumer() {
   recoveryInFlight = (async () => {
     const { activeAccountId } = await chrome.storage.local.get('activeAccountId')
     try {
-      managedApplication = null
       await validatePendingTab()
       await flushPendingResults()
       await synchronizeConflictResolutions()
       await synchronizeAutonomousConsumption()
       const previousReport = await reportExtensionPresence()
       await consumeQueue()
-      // Keep the pre-check heartbeat for routing, then publish a changed decision
-      // in the same recovery pass instead of waiting for the next alarm.
+      // Only send a post-check presence update when state actually changed during consumeQueue.
       await reportExtensionPresence(previousReport)
     } catch (error) {
       // A failed recovery pre-check is not permission to dispatch. Report
@@ -1862,12 +2070,19 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 })
 function reconcilePublishedTab(resultUrl, pending, token) {
   if (!pending) return
+  const buildFields = runtimeBuildPayload()
   const payload = {
+    ...buildFields,
     ...pending.report,
     leaseToken: pending.leaseToken,
     tabId: pending.tabId,
     document: pending.document,
     documentId: pending.documentId,
+    ...(pending.commandUid ? { commandUid: pending.commandUid } : {}),
+    ...(pending.instanceId ? { instanceId: pending.instanceId } : {}),
+    ...(Number.isSafeInteger(pending.policyRevision)
+      ? { policyRevision: pending.policyRevision }
+      : {}),
     published: true,
     publishAttempted: true,
     resultUrl,
@@ -2565,9 +2780,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message.type !== 'AUTOFLOW_FILL_RESULT' && message.type !== 'AUTOFLOW_FILL_ERROR') return
   chrome.storage.local.get(
-    ['token', 'pendingJob', 'instanceId'],
-    ({ token, pendingJob, instanceId }) => {
-      if (!token) {
+    ['token', 'refreshToken', 'pendingJob', 'instanceId'],
+    async ({ token, refreshToken, pendingJob, instanceId }) => {
+      let activeToken = token
+      if (!activeToken && refreshToken) {
+        activeToken = await refreshSession()
+      }
+      if (!activeToken) {
         sendResponse({ ok: false, error: 'Sessão da extensão expirada.' })
         return
       }
@@ -2606,7 +2825,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const policyRevision = Number.isSafeInteger(pendingJob.policyRevision)
         ? pendingJob.policyRevision
         : pendingJob.centralReservation?.revision
-      const { selectorConfigVersion } = loadedRuntimeVersions()
+      const runtime = loadedRuntimeVersions()
       const payload = {
         ...report,
         leaseToken: pendingJob.leaseToken,
@@ -2618,13 +2837,31 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),
         ...(message.type === 'AUTOFLOW_FILL_ERROR' &&
         !report?.selectorConfigVersion &&
-        selectorConfigVersion
-          ? { selectorConfigVersion }
+        runtime.selectorConfigVersion
+          ? { selectorConfigVersion: runtime.selectorConfigVersion }
           : {}),
-        ...(selectorConfigVersion ? { workerSelectorConfigVersion: selectorConfigVersion } : {}),
+        ...(runtime.selectorConfigVersion
+          ? { workerSelectorConfigVersion: runtime.selectorConfigVersion }
+          : {}),
+        ...(runtime.executionEngineVersion && !report?.executionEngineVersion
+          ? { executionEngineVersion: runtime.executionEngineVersion }
+          : {}),
+        ...(runtime.evidenceContractVersion && !report?.evidenceContractVersion
+          ? { evidenceContractVersion: runtime.evidenceContractVersion }
+          : {}),
+        ...(runtime.buildFingerprint ? { workerBuildFingerprint: runtime.buildFingerprint } : {}),
+        ...(runtime.buildFingerprint && !report?.buildFingerprint
+          ? { buildFingerprint: runtime.buildFingerprint }
+          : {}),
+        ...(runtime.buildCommit && !report?.buildCommit
+          ? { buildCommit: runtime.buildCommit }
+          : {}),
+        ...(runtime.componentHashes && !report?.componentHashes
+          ? { componentHashes: runtime.componentHashes }
+          : {}),
         extensionVersion: chrome.runtime.getManifest().version,
       }
-      queueFillResult(message.jobId, token, payload)
+      queueFillResult(message.jobId, activeToken, payload)
         .then((data) => sendResponse({ ok: true, data }))
         .catch((error) => sendResponse({ ok: false, error: error.message }))
     },
