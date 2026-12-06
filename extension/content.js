@@ -3868,6 +3868,25 @@
   }
 
   function marketplaceSessionStatus() {
+    const activeBuild =
+      typeof buildInfo !== 'undefined' ? buildInfo : globalThis.AUTOFLOW_EXTENSION_BUILD || null
+    const activeSelectorCfg =
+      typeof selectorConfig !== 'undefined'
+        ? selectorConfig
+        : globalThis.AUTOFLOW_SELECTOR_CONFIG || null
+    const buildMeta = {
+      buildFingerprint: String(activeBuild?.buildFingerprint || ''),
+      executionEngineVersion:
+        typeof EXECUTION_ENGINE_VERSION !== 'undefined'
+          ? EXECUTION_ENGINE_VERSION
+          : String(activeBuild?.executionEngineVersion || ''),
+      evidenceContractVersion:
+        typeof EVIDENCE_CONTRACT_VERSION !== 'undefined'
+          ? EVIDENCE_CONTRACT_VERSION
+          : String(activeBuild?.evidenceContractVersion || ''),
+      selectorConfigVersion: String(activeSelectorCfg?.version || ''),
+      documentState: typeof document !== 'undefined' ? String(document.readyState || '') : '',
+    }
     const page = normalize(document.body?.innerText || '')
     if (hasHumanChallenge())
       return {
@@ -3875,6 +3894,7 @@
         blocked: true,
         reason: 'Confirme a verificação de segurança do Facebook.',
         failureCode: 'facebook_checkpoint_required',
+        ...buildMeta,
       }
     if (
       document.querySelector('input[type="password"]') ||
@@ -3886,6 +3906,7 @@
         blocked: true,
         reason: 'Entre na sua conta do Facebook nesta aba.',
         failureCode: 'facebook_auth_required',
+        ...buildMeta,
       }
     let form = null
     if (typeof document.querySelectorAll === 'function') {
@@ -3924,11 +3945,12 @@
       )
     }
     return form
-      ? { ready: true }
+      ? { ready: true, ...buildMeta }
       : {
           ready: false,
           reason: 'O formulário de veículo ainda não está disponível.',
           failureCode: 'marketplace_form_timeout',
+          ...buildMeta,
         }
   }
 
