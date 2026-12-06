@@ -4341,7 +4341,9 @@
       raw: value,
       name,
       normalizedName: normalize(name),
-      groupId: String(idMatch?.[1] || '').trim().toLowerCase(),
+      groupId: String(idMatch?.[1] || '')
+        .trim()
+        .toLowerCase(),
     }
   }
 
@@ -4428,7 +4430,11 @@
         row.getAttribute?.('data-group-id'),
         checkbox.getAttribute?.('data-group-id'),
       ]
-        .map((value) => String(value || '').trim().toLowerCase())
+        .map((value) =>
+          String(value || '')
+            .trim()
+            .toLowerCase(),
+        )
         .filter(Boolean)
       const distinctIds = [...new Set(observedIds)]
       const observedGroupId = distinctIds[0] || ''
