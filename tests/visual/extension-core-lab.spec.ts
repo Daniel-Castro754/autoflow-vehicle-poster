@@ -107,19 +107,31 @@ test.describe('Extension Core: laboratório local de evidências', () => {
 
     const valid = await observe()
     expect(evaluateFixtureEvidence(contract, valid).passed).toBe(true)
-    await page.locator('main input').nth(19).evaluate((item) => item.remove())
-    await page.locator('main input').nth(18).evaluate((item) => item.remove())
-    await page.locator('main input').nth(17).evaluate((item) => item.remove())
+    await page
+      .locator('main input')
+      .nth(19)
+      .evaluate((item) => item.remove())
+    await page
+      .locator('main input')
+      .nth(18)
+      .evaluate((item) => item.remove())
+    await page
+      .locator('main input')
+      .nth(17)
+      .evaluate((item) => item.remove())
     const partial = await observe()
     expect(partial.controls).toHaveLength(17)
     expect(evaluateFixtureEvidence(contract, partial).reasons).toContain('missing_observation')
 
     await page.setContent(markup)
-    await page.locator('main input').first().evaluate((item) => {
-      const control = item as HTMLInputElement
-      control.checked = false
-      control.disabled = true
-    })
+    await page
+      .locator('main input')
+      .first()
+      .evaluate((item) => {
+        const control = item as HTMLInputElement
+        control.checked = false
+        control.disabled = true
+      })
     const changed = evaluateFixtureEvidence(contract, await observe())
     expect(changed.passed).toBe(false)
     expect(changed.reasons).toContain('value_mismatch')

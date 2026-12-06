@@ -777,14 +777,25 @@ export function CentralAutonomyPanel({
 
                   {(card.policyOutdated ||
                     card.selectorOutdated ||
+                    card.buildStatus === 'incompatible' ||
+                    card.isolatedJobsCount > 0 ||
                     profile.pauseRelease?.pending) && (
                     <div className="sa-control-actions">
                       {(card.policyOutdated || profile.pauseRelease?.pending) && (
                         <span className="sa-pill sa-pill--warning">{card.policyStatusLabel}</span>
                       )}
-                      {card.selectorOutdated && (
+                      {card.buildStatus === 'incompatible' ? (
+                        <span className="sa-pill sa-pill--danger">
+                          Build incompatível no navegador
+                        </span>
+                      ) : card.selectorOutdated ? (
                         <span className="sa-pill sa-pill--warning">
-                          Seletores desatualizados no navegador
+                          Build/seletores desatualizados no navegador
+                        </span>
+                      ) : null}
+                      {card.isolatedJobsCount > 0 && (
+                        <span className="sa-pill">
+                          {card.isolatedJobsCount} falha(s) pré-publicação isolada(s)
                         </span>
                       )}
                     </div>

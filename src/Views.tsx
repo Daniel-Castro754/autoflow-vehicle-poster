@@ -228,10 +228,17 @@ type GlobalStats = {
   publications: {
     total: number
     pending: number
+    pendingOnly?: number
+    filling?: number
+    awaitingConfirmation?: number
+    isolatedExhausted?: number
     completed: number
+    removed?: number
+    canceled?: number
     errors: number
     extensionAvailable: number
     scheduled: number
+    confirmedLedgerActive?: number
   }
 }
 type JobEvent = {
@@ -742,13 +749,20 @@ export function PublicationsView({
   const [vehicleOptions, setVehicleOptions] = useState<Vehicle[]>([])
   const [selectedVehicleId, setSelectedVehicleId] = useState('')
   const deferredVehicleSearch = useDeferredValue(vehicleSearch)
-  const [publicationStats, setPublicationStats] = useState({
+  const [publicationStats, setPublicationStats] = useState<GlobalStats['publications']>({
       total: 0,
       pending: 0,
+      pendingOnly: 0,
+      filling: 0,
+      awaitingConfirmation: 0,
+      isolatedExhausted: 0,
       completed: 0,
+      removed: 0,
+      canceled: 0,
       errors: 0,
       extensionAvailable: 0,
       scheduled: 0,
+      confirmedLedgerActive: 0,
     }),
     [refreshVersion, setRefreshVersion] = useState(0)
   const requestNonce = requestedTab?.nonce ?? 0
@@ -822,6 +836,9 @@ export function PublicationsView({
     }
   }, [api, load])
   useEffect(() => {
+    // Only fetch the paged queue table when the queue tab is visible to avoid
+    // redundant background requests on Acompanhamento / Campanhas tabs.
+    if (view !== 'queue') return
     let active = true
     const controller = new AbortController()
     const params = new URLSearchParams({
@@ -854,6 +871,7 @@ export function PublicationsView({
     }
   }, [
     api,
+    view,
     queuePage,
     deferredQueueSearch,
     queueStatus,
@@ -1182,8 +1200,11 @@ export function PublicationsView({
   const selectedErrorIds = filteredJobs
     .filter((job) => job.status === 'error' && selected.has(job.id))
     .map((job) => job.id)
-  const pending = Number(publicationStats.pending ?? 0),
+  const pending = Number(publicationStats.pendingOnly ?? publicationStats.pending ?? 0),
     completed = Number(publicationStats.completed ?? 0),
+    removedCount = Number(publicationStats.removed ?? 0),
+    awaitingConfirmationCount = Number(publicationStats.awaitingConfirmation ?? 0),
+    isolatedExhaustedCount = Number(publicationStats.isolatedExhausted ?? 0),
     errors = Number(publicationStats.errors ?? 0),
     scheduledCount = Number(publicationStats.scheduled ?? 0),
     extensionAvailable = Number(publicationStats.extensionAvailable ?? 0)
@@ -1324,9 +1345,13 @@ export function PublicationsView({
         />
         <KpiCard
           label="Em revisão"
-          value={reviewProfilesCount}
-          sub="aguardando confirmação"
-          tone={reviewProfilesCount > 0 ? 'warning' : 'neutral'}
+          value={awaitingConfirmationCount || reviewProfilesCount}
+          sub={
+            isolatedExhaustedCount > 0
+              ? `${isolatedExhaustedCount} isolada(s) pré-publicação`
+              : 'aguardando confirmação'
+          }
+          tone={(awaitingConfirmationCount || reviewProfilesCount) > 0 ? 'warning' : 'neutral'}
           icon={<Eye size={15} />}
           onClick={() => {
             setView('queue')
@@ -1338,7 +1363,7 @@ export function PublicationsView({
         <KpiCard
           label="Concluídas"
           value={completed}
-          sub="confirmadas"
+          sub={removedCount > 0 ? `confirmadas · ${removedCount} removida(s)` : 'confirmadas'}
           tone={completed > 0 ? 'ok' : 'neutral'}
           icon={<Check size={15} />}
           onClick={() => {
@@ -1424,7 +1449,8 @@ export function PublicationsView({
               setSelected(new Set())
             }}
           >
-            <Eye size={15} /> Em revisão <strong>{reviewProfilesCount}</strong>
+            <Eye size={15} /> Em revisão{' '}
+            <strong>{awaitingConfirmationCount || reviewProfilesCount}</strong>
           </button>
           <button
             type="button"
@@ -1992,9 +2018,19 @@ export function PublicationsView({
                                   Confirmar que não foi publicado
                                 </button>
                               ) : (
-                                <button onClick={() => update(j.id, 'pending')}>
+                                <button
+                                  disabled={(j.retryCount ?? 0) >= (j.maxRetries ?? 3)}
+                                  title={
+                                    (j.retryCount ?? 0) >= (j.maxRetries ?? 3)
+                                      ? `Limite de tentativas atingido (${j.retryCount}/${j.maxRetries ?? 3}); revise o diagnóstico ou cancele este trabalho.`
+                                      : undefined
+                                  }
+                                  onClick={() => update(j.id, 'pending')}
+                                >
                                   <RotateCcw />
-                                  Preencher novamente
+                                  {(j.retryCount ?? 0) >= (j.maxRetries ?? 3)
+                                    ? `Tentativas esgotadas (${j.retryCount}/${j.maxRetries ?? 3})`
+                                    : 'Preencher novamente'}
                                 </button>
                               )}
                             </>
@@ -2006,9 +2042,19 @@ export function PublicationsView({
                             </button>
                           )}
                           {j.status === 'error' && (
-                            <button onClick={() => update(j.id, 'pending')}>
+                            <button
+                              disabled={(j.retryCount ?? 0) >= (j.maxRetries ?? 3)}
+                              title={
+                                (j.retryCount ?? 0) >= (j.maxRetries ?? 3)
+                                  ? `Limite de tentativas atingido (${j.retryCount}/${j.maxRetries ?? 3}); revise o diagnóstico ou cancele este trabalho.`
+                                  : undefined
+                              }
+                              onClick={() => update(j.id, 'pending')}
+                            >
                               <RotateCcw />
-                              Tentar novamente
+                              {(j.retryCount ?? 0) >= (j.maxRetries ?? 3)
+                                ? `Tentativas esgotadas (${j.retryCount}/${j.maxRetries ?? 3})`
+                                : 'Tentar novamente'}
                             </button>
                           )}
                           {active && visible && !j.paused && (
@@ -2075,14 +2121,16 @@ export function PublicationsView({
           </div>
         </div>
       )}
-      <ListingExpiryPanel
-        api={api}
-        refreshVersion={refreshVersion}
-        onChanged={async () => {
-          await load()
-          await reload()
-        }}
-      />
+      {view !== 'campaigns' && (
+        <ListingExpiryPanel
+          api={api}
+          refreshVersion={refreshVersion}
+          onChanged={async () => {
+            await load(() => true, { bumpRefresh: false })
+            await reload()
+          }}
+        />
+      )}
       {open && (
         <div className="overlay" onMouseDown={() => setOpen(false)}>
           <aside className="drawer" onMouseDown={(e) => e.stopPropagation()}>
