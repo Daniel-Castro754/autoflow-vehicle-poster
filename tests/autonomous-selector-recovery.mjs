@@ -1000,7 +1000,7 @@ try {
   const outdatedCard = summarizeProfileCard(danielOutdatedProfile, reportWhileOutdated)
   assert.equal(outdatedCard.selectorOutdated, true)
   assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.1/)
-  assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.6/)
+  assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.7/)
   assert.match(outdatedCard.evidenceSummaryLabel || '', /Falha pré-publicação/)
 
   // 1b. Daniel reloads extension -> executor effectively reports 2026.12.7 -> dispatches draft_validation!
