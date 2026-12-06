@@ -4341,7 +4341,7 @@
       raw: value,
       name,
       normalizedName: normalize(name),
-      groupId: normalize(idMatch?.[1] || ''),
+      groupId: String(idMatch?.[1] || '').trim().toLowerCase(),
     }
   }
 
@@ -4413,55 +4413,55 @@
   }
 
   function groupRow(target) {
-    const candidates = groupCheckboxes()
-    let best = null,
-      bestScore = -Infinity
-    for (const checkbox of candidates) {
-      let node = checkbox
-      for (let depth = 0; node && depth < 9; depth++, node = node.parentElement) {
-        const text = normalize(
-          [node.innerText || node.textContent, checkbox.getAttribute?.('aria-label')]
-            .filter(Boolean)
-            .join(' '),
-        )
-        const linkIds = [...node.querySelectorAll('a[href*="/groups/"]')].map((link) => {
-          const href = String(link.getAttribute('href') || '')
-          const extracted = href.match(/\/groups\/([^/?#]+)/i)?.[1] || ''
-          return normalize(extracted)
-        })
-        const dataGroupId = normalize(
-          node.getAttribute?.('data-group-id') || checkbox.getAttribute?.('data-group-id') || '',
-        )
-        const idMatch = Boolean(
-          target.groupId && (linkIds.includes(target.groupId) || dataGroupId === target.groupId),
-        )
-        const singleCheckbox =
-          node.querySelectorAll('input[type="checkbox"],[role="checkbox"]').length === 1
-        const exactName = Boolean(target.normalizedName && text === target.normalizedName)
-        const prefixName = Boolean(
-          target.normalizedName && text.startsWith(target.normalizedName + ' '),
-        )
-        const containsName = Boolean(
-          target.normalizedName &&
-          target.normalizedName.length >= 4 &&
-          singleCheckbox &&
-          text.includes(target.normalizedName),
-        )
-        const nameMatch = exactName || prefixName || containsName
-        if (!idMatch && !nameMatch) continue
-        let score =
-          (idMatch ? 1200 : 0) +
-          (exactName ? 900 : prefixName ? 700 : containsName ? 500 : 0) -
-          depth * 25 -
-          Math.max(0, text.length - target.normalizedName.length) * 0.15
-        if (singleCheckbox) score += 120
-        if (score > bestScore) {
-          best = { checkbox, row: node }
-          bestScore = score
-        }
+    const matches = []
+    const sameNameDifferentIdentity = []
+    for (const checkbox of groupCheckboxes()) {
+      let row = checkbox
+      for (let depth = 0; row && depth < 9; depth++, row = row.parentElement) {
+        if (row.querySelectorAll('input[type="checkbox"],[role="checkbox"]').length === 1) break
       }
+      if (!row) continue
+      const link = row.querySelector('a[href*="/groups/"]')
+      const href = String(link?.getAttribute?.('href') || '')
+      const observedIds = [
+        href.match(/\/groups\/([^/?#]+)/i)?.[1],
+        row.getAttribute?.('data-group-id'),
+        checkbox.getAttribute?.('data-group-id'),
+      ]
+        .map((value) => String(value || '').trim().toLowerCase())
+        .filter(Boolean)
+      const distinctIds = [...new Set(observedIds)]
+      const observedGroupId = distinctIds[0] || ''
+      const observedName = normalize(
+        String(
+          link?.innerText || link?.textContent || checkbox.getAttribute?.('aria-label') || '',
+        ).trim(),
+      )
+      const idMatch = Boolean(target.groupId && observedGroupId === target.groupId)
+      const nameMatch = Boolean(
+        !target.groupId && observedName && observedName === target.normalizedName,
+      )
+      if (distinctIds.length > 1) {
+        if (idMatch || nameMatch || observedName === target.normalizedName)
+          sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
+        continue
+      }
+      if (idMatch || nameMatch) matches.push({ checkbox, row, observedGroupId, observedName })
+      else if (
+        target.groupId &&
+        observedName &&
+        observedName === target.normalizedName &&
+        observedGroupId &&
+        observedGroupId !== target.groupId
+      )
+        sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
     }
-    return best
+    if (sameNameDifferentIdentity.length) {
+      return { identityMismatch: true, candidates: sameNameDifferentIdentity }
+    }
+    if (matches.length === 1) return matches[0]
+    if (matches.length > 1) return { ambiguous: true, candidates: matches }
+    return null
   }
 
   function groupsScroller() {
@@ -4661,110 +4661,166 @@
     const targets = []
     for (const configured of groups) {
       const target = groupTarget(configured)
-      const key = target.groupId || target.normalizedName || normalize(target.raw)
+      const key = normalize(target.groupId) || target.normalizedName || normalize(target.raw)
       if (!key || seen.has(key)) continue
       seen.add(key)
       targets.push(target)
       if (targets.length >= MAX_MARKETPLACE_GROUPS) break
     }
-    for (const target of targets) {
-      let scroller = groupsScroller(),
-        match = null,
-        lastTop = -1
-      if (scroller) scroller.scrollTop = 0
-      for (let attempt = 0; attempt < 90 && !match; attempt++) {
-        match = groupRow(target)
-        if (match) break
-        scroller = groupsScroller()
-        if (!scroller) break
-        const before = scroller.scrollTop
-        scroller.scrollTop = Math.min(
-          scroller.scrollHeight,
-          scroller.scrollTop + Math.max(180, scroller.clientHeight * 0.58),
-        )
-        scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
-        await waitForDom(() => groupRow(target), 350)
-        try {
-          onObserve?.()
-        } catch {
-          /* complementary */
+    const unresolved = new Map(targets.map((target) => [target.raw, target]))
+    const groupStartedAt = new Map(targets.map((target) => [target.raw, Date.now()]))
+    let scroller = groupsScroller()
+    let scrollOperations = 0
+    let lastTop = -1
+    if (scroller) scroller.scrollTop = 0
+    const addOutcome = (target, outcome) => {
+      outcomes.push({
+        expected: target.raw,
+        expectedGroupId: target.groupId || '',
+        durationMs: Math.min(600000, Date.now() - (groupStartedAt.get(target.raw) || Date.now())),
+        scrollOperations,
+        ...outcome,
+      })
+    }
+    const inspectUnresolved = () =>
+      [...unresolved.values()].some((target) => {
+        const result = groupRow(target)
+        return Boolean(result)
+      })
+    for (let attempt = 0; attempt < 90 && unresolved.size > 0; attempt++) {
+      for (const target of [...unresolved.values()]) {
+        const match = groupRow(target)
+        if (!match) continue
+        unresolved.delete(target.raw)
+        if (match.ambiguous) {
+          missing.push(target.raw)
+          addOutcome(target, {
+            status: 'identity_ambiguous',
+            identityMatched: false,
+            availability: 'ambiguous',
+          })
+          continue
         }
-        if (scroller.scrollTop === before || scroller.scrollTop === lastTop) break
-        lastTop = scroller.scrollTop
-      }
-      if (!match) {
-        missing.push(target.raw)
-        outcomes.push({
-          expected: target.raw,
-          expectedGroupId: target.groupId || '',
-          status: 'not_found',
-          identityMatched: false,
-          availability: 'unknown',
-        })
-        continue
-      }
-      if (checkboxState(match.checkbox)) {
-        selected.push(target.raw)
-        outcomes.push({
-          expected: target.raw,
-          expectedGroupId: target.groupId || '',
-          observedGroupId: target.groupId || '',
-          status: 'confirmed',
-          identityMatched: true,
-          availability: 'selected',
-        })
-        continue
-      }
-      if (countSelectedGroups() >= MAX_MARKETPLACE_GROUPS || checkboxDisabled(match.checkbox)) {
-        limitReached = true
-        missing.push(target.raw)
-        outcomes.push({
-          expected: target.raw,
-          expectedGroupId: target.groupId || '',
-          observedGroupId: target.groupId || '',
-          status: checkboxDisabled(match.checkbox) ? 'permission_denied' : 'limit_reached',
-          identityMatched: true,
-          availability: checkboxDisabled(match.checkbox) ? 'disabled' : 'limit',
-        })
-        continue
-      }
-      match.row.scrollIntoView({ block: 'center', behavior: 'auto' })
-      await sleep(180)
-      for (let attempt = 0; attempt < 2 && !checkboxState(match.checkbox); attempt++) {
-        if (checkboxDisabled(match.checkbox)) {
+        if (match.identityMismatch) {
+          missing.push(target.raw)
+          addOutcome(target, {
+            observedGroupId: match.candidates?.[0]?.observedGroupId || '',
+            status: 'identity_mismatch',
+            identityMatched: false,
+            availability: 'identity_conflict',
+          })
+          continue
+        }
+        if (checkboxState(match.checkbox) && !checkboxDisabled(match.checkbox)) {
+          selected.push(target.raw)
+          addOutcome(target, {
+            observedGroupId: match.observedGroupId || '',
+            observedName: match.observedName || '',
+            status: 'confirmed',
+            identityMatched: true,
+            availability: 'selected',
+          })
+          continue
+        }
+        if (countSelectedGroups() >= MAX_MARKETPLACE_GROUPS || checkboxDisabled(match.checkbox)) {
           limitReached = true
-          break
+          missing.push(target.raw)
+          addOutcome(target, {
+            observedGroupId: match.observedGroupId || '',
+            status: checkboxDisabled(match.checkbox) ? 'permission_denied' : 'limit_reached',
+            identityMatched: true,
+            availability: checkboxDisabled(match.checkbox) ? 'disabled' : 'limit',
+          })
+          continue
         }
-        const clickTarget =
-          attempt === 1 &&
-          match.row !== match.checkbox &&
-          match.row.querySelectorAll('input[type="checkbox"],[role="checkbox"]').length === 1 &&
-          !match.row.querySelector('a[href]')
-            ? match.row
-            : match.checkbox
-        firePointerClick(clickTarget)
-        await waitForDom(() => checkboxState(match.checkbox), 1500)
+        match.row.scrollIntoView({ block: 'center', behavior: 'auto' })
+        await sleep(180)
+        firePointerClick(match.checkbox)
+        await waitForDom(() => {
+          const current = groupRow(target)
+          return (
+            current &&
+            !current.ambiguous &&
+            !current.identityMismatch &&
+            checkboxState(current.checkbox)
+          )
+        }, 1500)
+        const finalMatch = groupRow(target)
+        if (
+          finalMatch &&
+          !finalMatch.ambiguous &&
+          !finalMatch.identityMismatch &&
+          !checkboxDisabled(finalMatch.checkbox) &&
+          checkboxState(finalMatch.checkbox)
+        ) {
+          selected.push(target.raw)
+          addOutcome(target, {
+            observedGroupId: finalMatch.observedGroupId || '',
+            observedName: finalMatch.observedName || '',
+            status: 'confirmed',
+            identityMatched: true,
+            availability: 'selected',
+          })
+        } else {
+          missing.push(target.raw)
+          addOutcome(target, {
+            observedGroupId: finalMatch?.observedGroupId || '',
+            status: 'not_confirmed',
+            identityMatched: Boolean(
+              finalMatch && !finalMatch.ambiguous && !finalMatch.identityMismatch,
+            ),
+            availability: 'click_rejected',
+          })
+        }
       }
-      if (checkboxState(match.checkbox)) {
-        selected.push(target.raw)
-        outcomes.push({
-          expected: target.raw,
-          expectedGroupId: target.groupId || '',
-          observedGroupId: target.groupId || '',
-          status: 'confirmed',
-          identityMatched: true,
-          availability: 'selected',
-        })
-      } else {
-        missing.push(target.raw)
-        outcomes.push({
-          expected: target.raw,
-          expectedGroupId: target.groupId || '',
-          observedGroupId: target.groupId || '',
-          status: 'not_confirmed',
-          identityMatched: true,
-          availability: 'click_rejected',
-        })
+      if (unresolved.size === 0) break
+      scroller = groupsScroller()
+      if (!scroller) break
+      const before = scroller.scrollTop
+      scroller.scrollTop = Math.min(
+        scroller.scrollHeight,
+        scroller.scrollTop + Math.max(180, scroller.clientHeight * 0.58),
+      )
+      scrollOperations++
+      scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
+      await waitForDom(inspectUnresolved, 350)
+      try {
+        onObserve?.()
+      } catch {
+        /* complementary */
+      }
+      if (scroller.scrollTop === before || scroller.scrollTop === lastTop) break
+      lastTop = scroller.scrollTop
+    }
+    for (const target of unresolved.values()) {
+      missing.push(target.raw)
+      addOutcome(target, {
+        status: 'not_found',
+        identityMatched: false,
+        availability: 'not_visible_or_unavailable',
+      })
+    }
+    // A previously selected checkbox is not proof of its final state.
+    // Inspect only current controls; do not select additional destinations or infer hidden state.
+    for (const target of targets) {
+      const index = selected.indexOf(target.raw)
+      if (index < 0) continue
+      const current = groupRow(target)
+      if (
+        current &&
+        !current.ambiguous &&
+        !current.identityMismatch &&
+        !checkboxDisabled(current.checkbox) &&
+        checkboxState(current.checkbox)
+      )
+        continue
+      selected.splice(index, 1)
+      missing.push(target.raw)
+      const outcome = outcomes.find((item) => item.expected === target.raw)
+      if (outcome) {
+        outcome.status = 'selection_unverified'
+        outcome.identityMatched = false
+        outcome.availability = 'final_state_unknown'
       }
     }
     return {
@@ -6284,6 +6340,7 @@
         advanced,
         selectedGroups,
         missingGroups,
+        groupOutcomes,
         // Never mask unexpected publication signals in draft_validation: preserve true observed
         // values so the server fences and reconciles instead of hiding real external side effects.
         published,

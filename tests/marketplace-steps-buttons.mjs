@@ -1504,7 +1504,7 @@ function buildStage2Dom(
 
   // Stage 2: select authorized groups and simulate publication.
   const groupsRes = await h.api.selectConfiguredGroups([
-    'Grupo Veículos 1 | https://www.facebook.com/groups/grupo-1',
+    'Grupo Veículos 1 | https://www.facebook.com/groups/grupo-veiculos-1',
     'Grupo Veículos 2',
   ])
   assert.equal(groupsRes.selected.length, 2)
@@ -2089,6 +2089,11 @@ const sampleVehicleTask = (jobId) => ({
   assert.deepEqual([...report.missing], [])
   assert.equal(report.advanced, true)
   assert.equal(report.published, true)
+  assert.equal(report.groupOutcomes.length, 2, 'Normal execution must expose per-group outcomes')
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(report.groupOutcomes.map((outcome) => outcome.status))),
+    ['confirmed', 'confirmed'],
+  )
   assert.equal(env.controls.advanceBtn.clicks, 1)
   assert.equal(stage2.publishBtn.clicks, 1)
   assert.ok(

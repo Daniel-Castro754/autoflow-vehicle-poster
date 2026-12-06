@@ -2607,6 +2607,16 @@ export async function handleExtensionRoute(
               status: String(value.status || '').slice(0, 30),
               identityMatched: value.identityMatched === true,
               availability: String(value.availability || '').slice(0, 30),
+              observedName: String(value.observedName || '').slice(0, 240),
+              durationMs:
+                typeof value.durationMs === 'number' && Number.isSafeInteger(value.durationMs)
+                  ? Math.max(0, Math.min(600000, value.durationMs))
+                  : null,
+              scrollOperations:
+                typeof value.scrollOperations === 'number' &&
+                Number.isSafeInteger(value.scrollOperations)
+                  ? Math.max(0, Math.min(90, value.scrollOperations))
+                  : null,
             }
           })
         : [],
@@ -2740,11 +2750,9 @@ export async function handleExtensionRoute(
           if (Array.isArray(details?.authorizedGroupTargets))
             return details.authorizedGroupTargets.map(String).slice(0, 20)
         } catch {
-          /* fall back to the current server configuration below */
+          /* Missing command snapshot is not evidence of authorization. */
         }
-        return marketplaceGroups(auth.organizationId, true)
-          .slice(0, 20)
-          .map((group) => groupTarget(group))
+        return []
       })()
       const verdict = evaluateDraftValidationReport(
         {

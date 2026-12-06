@@ -91,7 +91,14 @@ function buildValidAutomobileDraftPayload({
       groupsExpected: VALIDATION_GROUPS.length,
       groupsConfirmed: VALIDATION_GROUPS.length,
       groupsUnavailable: [],
-      groupOutcomes: VALIDATION_GROUPS.map((expected) => ({ expected, status: 'confirmed' })),
+      groupOutcomes: VALIDATION_GROUPS.map((expected, index) => ({
+        expected,
+        expectedGroupId: `autoflow-validation-${index + 1}`,
+        observedGroupId: `autoflow-validation-${index + 1}`,
+        status: 'confirmed',
+        identityMatched: true,
+        availability: 'selected',
+      })),
       audienceStage: {
         state: 'audience_ready',
         stable: true,
@@ -184,6 +191,31 @@ assert.equal(isPublicationResultUrl(''), false)
 
 // Baseline valid 15/15 automobile draft report passes strictly.
 assert.equal(evalUnitDraft(buildValidAutomobileDraftPayload({ photoCount: 8 })).passed, true)
+
+// Draft validation requires independently observed, authorized group identities.
+{
+  const ctx = {
+    commandPurpose: 'draft_validation',
+    authorizedGroupTargets: VALIDATION_GROUPS,
+  }
+  const valid = buildValidAutomobileDraftPayload()
+  assert.equal(evalUnitDraft(valid, ctx).passed, true)
+  for (const invalid of [
+    { observedGroupId: 'different-group' },
+    { observedGroupId: '' },
+    { identityMatched: false },
+    { availability: 'disabled' },
+    { status: 'selection_unverified' },
+  ]) {
+    const report = buildValidAutomobileDraftPayload()
+    Object.assign(report.draftValidation.groupOutcomes[0], invalid)
+    assert.equal(evalUnitDraft(report, ctx).passed, false)
+  }
+  const duplicate = buildValidAutomobileDraftPayload()
+  duplicate.draftValidation.groupOutcomes.push(duplicate.draftValidation.groupOutcomes[0])
+  assert.equal(evalUnitDraft(duplicate, ctx).passed, false)
+  assert.equal(evalUnitDraft(valid, { ...ctx, authorizedGroupTargets: [] }).passed, false)
+}
 
 // H1: Truncated 1/1 field report MUST be rejected even when fieldsConfirmed >= fieldsTotal.
 {
