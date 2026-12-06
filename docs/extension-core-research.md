@@ -10,19 +10,17 @@ A extensão usa scripts clássicos locais e o build copia a pasta extension. O c
 
 ## Referências auditadas
 
-| Projeto                                                                       | Licença        | Dependências e arquitetura relevantes                   | Uso e risco                                                               |
-| ----------------------------------------------------------------------------- | -------------- | ------------------------------------------------------- | ------------------------------------------------------------------------- |
-| [DOM Accessibility API](https://github.com/eps1lon/dom-accessibility-api)     | MIT            | Algoritmo AccName em JS/TS; testes WPT                  | Laboratório de acessibilidade; não prova valor selecionado ou autorização |
-| [DOM Testing Library](https://github.com/testing-library/dom-testing-library) | MIT            | Consultas por papel/nome, utiliza API de acessibilidade | Testes; DOM simulado não reproduz toda a renderização                     |
-| [Playwright](https://github.com/microsoft/playwright)                         | Apache-2.0     | Runner e drivers de navegador                           | Já instalado; fixtures locais, não incluir no bundle MV3                  |
-| [OpenPicker](https://github.com/usertour/openpicker)                          | MIT            | Extensão, protocolo, SDK, Finder e WXT                  | Referência de inspeção manual; revisar permissões e mensagens             |
-| [Finder](https://github.com/antonmedv/finder)                                 | MIT            | Gerador CSS                                             | Diagnóstico; unicidade não prova estabilidade nem identidade              |
-| [SelectorGadget](https://github.com/cantino/selectorgadget)                   | MIT            | Inspetor CSS e bookmarklet                              | Referência histórica; não reutilizar código legado sem revisão            |
-| [Puppeteer Replay](https://github.com/puppeteer/replay)                       | Apache-2.0     | Parser e reprodução de gravações                        | Testes de páginas locais; redundância possível com Playwright             |
-| [Web Vitals](https://github.com/GoogleChrome/web-vitals)                      | Apache-2.0     | Métricas de experiência, PerformanceObserver            | Referência de observabilidade; não mede isoladamente custo da extensão    |
-| [Web Vitals Extension](https://github.com/GoogleChrome/web-vitals-extension)  | Apache-2.0     | Extensão de métricas                                    | Arquivada em 2025; não adotar como dependência                            |
-| [Playwright Injected](https://github.com/kolodny/playwright-injected)         | Não confirmada | Empacotamento de código injetado                        | Não incorporar; risco de licença e APIs internas                          |
-| [WXT](https://github.com/wxt-dev/wxt)                                         | MIT            | Entrypoints, build e manifesto gerado                   | Referência arquitetural; migração não justificada nesta fase              |
+- [DOM Accessibility API](https://github.com/eps1lon/dom-accessibility-api) — MIT. Algoritmo AccName em JS/TS; testes WPT. Laboratório de acessibilidade; não prova valor selecionado ou autorização.
+- [DOM Testing Library](https://github.com/testing-library/dom-testing-library) — MIT. Consultas por papel/nome, utiliza API de acessibilidade. Testes; DOM simulado não reproduz toda a renderização.
+- [Playwright](https://github.com/microsoft/playwright) — Apache-2.0. Runner e drivers de navegador. Já instalado; fixtures locais, não incluir no bundle MV3.
+- [OpenPicker](https://github.com/usertour/openpicker) — MIT. Extensão, protocolo, SDK, Finder e WXT. Referência de inspeção manual; revisar permissões e mensagens.
+- [Finder](https://github.com/antonmedv/finder) — MIT. Gerador CSS. Diagnóstico; unicidade não prova estabilidade nem identidade.
+- [SelectorGadget](https://github.com/cantino/selectorgadget) — MIT. Inspetor CSS e bookmarklet. Referência histórica; não reutilizar código legado sem revisão.
+- [Puppeteer Replay](https://github.com/puppeteer/replay) — Apache-2.0. Parser e reprodução de gravações. Testes de páginas locais; redundância possível com Playwright.
+- [Web Vitals](https://github.com/GoogleChrome/web-vitals) — Apache-2.0. Métricas de experiência, PerformanceObserver. Referência de observabilidade; não mede isoladamente custo da extensão.
+- [Web Vitals Extension](https://github.com/GoogleChrome/web-vitals-extension) — Apache-2.0. Extensão de métricas. Arquivada em 2025; não adotar como dependência.
+- [Playwright Injected](https://github.com/kolodny/playwright-injected) — Não confirmada. Empacotamento de código injetado. Não incorporar; risco de licença e APIs internas.
+- [WXT](https://github.com/wxt-dev/wxt) — MIT. Entrypoints, build e manifesto gerado. Referência arquitetural; migração não justificada nesta fase.
 
 Licenças verificadas nos metadados dos repositórios; não equivale a uma auditoria completa de dependências transitivas. MIT requer preservação do aviso de copyright e licença. Apache-2.0 exige licença, avisos aplicáveis, NOTICE quando existente e indicação de arquivos modificados. Nenhum código externo foi copiado.
 

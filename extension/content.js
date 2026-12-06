@@ -4432,29 +4432,30 @@
         .filter(Boolean)
       const distinctIds = [...new Set(observedIds)]
       const observedGroupId = distinctIds[0] || ''
-      const observedName = normalize(
-        String(
-          link?.innerText || link?.textContent || checkbox.getAttribute?.('aria-label') || '',
-        ).trim(),
-      )
+      const rawName =
+        link?.innerText || link?.textContent || checkbox.getAttribute?.('aria-label') || ''
+      const observedName = normalize(String(rawName).trim())
       const idMatch = Boolean(target.groupId && observedGroupId === target.groupId)
       const nameMatch = Boolean(
         !target.groupId && observedName && observedName === target.normalizedName,
       )
       if (distinctIds.length > 1) {
-        if (idMatch || nameMatch || observedName === target.normalizedName)
+        if (idMatch || nameMatch || observedName === target.normalizedName) {
           sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
+        }
         continue
       }
-      if (idMatch || nameMatch) matches.push({ checkbox, row, observedGroupId, observedName })
-      else if (
+      if (idMatch || nameMatch) {
+        matches.push({ checkbox, row, observedGroupId, observedName })
+      } else if (
         target.groupId &&
         observedName &&
         observedName === target.normalizedName &&
         observedGroupId &&
         observedGroupId !== target.groupId
-      )
+      ) {
         sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
+      }
     }
     if (sameNameDifferentIdentity.length) {
       return { identityMismatch: true, candidates: sameNameDifferentIdentity }
@@ -4812,8 +4813,9 @@
         !current.identityMismatch &&
         !checkboxDisabled(current.checkbox) &&
         checkboxState(current.checkbox)
-      )
+      ) {
         continue
+      }
       selected.splice(index, 1)
       missing.push(target.raw)
       const outcome = outcomes.find((item) => item.expected === target.raw)

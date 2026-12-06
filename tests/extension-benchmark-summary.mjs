@@ -31,7 +31,9 @@ assert.throws(() => compareBenchmarkSamples({ baseline, candidate: candidate.sli
 assert.throws(() =>
   compareBenchmarkSamples({ baseline, candidate: [...candidate.slice(1), candidate[1]] }),
 )
-const negative = candidate.map((row, index) => (index === 0 ? { ...row, durationMs: -1 } : row))
+const negative = candidate.map((row, index) => {
+  return index === 0 ? { ...row, durationMs: -1 } : row
+})
 assert.throws(() => compareBenchmarkSamples({ baseline, candidate: negative }))
 assert.throws(() =>
   compareBenchmarkSamples({ baseline: baseline.slice(1), candidate: candidate.slice(1) }),

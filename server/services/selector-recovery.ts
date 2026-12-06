@@ -1352,29 +1352,28 @@ export function evaluateDraftValidationReport(
       .filter(Boolean),
   )
   const groupOutcomes = Array.isArray(raw.groupOutcomes) ? raw.groupOutcomes : []
+  const confirmedOutcomes = groupOutcomes.filter((item) => {
+    const outcome = asRecord(item)
+    if (
+      !outcome ||
+      outcome.status !== 'confirmed' ||
+      outcome.identityMatched !== true ||
+      outcome.availability !== 'selected'
+    ) {
+      return false
+    }
+    const expected = canonicalGroupTarget(outcome.expected)
+    if (!authorizedGroups.has(expected)) return false
+    if (expected.startsWith('id:')) {
+      const expectedId = String(outcome.expectedGroupId || '').trim().toLowerCase()
+      const observedId = String(outcome.observedGroupId || '').trim().toLowerCase()
+      return expectedId === expected.slice(3) && observedId === expectedId
+    }
+    const observedName = String(outcome.observedName || '').trim()
+    return Boolean(observedName) && canonicalGroupTarget(observedName) === expected
+  })
   const confirmedGroupOutcomes = new Set(
-    groupOutcomes
-      .filter((item) => {
-        const outcome = asRecord(item)
-        if (
-          !outcome ||
-          outcome.status !== 'confirmed' ||
-          outcome.identityMatched !== true ||
-          outcome.availability !== 'selected'
-        )
-          return false
-        const expected = canonicalGroupTarget(outcome.expected)
-        if (!authorizedGroups.has(expected)) return false
-        if (expected.startsWith('id:')) {
-          const expectedId = String(outcome.expectedGroupId || '').trim().toLowerCase()
-          const observedId = String(outcome.observedGroupId || '').trim().toLowerCase()
-          return expectedId === expected.slice(3) && observedId === expectedId
-        }
-        const observedName = String(outcome.observedName || '').trim()
-        return Boolean(observedName) && canonicalGroupTarget(observedName) === expected
-      })
-      .map((item) => canonicalGroupTarget(asRecord(item)?.expected))
-      .filter(Boolean),
+    confirmedOutcomes.map((item) => canonicalGroupTarget(asRecord(item)?.expected)).filter(Boolean),
   )
   const authorizedGroupsMatch =
     authorizedGroups.size > 0 &&
