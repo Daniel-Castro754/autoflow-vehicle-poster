@@ -4690,26 +4690,34 @@
             status: 'identity_ambiguous',
             identityMatched: false,
             availability: 'ambiguous',
+            permission: 'unknown',
+            failureReason: 'identity_ambiguous',
           })
           continue
         }
         if (match.identityMismatch) {
           missing.push(target.raw)
           addOutcome(target, {
+            observedName: match.candidates?.[0]?.observedName || '',
             observedGroupId: match.candidates?.[0]?.observedGroupId || '',
             status: 'identity_mismatch',
             identityMatched: false,
             availability: 'identity_conflict',
+            permission: 'unknown',
+            failureReason: 'identity_mismatch',
           })
           continue
         }
         if (checkboxState(match.checkbox)) {
           selected.push(target.raw)
           addOutcome(target, {
+            observedName: match.observedName || '',
             observedGroupId: match.observedGroupId || '',
             status: 'confirmed',
             identityMatched: true,
             availability: 'selected',
+            permission: 'allowed',
+            failureReason: '',
           })
           continue
         }
@@ -4717,10 +4725,13 @@
           limitReached = true
           missing.push(target.raw)
           addOutcome(target, {
+            observedName: match.observedName || '',
             observedGroupId: match.observedGroupId || '',
             status: checkboxDisabled(match.checkbox) ? 'permission_denied' : 'limit_reached',
             identityMatched: true,
             availability: checkboxDisabled(match.checkbox) ? 'disabled' : 'limit',
+            permission: checkboxDisabled(match.checkbox) ? 'denied' : 'allowed',
+            failureReason: checkboxDisabled(match.checkbox) ? 'permission_denied' : 'limit_reached',
           })
           continue
         }
@@ -4745,20 +4756,26 @@
         ) {
           selected.push(target.raw)
           addOutcome(target, {
+            observedName: finalMatch.observedName || '',
             observedGroupId: finalMatch.observedGroupId || '',
             status: 'confirmed',
             identityMatched: true,
             availability: 'selected',
+            permission: 'allowed',
+            failureReason: '',
           })
         } else {
           missing.push(target.raw)
           addOutcome(target, {
+            observedName: finalMatch?.observedName || '',
             observedGroupId: finalMatch?.observedGroupId || '',
             status: 'not_confirmed',
             identityMatched: Boolean(
               finalMatch && !finalMatch.ambiguous && !finalMatch.identityMismatch,
             ),
             availability: 'click_rejected',
+            permission: 'unknown',
+            failureReason: 'not_confirmed',
           })
         }
       }
@@ -4787,6 +4804,8 @@
         status: 'not_found',
         identityMatched: false,
         availability: 'not_visible_or_unavailable',
+        permission: 'unknown',
+        failureReason: 'not_found',
       })
     }
     return {
@@ -6240,7 +6259,9 @@
             ),
             inputFound: Boolean(finalPhotoState?.inputFound),
           },
-          nativeFormValid: flowIssues.length === 0 && finalFormInvalidCount === 0,
+          // Audience loading and group outcomes are reported independently and must not turn a
+          // valid vehicle form into an invalid native form.
+          nativeFormValid: fillQuality.nativeFormValid,
           formInvalidCount: finalFormInvalidCount,
           groupsStageRecognized: Boolean(
             audienceEvidence?.stable === true &&

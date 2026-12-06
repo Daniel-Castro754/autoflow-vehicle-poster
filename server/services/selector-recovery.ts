@@ -341,6 +341,94 @@ function hasValidationTable(db: DatabaseSync): boolean {
   }
 }
 
+const VALIDATION_EVIDENCE_KEYS = [
+  'fields',
+  'missing',
+  'notFoundFields',
+  'fieldDiagnostics',
+  'fillQuality',
+  'fieldTimings',
+  'selectorHealth',
+  'diagnostics',
+  'draftValidation',
+  'groupOutcomes',
+  'selectedGroups',
+  'missingGroups',
+  'flowIssues',
+  'advanced',
+  'published',
+  'publishAttempted',
+  'layoutDriftSuspected',
+  'selectorConfigVersion',
+  'pageLocale',
+] as const
+
+function parseEvidenceRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'string' || !value) return {}
+  try {
+    const parsed = JSON.parse(value)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+// Keep evidence valid JSON and bounded without throwing away the execution identity or the
+// field/group/photo proof that is needed to explain a recovery decision.
+function validationEvidenceJson(
+  report: Record<string, unknown>,
+  existing: Record<string, unknown> = {},
+  extra: Record<string, unknown> = {},
+): string {
+  const evidence: Record<string, unknown> = {
+    ...existing,
+    evidenceVersion: 1,
+  }
+  for (const key of VALIDATION_EVIDENCE_KEYS) {
+    if (report[key] !== undefined) evidence[key] = report[key]
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    if (value !== undefined) evidence[key] = value
+  }
+  const serialized = JSON.stringify(evidence)
+  if (serialized.length <= 8000) return serialized
+
+  const compact: Record<string, unknown> = {
+    evidenceVersion: 1,
+    selectorConfigVersion: evidence.selectorConfigVersion || '',
+    fields: Array.isArray(evidence.fields)
+      ? evidence.fields.slice(0, 30).map((field) => {
+          const item = asRecord(field)
+          return item
+            ? { key: String(item.key || item.name || '').slice(0, 40), ok: item.ok === true }
+            : {}
+        })
+      : [],
+    missing: Array.isArray(evidence.missing) ? evidence.missing.map(String).slice(0, 30) : [],
+    notFoundFields: Array.isArray(evidence.notFoundFields)
+      ? evidence.notFoundFields.map(String).slice(0, 20)
+      : [],
+    fieldDiagnostics: evidence.fieldDiagnostics || null,
+    fillQuality: evidence.fillQuality || null,
+    draftValidation: evidence.draftValidation || null,
+    groupOutcomes: Array.isArray(evidence.groupOutcomes) ? evidence.groupOutcomes.slice(0, 20) : [],
+    diagnostics: Array.isArray(evidence.diagnostics) ? evidence.diagnostics.slice(0, 40) : [],
+    ...extra,
+  }
+  const compactJson = JSON.stringify(compact)
+  if (compactJson.length <= 8000) return compactJson
+  return JSON.stringify({
+    evidenceVersion: 1,
+    selectorConfigVersion: String(report.selectorConfigVersion || '').slice(0, 50),
+    expectedPhotoCount: Number.isSafeInteger(Number(existing.expectedPhotoCount))
+      ? Number(existing.expectedPhotoCount)
+      : undefined,
+    failureReason: String(extra.failureReason || '').slice(0, 500),
+  })
+}
+
 function hasRecoveryColumns(db: DatabaseSync): boolean {
   try {
     const cols = db.prepare('PRAGMA table_info(publication_jobs)').all() as Array<{ name: string }>
@@ -1329,8 +1417,13 @@ export function evaluateDraftValidationReport(
   const formInvalidCountBad =
     rawFormInvalidCount !== null &&
     (!Number.isFinite(rawFormInvalidCount) || rawFormInvalidCount > 0)
+  // Audience/group failures belong to a separate validation domain. They cannot invalidate a
+  // vehicle form whose fields and native validity were positively confirmed.
   const nativeFormValid =
-    raw.nativeFormValid === true && report.flowIssues.length === 0 && !formInvalidCountBad
+    raw.nativeFormValid === true &&
+    fieldsConfirmed === fieldsTotal &&
+    report.notFoundFields.length === 0 &&
+    !formInvalidCountBad
   if (!nativeFormValid) {
     reasons.push(
       `Validação nativa do formulário não confirmada positivamente (${report.flowIssues.join('; ') || 'sem comprovação positiva de validade nativa'}).`,
@@ -1587,23 +1680,35 @@ export function abortDraftValidationInTx(
   accountId: number,
   commandUid: string,
   reason: string,
+  evidence: Record<string, unknown> = {},
 ) {
   if (!hasValidationTable(db) || !commandUid) return
   const row = db
     .prepare(
-      `SELECT id, loaded_selector_version loadedSelectorVersion, extension_version extensionVersion
+      `SELECT id, loaded_selector_version loadedSelectorVersion, extension_version extensionVersion,
+          evidence_json evidenceJson
        FROM selector_recovery_validations
        WHERE organization_id=? AND command_uid=? AND status='pending'
        ORDER BY id DESC LIMIT 1`,
     )
     .get(organizationId, commandUid) as
-    { id: number; loadedSelectorVersion: string; extensionVersion: string } | undefined
+    | {
+        id: number
+        loadedSelectorVersion: string
+        extensionVersion: string
+        evidenceJson: string
+      }
+    | undefined
   if (!row) return
+  const evidenceJson = validationEvidenceJson(evidence, parseEvidenceRecord(row.evidenceJson), {
+    status: 'aborted',
+    failureReason: reason.slice(0, 500),
+  })
   db.prepare(
     `UPDATE selector_recovery_validations
-     SET status='aborted',failure_reason=?,completed_at=CURRENT_TIMESTAMP
+     SET status='aborted',failure_reason=?,evidence_json=?,completed_at=CURRENT_TIMESTAMP
      WHERE id=?`,
-  ).run(reason.slice(0, 500), row.id)
+  ).run(reason.slice(0, 500), evidenceJson, row.id)
   recordExecutorValidationResult(db, organizationId, accountId, {
     status: 'aborted',
     selectorConfigVersion: row.loadedSelectorVersion,
@@ -1765,11 +1870,12 @@ export function completeDraftValidationInTx(
   if (hasValidationTable(db)) {
     const existing = db
       .prepare(
-        `SELECT id FROM selector_recovery_validations
+        `SELECT id,evidence_json evidenceJson FROM selector_recovery_validations
          WHERE organization_id=? AND command_uid=?
          ORDER BY id DESC LIMIT 1`,
       )
-      .get(input.organizationId, input.commandUid) as { id: number } | undefined
+      .get(input.organizationId, input.commandUid) as
+      { id: number; evidenceJson: string } | undefined
     if (existing) {
       db.prepare(
         `UPDATE selector_recovery_validations
@@ -1796,7 +1902,18 @@ export function completeDraftValidationInTx(
         input.verdict.groupsStageRecognized ? 1 : 0,
         JSON.stringify(input.verdict.missingFields),
         input.verdict.failureReason,
-        JSON.stringify(input.report).slice(0, 8000),
+        validationEvidenceJson(input.report, parseEvidenceRecord(existing.evidenceJson), {
+          status: input.verdict.passed ? 'passed' : 'failed',
+          failureReason: input.verdict.failureReason,
+          fieldsConfirmed: input.verdict.fieldsConfirmed,
+          fieldsTotal: input.verdict.fieldsTotal,
+          locationOk: input.verdict.locationOk,
+          optionsOk: input.verdict.optionsOk,
+          dependenciesOk: input.verdict.dependenciesOk,
+          photosOk: input.verdict.photosOk,
+          nativeFormValid: input.verdict.nativeFormValid,
+          groupsStageRecognized: input.verdict.groupsStageRecognized,
+        }),
         existing.id,
       )
     }

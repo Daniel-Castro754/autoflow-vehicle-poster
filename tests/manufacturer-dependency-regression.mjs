@@ -1513,8 +1513,8 @@ console.log(
   ].map((key) => ({ key, name: key, ok: true }))
   const payload = {
     extensionVersion: '0.14.0',
-    selectorConfigVersion: '2026.12.6',
-    workerSelectorConfigVersion: '2026.12.6',
+    selectorConfigVersion: '2026.12.7',
+    workerSelectorConfigVersion: '2026.12.7',
     filledCount: 15,
     totalCount: 15,
     imageCount: 8,
@@ -1527,7 +1527,7 @@ console.log(
     publishAttempted: false,
     fieldDiagnostics: diagnostics,
     selectorHealth: {
-      configVersion: '2026.12.6',
+      configVersion: '2026.12.7',
       criticalTotal: 15,
       missingCount: 0,
       successRate: 1,
@@ -1576,9 +1576,9 @@ console.log(
     {
       expectedPhotoCount: 8,
       vehicleType: 'Carro/picape',
-      expectedSelectorVersion: '2026.12.6',
+      expectedSelectorVersion: '2026.12.7',
       previousSelectorVersion: '2026.12.5',
-      workerSelectorConfigVersion: '2026.12.6',
+      workerSelectorConfigVersion: '2026.12.7',
       resultUrl: '',
       unexpectedPublishSignal: false,
     },
@@ -1699,6 +1699,48 @@ console.log(
     },
   )
   assert.equal(acceptedGroupVerdict.groupsStageRecognized, true)
+
+  // Form validity stays independent from a blocked audience stage. A complete vehicle form
+  // remains natively valid while the overall draft validation is rejected for missing groups.
+  const audienceBlockedButFormValid = evaluateDraftValidationReport(
+    {
+      ...controlledGroupPayload,
+      flowIssues: ['Os grupos autorizados ainda não foram encontrados.'],
+      draftValidation: {
+        ...controlledGroupPayload.draftValidation,
+        groupsStageRecognized: false,
+        audienceStage: {
+          state: 'audience_loading',
+          stable: false,
+          controlsConfirmed: false,
+          stabilityObservations: 0,
+        },
+      },
+    },
+    sanitizeSelectorHealth(controlledGroupPayload.selectorHealth, []),
+    {
+      ...controlledGroupPayload.draftValidation,
+      groupsStageRecognized: false,
+      audienceStage: {
+        state: 'audience_loading',
+        stable: false,
+        controlsConfirmed: false,
+        stabilityObservations: 0,
+      },
+    },
+    {
+      expectedPhotoCount: 8,
+      vehicleType: 'Carro/picape',
+      commandPurpose: 'draft_validation',
+      jobId: 7,
+      commandUid: 'command-nivus',
+      documentId: 'document-nivus',
+      authorizedGroupTargets: authorizedGroups,
+    },
+  )
+  assert.equal(audienceBlockedButFormValid.nativeFormValid, true)
+  assert.equal(audienceBlockedButFormValid.passed, false)
+  assert.match(audienceBlockedButFormValid.failureReason, /grupos\/audiência|Contradição/)
 
   // Historical fill report is read from the job, kept apart from the recovery validation.
   const db = new DatabaseSync(':memory:')
