@@ -27,7 +27,10 @@ import {
 } from './execution-diagnostics.ts'
 import { openResultConflict } from './result-conflicts.ts'
 import { ambiguousPublicationReport, publicationMayExist } from './publication-evidence.ts'
-import { fullHistoryPublicationMayExist } from './execution-reconciliation.ts'
+import {
+  classifyJobReconciliation,
+  fullHistoryPublicationMayExist,
+} from './execution-reconciliation.ts'
 import { isSelectorCircuitBreakerPause, sanitizeVersionToken } from './selector-health.ts'
 import {
   abortDraftValidationInTx,
@@ -57,6 +60,7 @@ import { recordOperationalSignal } from './operational-incidents.ts'
 export const CENTRAL_PROTOCOL_VERSION = 3
 export const COMMAND_TTL_MS = 120_000
 export const MANUAL_COMMAND_TTL_MS = 180_000
+export const MAX_COMMAND_REDELIVERIES = 3
 export const STAGE_TIMEOUT_MAX_SECONDS = 300
 export const HARD_DEADLINE_GRACE_SECONDS = 120
 const DECISION_RETENTION_LIMIT = 500
@@ -211,6 +215,8 @@ const alwaysRecordDecisions = new Set([
   'execution_start_recovered',
   'execution_completed',
   'recovered_expired_command',
+  'recovered_unstarted_command',
+  'start_preflight_rejected',
   'recovered_lost_start',
   'recovered_orphan_command',
   'command_revoked',
@@ -1837,6 +1843,50 @@ export function pollExecutionCommand(
           account.mode,
         )
       }
+      // Prevent infinite redelivery loops when a command was acknowledged but never reached /start.
+      if (
+        existingForAccount.deliveryState === 'acknowledged' &&
+        existingForAccount.deliveryAttempts >= MAX_COMMAND_REDELIVERIES
+      ) {
+        db.prepare(
+          `UPDATE central_execution_commands
+           SET delivery_state='revoked',completed_at=CURRENT_TIMESTAMP,
+               decision_reason='acknowledged_never_started',updated_at=CURRENT_TIMESTAMP
+           WHERE id=? AND delivery_state='acknowledged'`,
+        ).run(existingForAccount.id)
+        if (existingForAccount.commandPurpose === 'draft_validation') {
+          abortDraftValidationInTx(
+            db,
+            auth.organizationId,
+            accountId,
+            existingForAccount.commandUid,
+            'pre_start_command_expired',
+          )
+        }
+        recordJobEventInline(
+          db,
+          auth.organizationId,
+          existingForAccount.jobId,
+          'central_command_revoked',
+          null,
+          {
+            commandUid: existingForAccount.commandUid,
+            accountId,
+            reason: 'acknowledged_never_started',
+            deliveryAttempts: existingForAccount.deliveryAttempts,
+          },
+        )
+        return finishNoCommand(
+          'recovered_unstarted_command',
+          `Comando do trabalho #${existingForAccount.jobId} foi reconhecido (${existingForAccount.deliveryAttempts}x) sem iniciar execução; revogado para evitar loop.`,
+          account.mode,
+          {
+            commandUid: existingForAccount.commandUid,
+            jobId: existingForAccount.jobId,
+            deliveryAttempts: existingForAccount.deliveryAttempts,
+          },
+        )
+      }
       // Idempotent redelivery of the exact active command for this instance.
       db.prepare(
         `UPDATE central_execution_commands
@@ -2834,17 +2884,88 @@ export function startExecutionCommand(
       { instanceId, sessionId: auth.sessionId, now },
     )
     if (!preflight.allowed) {
+      const terminalPreflightReasons = new Set([
+        'unresolved_work',
+        'pending_only',
+        'profile_unavailable',
+        'profile_disabled',
+        'policy_mode_changed',
+        'revision_required',
+        'publication_uncertain',
+        'central_disabled',
+        'manual_trigger_required',
+        'draft_validation_no_publish',
+      ])
+      let commandRevoked = false
       if (preflight.reason === 'command_expired') {
         db.prepare(
-          `UPDATE central_execution_commands SET delivery_state='expired',updated_at=CURRENT_TIMESTAMP
+          `UPDATE central_execution_commands SET delivery_state='expired',completed_at=CURRENT_TIMESTAMP,
+             decision_reason='command_expired',updated_at=CURRENT_TIMESTAMP
            WHERE id=? AND delivery_state IN ('issued','delivered','acknowledged')`,
         ).run(cmd.id)
+        if (isDraftValidation) {
+          abortDraftValidationInTx(
+            db,
+            auth.organizationId,
+            accountId,
+            commandUid,
+            'pre_start_command_expired',
+          )
+        }
+        commandRevoked = true
+      } else if (terminalPreflightReasons.has(preflight.reason)) {
+        // Never leave a command stranded in 'acknowledged' after a terminal /start guard
+        // rejection; revoking it breaks redelivery/navigation loops immediately.
+        const rev = db
+          .prepare(
+            `UPDATE central_execution_commands
+             SET delivery_state='revoked',completed_at=CURRENT_TIMESTAMP,
+                 decision_reason=?,updated_at=CURRENT_TIMESTAMP
+             WHERE id=? AND delivery_state IN ('issued','delivered','acknowledged')`,
+          )
+          .run(preflight.reason, cmd.id)
+        if (rev.changes === 1) {
+          commandRevoked = true
+          if (isDraftValidation) {
+            abortDraftValidationInTx(
+              db,
+              auth.organizationId,
+              accountId,
+              commandUid,
+              preflight.reason,
+            )
+          }
+          recordOrchestratorDecision(db, {
+            organizationId: auth.organizationId,
+            accountId,
+            jobId: cmd.jobId,
+            commandUid,
+            decision: 'start_preflight_rejected',
+            reason: `Início do comando para trabalho #${cmd.jobId} bloqueado no preflight (${preflight.reason}); comando revogado.`,
+            policyRevision: cmd.policyRevision,
+            autonomyMode: cmd.autonomyMode,
+            details: { preflightReason: preflight.reason, tabId },
+          })
+          recordJobEventInline(
+            db,
+            auth.organizationId,
+            cmd.jobId,
+            'central_command_revoked',
+            null,
+            {
+              commandUid,
+              accountId,
+              reason: preflight.reason,
+              stage: 'start_preflight',
+            },
+          )
+        }
       }
       throw new CentralCommandError(
         409,
         'Reserva bloqueada pela política central de autonomia.',
         preflight.reason,
-        { centralBlock: preflight.reason },
+        { centralBlock: preflight.reason, commandRevoked },
       )
     }
   }
@@ -3688,16 +3809,40 @@ export function issueManualExecutionCommand(
     const duplicate = deps.publicationDuplicateRisk(org, job.vehicleId, job.id)
     if (duplicate) throw new AutonomyPolicyError(409, duplicate.message)
 
-    const unresolved = db
+    const unresolvedManual = db
       .prepare(
-        `SELECT id FROM publication_jobs
+        `SELECT id, vehicle_id vehicleId, status, COALESCE(recovery_state,'') recoveryState,
+           CASE WHEN lease_expires_at IS NOT NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP THEN 1 ELSE 0 END hasLease
+         FROM publication_jobs
          WHERE organization_id=? AND social_account_id=?
-           AND (status IN ('filling','awaiting_confirmation') OR (lease_expires_at IS NOT NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP))
-         LIMIT 1`,
+           AND (status IN ('filling','awaiting_confirmation') OR (lease_expires_at IS NOT NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP))`,
       )
-      .get(org, accountId)
-    if (unresolved)
-      throw new AutonomyPolicyError(409, 'Há trabalho ativo ou aguardando revisão neste perfil.')
+      .all(org, accountId) as Array<{
+      id: number
+      vehicleId: number
+      status: string
+      recoveryState: string
+      hasLease: number
+    }>
+    for (const item of unresolvedManual) {
+      if (
+        item.status === 'filling' ||
+        item.hasLease === 1 ||
+        item.recoveryState !== 'isolated_exhausted' ||
+        item.vehicleId === job.vehicleId
+      ) {
+        throw new AutonomyPolicyError(409, 'Há trabalho ativo ou aguardando revisão neste perfil.')
+      }
+      const assessment = classifyJobReconciliation(db, org, item.id)
+      if (
+        !assessment ||
+        assessment.publicationMayExist ||
+        assessment.evidence.openConflict ||
+        (assessment.classification === 'platform_restriction' && !assessment.evidence.vehicleSold)
+      ) {
+        throw new AutonomyPolicyError(409, 'Há trabalho ativo ou aguardando revisão neste perfil.')
+      }
+    }
 
     const capacity = profileCapacity(db, org, accountId, now)
     if (capacity.blockedByDailyLimit || capacity.retryAfterSeconds > 0)

@@ -2300,6 +2300,7 @@ export async function handleExtensionRoute(
           photosOk: false,
           nativeFormValid: false,
           groupsStageRecognized: false,
+          groupsSelectionConfirmed: false,
           groupsExpected: 0,
           groupsConfirmed: 0,
           groupsUnavailable: [],
