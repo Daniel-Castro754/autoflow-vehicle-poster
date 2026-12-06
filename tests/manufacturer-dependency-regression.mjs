@@ -1664,7 +1664,9 @@ console.log(
     },
   )
   assert.equal(controlledGroupVerdict.passed, false, 'server ignores forged counters')
-  assert.match(controlledGroupVerdict.failureReason, /grupos\/audiência/)
+  assert.equal(controlledGroupVerdict.groupsStageRecognized, true)
+  assert.equal(controlledGroupVerdict.groupsSelectionConfirmed, false)
+  assert.match(controlledGroupVerdict.failureReason, /seleção de grupos incompleta/i)
   controlledGroupPayload.draftValidation.photoEvidence.executionBinding.commandUid = 'old-command'
   controlledGroupPayload.draftValidation.groupsExpected = authorizedGroups.length
   controlledGroupPayload.draftValidation.groupsConfirmed = authorizedGroups.length

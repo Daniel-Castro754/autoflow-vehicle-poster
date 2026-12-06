@@ -294,6 +294,7 @@ export type DraftValidationVerdict = {
   photosOk: boolean
   nativeFormValid: boolean
   groupsStageRecognized: boolean
+  groupsSelectionConfirmed: boolean
   groupsExpected: number
   groupsConfirmed: number
   groupsUnavailable: string[]
@@ -545,28 +546,44 @@ export function validationBudgetForVersion(
     }
   }
   const withBuildCols = hasValidationBuildColumns(db)
-  const useBudgetKey = Boolean(withBuildCols && budgetKey)
+  const isModernBuildBudgetKey = Boolean(
+    withBuildCols && budgetKey && budgetKey !== loadedSelectorVersion,
+  )
+  const useLegacyFallbackKey = Boolean(withBuildCols && budgetKey && !isModernBuildBudgetKey)
   const rows = (
-    useBudgetKey
-      ? db
+    isModernBuildBudgetKey
+      ? // Modern fingerprinted build: count ONLY validations recorded for this exact functional
+        // build key. Never attribute pre-v45 legacy rows (budget_key='') to a newer build.
+        db
           .prepare(
             `SELECT id, status, failure_reason failureReason, COALESCE(completed_at, started_at, created_at) at
              FROM selector_recovery_validations
              WHERE organization_id=? AND social_account_id=?
-               AND (budget_key=? OR (budget_key='' AND loaded_selector_version=?))
+               AND budget_key=?
                AND status IN ('failed','aborted')
              ORDER BY id DESC`,
           )
-          .all(organizationId, accountId, budgetKey!, loadedSelectorVersion)
-      : db
-          .prepare(
-            `SELECT id, status, failure_reason failureReason, COALESCE(completed_at, started_at, created_at) at
-             FROM selector_recovery_validations
-             WHERE organization_id=? AND social_account_id=? AND loaded_selector_version=?
-               AND status IN ('failed','aborted')
-             ORDER BY id DESC`,
-          )
-          .all(organizationId, accountId, loadedSelectorVersion)
+          .all(organizationId, accountId, budgetKey!)
+      : useLegacyFallbackKey
+        ? db
+            .prepare(
+              `SELECT id, status, failure_reason failureReason, COALESCE(completed_at, started_at, created_at) at
+               FROM selector_recovery_validations
+               WHERE organization_id=? AND social_account_id=?
+                 AND (budget_key=? OR (budget_key='' AND loaded_selector_version=?))
+                 AND status IN ('failed','aborted')
+               ORDER BY id DESC`,
+            )
+            .all(organizationId, accountId, budgetKey!, loadedSelectorVersion)
+        : db
+            .prepare(
+              `SELECT id, status, failure_reason failureReason, COALESCE(completed_at, started_at, created_at) at
+               FROM selector_recovery_validations
+               WHERE organization_id=? AND social_account_id=? AND loaded_selector_version=?
+                 AND status IN ('failed','aborted')
+               ORDER BY id DESC`,
+            )
+            .all(organizationId, accountId, loadedSelectorVersion)
   ) as Array<{
     id: number
     status: string
@@ -574,14 +591,28 @@ export function validationBudgetForVersion(
     at: string | null
   }>
 
-  // Pre-start command expirations (command never even started executing) do not burn
-  // the 2-attempt validation failure budget, but are bounded separately (max 4) to prevent loops.
-  const preStartRows = rows.filter(
-    (r) => r.status === 'aborted' && r.failureReason === 'pre_start_command_expired',
-  )
-  const effectiveRows = rows.filter(
-    (r) => !(r.status === 'aborted' && r.failureReason === 'pre_start_command_expired'),
-  )
+  // Pre-start command expirations and pre-start init rejections (command never even
+  // reached /start or executed a form field) do not burn the 2-attempt selector validation
+  // failure budget, but are bounded separately (max 4) to prevent loops.
+  const PRE_START_ABORT_REASONS = new Set([
+    'pre_start_command_expired',
+    'content_script_unavailable',
+    'content_script_build_mismatch',
+    'page_load_timeout',
+    'tab_closed',
+    'init_attempts_exhausted',
+    'navigation_loop_detected',
+    'tab_create_failed',
+    'local_state_changed',
+    'local_pause',
+    'executor_busy',
+  ])
+  const isPreStartAbort = (row: { status: string; failureReason: string | null }) =>
+    row.status === 'aborted' &&
+    typeof row.failureReason === 'string' &&
+    (PRE_START_ABORT_REASONS.has(row.failureReason) || row.failureReason.startsWith('pre_start_'))
+  const preStartRows = rows.filter(isPreStartAbort)
+  const effectiveRows = rows.filter((r) => !isPreStartAbort(r))
   const attempts = effectiveRows.length
   const preStartAborts = preStartRows.length
   if (attempts >= MAX_VALIDATION_ATTEMPTS_PER_VERSION || preStartAborts >= 4) {
@@ -1589,12 +1620,29 @@ export function evaluateDraftValidationReport(
     )
   }
 
-  // Groups stage recognition must agree positively between report.advanced and draftValidation.
-  const groupsStageRecognized = report.advanced === true && raw.groupsStageRecognized === true
+  // Decouple three independent checks so verdict flags and failure reasons never contradict:
+  // 1) audienceStageControlsOk / groupsStageRecognized (did we genuinely reach & stabilize on step 2?)
+  // 2) nativeFormValid (checked independently above)
+  // 3) groupsSelectionConfirmed (were all authorized groups selected & confirmed?)
   const groupsExpected = Number(raw.groupsExpected)
   const groupsConfirmed = Number(raw.groupsConfirmed)
   const groupsUnavailable = Array.isArray(raw.groupsUnavailable) ? raw.groupsUnavailable : []
   const audienceStage = asRecord(raw.audienceStage)
+  const audienceControlsConfirmed =
+    ctx.commandPurpose !== 'draft_validation' ||
+    (audienceStage?.state === 'audience_ready' &&
+      audienceStage.stable === true &&
+      audienceStage.controlsConfirmed === true &&
+      Number(audienceStage.stabilityObservations) >= 2)
+  const groupsStageContradiction =
+    (raw.groupsStageRecognized === true && report.advanced !== true) ||
+    (raw.groupsStageRecognized === false && report.advanced === true)
+  const groupsStageRecognized =
+    !groupsStageContradiction &&
+    report.advanced === true &&
+    raw.groupsStageRecognized === true &&
+    audienceControlsConfirmed
+
   const authorizedGroups = new Set(
     (ctx.authorizedGroupTargets || []).map(canonicalGroupTarget).filter(Boolean),
   )
@@ -1643,27 +1691,38 @@ export function evaluateDraftValidationReport(
     [...authorizedGroups].every((target) => selectedGroups.has(target)) &&
     confirmedGroupOutcomes.size === authorizedGroups.size &&
     [...authorizedGroups].every((target) => confirmedGroupOutcomes.has(target))
-  const groupsValidationComplete =
+  const groupsSelectionConfirmed =
     ctx.commandPurpose !== 'draft_validation' ||
     (authorizedGroupsMatch &&
       Number.isSafeInteger(groupsExpected) &&
       groupsExpected === authorizedGroups.size &&
       Number.isSafeInteger(groupsConfirmed) &&
       groupsConfirmed === authorizedGroups.size &&
-      groupsUnavailable.length === 0 &&
-      audienceStage?.state === 'audience_ready' &&
-      audienceStage.stable === true &&
-      audienceStage.controlsConfirmed === true &&
-      Number(audienceStage.stabilityObservations) >= 2)
-  if (
-    (raw.groupsStageRecognized === true && report.advanced !== true) ||
-    (raw.groupsStageRecognized === false && report.advanced === true)
-  ) {
+      groupsUnavailable.length === 0)
+
+  if (groupsStageContradiction) {
     reasons.push(
       'Contradição entre avanço de etapa (advanced) e reconhecimento da etapa de grupos.',
     )
-  } else if (!groupsStageRecognized || !groupsValidationComplete) {
-    reasons.push('Etapa de grupos/audiência (Avançar) não foi positivamente reconhecida.')
+  } else if (!groupsStageRecognized) {
+    reasons.push(
+      report.advanced === true && raw.groupsStageRecognized === true && !audienceControlsConfirmed
+        ? 'Etapa de grupos aberta, mas estabilidade/controles da audiência não foram positivamente confirmados.'
+        : 'Etapa de grupos/audiência (Avançar) não foi positivamente reconhecida.',
+    )
+  } else if (!groupsSelectionConfirmed) {
+    if (authorizedGroups.size === 0) {
+      reasons.push(
+        'Etapa de grupos reconhecida, mas nenhum grupo autorizado foi configurado para validação.',
+      )
+    } else {
+      const unavailNote = groupsUnavailable.length
+        ? `; indisponíveis: ${groupsUnavailable.map(String).slice(0, 5).join(', ')}`
+        : ''
+      reasons.push(
+        `Etapa de grupos reconhecida, mas seleção de grupos incompleta (${confirmedGroupOutcomes.size}/${authorizedGroups.size} confirmados${unavailNote}).`,
+      )
+    }
   }
 
   if (report.layoutDriftSuspected || selectorHealth.severe) {
@@ -1754,6 +1813,7 @@ export function evaluateDraftValidationReport(
     photosOk,
     nativeFormValid,
     groupsStageRecognized,
+    groupsSelectionConfirmed,
     groupsExpected: Number.isSafeInteger(groupsExpected) ? groupsExpected : 0,
     groupsConfirmed: Number.isSafeInteger(groupsConfirmed) ? groupsConfirmed : 0,
     groupsUnavailable: groupsUnavailable.map(String).slice(0, 20),

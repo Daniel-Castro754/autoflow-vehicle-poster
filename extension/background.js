@@ -23,6 +23,10 @@ const MAX_PENDING_COMMAND_START_MS = 3 * 60 * 1000
 const MANAGED_APPLICATION_TTL_MS = 5 * 60 * 1000
 const DISPATCH_FAILED_BACKOFF_MS = 2 * 60 * 1000
 const MAX_DISPATCH_FAILED_AUTO_RECOVERIES = 3
+const MAX_COMMAND_INIT_ATTEMPTS = 3
+const MAX_ACTIVE_COMMAND_INIT_MS = 3 * 60 * 1000
+const NAVIGATION_LOOP_WINDOW_MS = 60 * 1000
+const MAX_NAVIGATIONS_PER_WINDOW = 3
 let queueConsumerRunning = false
 let manualLaunchRunning = false
 let refreshInFlight = null
@@ -30,8 +34,10 @@ let recoveryInFlight = null
 let stagedPolicyReceipt = null
 let managedApplication = null
 let stagedPresenceSequence = 0
+let initializingCommandUid = null
 const lastSentDiagnosticDigestByAccount = new Map()
 const knownMarketplaceTabIds = new Set()
+const programmaticallyClosedTabIds = new Set()
 
 function loadedRuntimeVersions() {
   let extensionVersion = ''
@@ -170,24 +176,221 @@ async function authorizedFetch(url, options = {}, retryOptions = { attempts: 1 }
   return response
 }
 
+async function safeRemoveTab(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 1 || typeof chrome.tabs?.remove !== 'function') return
+  if (programmaticallyClosedTabIds.size > 100) programmaticallyClosedTabIds.clear()
+  programmaticallyClosedTabIds.add(tabId)
+  knownMarketplaceTabIds.delete(tabId)
+  try {
+    await chrome.tabs.remove(tabId)
+  } catch {
+    programmaticallyClosedTabIds.delete(tabId)
+  }
+}
+
+async function recordNavigationTelemetry(entry) {
+  try {
+    const { navigationTelemetry } = await chrome.storage.local.get('navigationTelemetry')
+    const history = Array.isArray(navigationTelemetry) ? navigationTelemetry : []
+    const sanitized = {
+      at: Date.now(),
+      ...(Number.isSafeInteger(entry.accountId) && entry.accountId > 0
+        ? { accountId: entry.accountId }
+        : {}),
+      ...(Number.isSafeInteger(entry.jobId) && entry.jobId > 0 ? { jobId: entry.jobId } : {}),
+      ...(typeof entry.commandUid === 'string' && entry.commandUid
+        ? { commandUid: entry.commandUid.slice(0, 120) }
+        : {}),
+      ...(Number.isSafeInteger(entry.tabId) && entry.tabId > 0 ? { tabId: entry.tabId } : {}),
+      ...(typeof entry.documentId === 'string' && entry.documentId
+        ? { documentId: entry.documentId.slice(0, 120) }
+        : {}),
+      ...(typeof entry.navReason === 'string' && entry.navReason
+        ? { navReason: entry.navReason.slice(0, 64) }
+        : {}),
+      ...(typeof entry.component === 'string' && entry.component
+        ? { component: entry.component.slice(0, 48) }
+        : {}),
+      ...(Number.isSafeInteger(entry.attempts) && entry.attempts >= 0
+        ? { attempts: entry.attempts }
+        : {}),
+      ...(typeof entry.previousStage === 'string' && entry.previousStage
+        ? { previousStage: entry.previousStage.slice(0, 64) }
+        : {}),
+      ...(typeof entry.executionStage === 'string' && entry.executionStage
+        ? { executionStage: entry.executionStage.slice(0, 64) }
+        : {}),
+      ...(Number.isSafeInteger(entry.elapsedMs) && entry.elapsedMs >= 0
+        ? { elapsedMs: entry.elapsedMs }
+        : {}),
+      ...(typeof entry.buildFingerprint === 'string' && entry.buildFingerprint
+        ? { buildFingerprint: entry.buildFingerprint.slice(0, 64) }
+        : {}),
+      ...(typeof entry.abortReason === 'string' && entry.abortReason
+        ? { abortReason: entry.abortReason.slice(0, 64) }
+        : {}),
+    }
+    const next = [...history, sanitized].slice(-40)
+    await chrome.storage.local.set({ navigationTelemetry: next })
+    return next
+  } catch {
+    return []
+  }
+}
+
+async function checkAndRecordNavigationBudget(accountId, cmd, meta = {}) {
+  const now = Date.now()
+  const { navigationWindow } = await chrome.storage.local.get('navigationWindow')
+  const recent = (Array.isArray(navigationWindow) ? navigationWindow : []).filter(
+    (item) => Number.isFinite(item?.at) && now - item.at <= NAVIGATION_LOOP_WINDOW_MS,
+  )
+  const matching = recent.filter(
+    (item) =>
+      item.accountId === accountId &&
+      (item.commandUid === cmd.commandUid || item.jobId === cmd.jobId),
+  )
+  const attempts = matching.length + 1
+  const earliestAt = matching.length ? matching[0].at : now
+  const elapsedMs = Math.max(0, now - earliestAt)
+  const buildFingerprint = loadedRuntimeVersions().buildFingerprint
+  if (matching.length >= MAX_NAVIGATIONS_PER_WINDOW) {
+    const telemetry = {
+      accountId,
+      jobId: cmd.jobId,
+      commandUid: cmd.commandUid,
+      tabId: meta.tabId || 0,
+      documentId: meta.documentId || '',
+      navReason: meta.navReason || 'command_init_tab',
+      component: meta.component || 'background.consumeManagedCommand',
+      attempts,
+      previousStage: meta.previousStage || meta.executionStage || '',
+      executionStage: 'init_aborted',
+      elapsedMs,
+      buildFingerprint,
+      abortReason: 'navigation_loop_detected',
+    }
+    await recordNavigationTelemetry(telemetry)
+    await recordConsumerDecision(accountId, 'navigation_loop_detected', telemetry)
+    return { allowed: false, attempts, elapsedMs, abortReason: 'navigation_loop_detected' }
+  }
+  const nextWindow = [
+    ...recent,
+    { at: now, accountId, commandUid: cmd.commandUid, jobId: cmd.jobId },
+  ].slice(-30)
+  await chrome.storage.local.set({ navigationWindow: nextWindow })
+  await recordNavigationTelemetry({
+    accountId,
+    jobId: cmd.jobId,
+    commandUid: cmd.commandUid,
+    tabId: meta.tabId || 0,
+    documentId: meta.documentId || '',
+    navReason: meta.navReason || 'command_init_tab',
+    component: meta.component || 'background.consumeManagedCommand',
+    attempts,
+    previousStage: meta.previousStage || '',
+    executionStage: meta.executionStage || 'tab_creating',
+    elapsedMs,
+    buildFingerprint,
+  })
+  return { allowed: true, attempts, elapsedMs }
+}
+
 async function marketplaceReady(tabId, attempts = 50) {
-  for (let i = 0; i < attempts; i++) {
+  const maxAttempts =
+    Number.isInteger(globalThis.__AUTOFLOW_READY_ATTEMPTS) &&
+    globalThis.__AUTOFLOW_READY_ATTEMPTS > 0
+      ? globalThis.__AUTOFLOW_READY_ATTEMPTS
+      : attempts
+  const pollMs =
+    Number.isInteger(globalThis.__AUTOFLOW_READY_POLL_MS) && globalThis.__AUTOFLOW_READY_POLL_MS > 0
+      ? Math.min(300, globalThis.__AUTOFLOW_READY_POLL_MS)
+      : 300
+  const expectedFingerprint = loadedRuntimeVersions().buildFingerprint
+  const startedAt = Date.now()
+  let sawLoading = false
+  let sawComplete = false
+  let contentScriptResponded = false
+  let lastState = null
+  for (let i = 0; i < maxAttempts; i++) {
     const tab = await new Promise((resolve) =>
       chrome.tabs.get(tabId, (item) => resolve(chrome.runtime.lastError ? null : item)),
     )
-    if (!tab) return { ready: false, reason: 'A aba do Facebook foi fechada.' }
-    if (tab.status === 'complete') {
+    if (!tab) {
+      return {
+        ready: false,
+        tabClosed: true,
+        failureCode: 'tab_closed',
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        reason: 'A aba do Facebook foi fechada.',
+      }
+    }
+    if (tab.status === 'loading') {
+      sawLoading = true
+    } else if (tab.status === 'complete') {
+      sawComplete = true
       const state = await new Promise((resolve) =>
         chrome.tabs.sendMessage(tabId, { type: 'AUTOFLOW_MARKETPLACE_SESSION_STATUS' }, (value) =>
           resolve(chrome.runtime.lastError ? null : value),
         ),
       )
-      if (state?.ready) return state
-      if (state?.blocked) return state
+      if (state && typeof state === 'object') {
+        contentScriptResponded = true
+        lastState = state
+        const reportedFingerprint = String(state.buildFingerprint || '').trim()
+        if (
+          expectedFingerprint &&
+          reportedFingerprint &&
+          reportedFingerprint !== expectedFingerprint
+        ) {
+          return {
+            ready: false,
+            blocked: false,
+            buildMismatch: true,
+            failureCode: 'content_script_build_mismatch',
+            reportedBuildFingerprint: reportedFingerprint,
+            expectedBuildFingerprint: expectedFingerprint,
+            elapsedMs: Math.max(0, Date.now() - startedAt),
+            reason:
+              'Content script desatualizado na aba do Marketplace; recarregue a extensão e a aba.',
+          }
+        }
+        if (state.ready) {
+          return { ...state, elapsedMs: Math.max(0, Date.now() - startedAt) }
+        }
+        if (state.blocked) {
+          return { ...state, elapsedMs: Math.max(0, Date.now() - startedAt) }
+        }
+      }
     }
-    await new Promise((resolve) => setTimeout(resolve, 300))
+    await new Promise((resolve) => setTimeout(resolve, pollMs))
   }
-  return { ready: false, reason: 'O formulário do Marketplace não ficou disponível.' }
+  const elapsedMs = Math.max(0, Date.now() - startedAt)
+  if (sawLoading && !sawComplete) {
+    return {
+      ready: false,
+      blocked: false,
+      failureCode: 'page_load_timeout',
+      elapsedMs,
+      reason: 'A página do Marketplace demorou além do limite para concluir o carregamento.',
+    }
+  }
+  if (sawComplete && !contentScriptResponded) {
+    return {
+      ready: false,
+      blocked: false,
+      contentScriptUnavailable: true,
+      failureCode: 'content_script_unavailable',
+      elapsedMs,
+      reason: 'O content script da extensão não respondeu na aba do Marketplace.',
+    }
+  }
+  return {
+    ready: false,
+    blocked: false,
+    failureCode: lastState?.failureCode || 'marketplace_form_timeout',
+    elapsedMs,
+    reason: lastState?.reason || 'O formulário do Marketplace não ficou disponível.',
+  }
 }
 
 // A manual launch must outlive the popup: Brave closes its popup as soon as
@@ -423,10 +626,23 @@ async function recordConsumerDecision(accountId, code, details = {}) {
       'leaseRemainingSeconds',
       'stageCode',
       'transitionPending',
+      'tabId',
+      'attempts',
+      'elapsedMs',
     ]) {
       if (Number.isSafeInteger(details[key]) && details[key] >= 0) data[key] = details[key]
     }
-    for (const key of ['commandUid', 'executionStage', 'leaseState']) {
+    for (const key of [
+      'commandUid',
+      'executionStage',
+      'leaseState',
+      'previousStage',
+      'documentId',
+      'navReason',
+      'component',
+      'buildFingerprint',
+      'abortReason',
+    ]) {
       if (typeof details[key] === 'string' && details[key].trim())
         data[key] = details[key].trim().slice(0, 120)
     }
@@ -437,6 +653,9 @@ async function recordConsumerDecision(accountId, code, details = {}) {
       last.executionStage === data.executionStage &&
       last.leaseState === data.leaseState &&
       last.httpStatus === data.httpStatus &&
+      last.tabId === data.tabId &&
+      last.abortReason === data.abortReason &&
+      last.attempts === data.attempts &&
       Date.now() - last.at < 300000
     )
       return
@@ -1017,10 +1236,17 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
   const prepared = await startResponse.json().catch(() => ({}))
   if (!startResponse.ok) {
     if (startResponse.status >= 400 && startResponse.status < 500) {
-      await chrome.storage.local.remove('pendingCommandStart')
+      await chrome.storage.local.remove(['pendingCommandStart', 'activeCommandInit'])
       await recordConsumerDecision(accountId, 'prepare_rejected', {
         jobId: cmd.jobId,
+        commandUid: cmd.commandUid,
+        tabId,
         httpStatus: startResponse.status,
+        abortReason: String(prepared.centralBlock || prepared.code || 'start_rejected').slice(
+          0,
+          64,
+        ),
+        buildFingerprint: loadedRuntimeVersions().buildFingerprint,
       })
       if (startResponse.status === 409 && prepared.capacity?.retryAfterSeconds) {
         chrome.alarms.create(HEARTBEAT_ALARM, {
@@ -1028,12 +1254,24 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
           periodInMinutes: 1,
         })
       }
-      if (!isRecovery) await chrome.tabs.remove(tabId).catch(() => {})
+      if (prepared.commandRevoked !== true) {
+        await acknowledgeCentralCommand(
+          cmd.commandUid,
+          accountId,
+          state.instanceId,
+          'rejected',
+          String(prepared.centralBlock || 'start_rejected').slice(0, 64),
+          cmd.policyRevision,
+        ).catch(() => {})
+      }
+      if (!isRecovery) await safeRemoveTab(tabId)
       return false
     }
     // Transient 5xx: preserve pendingCommandStart & tab for idempotent recovery.
     await recordConsumerDecision(accountId, 'queue_http_error', {
       jobId: cmd.jobId,
+      commandUid: cmd.commandUid,
+      tabId,
       httpStatus: startResponse.status,
     })
     return false
@@ -1048,7 +1286,7 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
       startedAt: Date.now(),
     }
     await chrome.storage.local.set({ pendingJob: pendingTask })
-    await chrome.storage.local.remove('pendingCommandStart')
+    await chrome.storage.local.remove(['pendingCommandStart', 'activeCommandInit'])
     reserved = true
 
     const expectedAutoPublish = purpose === 'draft_validation' ? false : cmd.mode === 'full'
@@ -1111,7 +1349,8 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
         },
       })
     } else if (!isRecovery) {
-      await chrome.tabs.remove(tabId).catch(() => {})
+      await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+      await safeRemoveTab(tabId)
     }
     throw error
   }
@@ -1400,110 +1639,321 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
     return
   }
 
-  const ackResponse = await acknowledgeCentralCommand(
-    cmd.commandUid,
-    accountId,
-    state.instanceId,
-    'accepted',
-    '',
-    cmd.policyRevision,
-  )
-  if (!ackResponse.ok) {
-    await recordConsumerDecision(accountId, 'prepare_rejected', {
-      jobId: cmd.jobId,
-      httpStatus: ackResponse.status,
-    })
+  if (initializingCommandUid && initializingCommandUid === cmd.commandUid) {
     return
   }
+  initializingCommandUid = cmd.commandUid
+  try {
+    const { activeCommandInit } = await chrome.storage.local.get('activeCommandInit')
+    const initExpired =
+      activeCommandInit &&
+      Number.isFinite(activeCommandInit.startedAt) &&
+      Date.now() - activeCommandInit.startedAt > MAX_ACTIVE_COMMAND_INIT_MS
+    const matchingInit =
+      !initExpired &&
+      activeCommandInit?.commandUid === cmd.commandUid &&
+      activeCommandInit.accountId === accountId &&
+      activeCommandInit.instanceId === state.instanceId
+        ? activeCommandInit
+        : null
+    if (activeCommandInit && !matchingInit) {
+      await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+    }
 
-  await recordConsumerDecision(accountId, 'job_selected', { jobId: cmd.jobId })
-  const tab = await chrome.tabs.create({
-    url: 'https://www.facebook.com/marketplace/create/vehicle',
-    active: true,
-  })
-  if (!tab?.id) {
-    await acknowledgeCentralCommand(
+    const nextAttempts = (Number(matchingInit?.attempts) || 0) + 1
+    const initStartedAt = Number.isFinite(matchingInit?.startedAt)
+      ? matchingInit.startedAt
+      : Date.now()
+    const buildFingerprint = loadedRuntimeVersions().buildFingerprint
+    if (nextAttempts > MAX_COMMAND_INIT_ATTEMPTS) {
+      const elapsedMs = Math.max(0, Date.now() - initStartedAt)
+      const abortMeta = {
+        accountId,
+        jobId: cmd.jobId,
+        commandUid: cmd.commandUid,
+        tabId: Number.isInteger(matchingInit?.tabId) ? matchingInit.tabId : 0,
+        navReason: 'init_attempts_limit',
+        component: 'background.consumeManagedCommand',
+        attempts: nextAttempts,
+        previousStage: matchingInit?.executionStage || 'command_acked',
+        executionStage: 'init_aborted',
+        elapsedMs,
+        buildFingerprint,
+        abortReason: 'init_attempts_exhausted',
+      }
+      await recordNavigationTelemetry(abortMeta)
+      await recordConsumerDecision(accountId, 'init_attempts_exhausted', abortMeta)
+      await acknowledgeCentralCommand(
+        cmd.commandUid,
+        accountId,
+        state.instanceId,
+        'rejected',
+        'init_attempts_exhausted',
+        cmd.policyRevision,
+      ).catch(() => {})
+      await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+      return
+    }
+
+    const ackResponse = await acknowledgeCentralCommand(
       cmd.commandUid,
       accountId,
       state.instanceId,
-      'rejected',
-      'tab_create_failed',
+      'accepted',
+      '',
       cmd.policyRevision,
-    ).catch(() => {})
-    throw new Error('O navegador não retornou o identificador da aba do Marketplace.')
-  }
-  let startInitiated = false
-  try {
-    const status = await marketplaceReady(tab.id)
-    if (!status.ready) {
-      await chrome.storage.local.set({
-        facebookSession: {
-          accountId: state.activeAccountId,
-          ready: false,
-          reason: status.reason,
-          checkedAt: Date.now(),
-        },
-        autoRun: false,
-        autoRunManuallyPaused: true,
-        localPauseReason: { accountId, code: 'facebook_not_ready' },
+    )
+    if (!ackResponse.ok) {
+      await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+      await recordConsumerDecision(accountId, 'prepare_rejected', {
+        jobId: cmd.jobId,
+        commandUid: cmd.commandUid,
+        httpStatus: ackResponse.status,
       })
-      await acknowledgeCentralCommand(
-        cmd.commandUid,
-        accountId,
-        state.instanceId,
-        'rejected',
-        status.failureCode || 'facebook_not_ready',
-        cmd.policyRevision,
-      ).catch(() => {})
-      await recordConsumerDecision(accountId, 'facebook_not_ready', { jobId: cmd.jobId })
-      // Keep the Facebook tab open for the human to log in or complete a security check.
-      return
-    }
-    await chrome.storage.local.set({
-      facebookSession: { accountId: state.activeAccountId, ready: true, checkedAt: Date.now() },
-    })
-    const beforeStart = await chrome.storage.local.get([
-      'activeAccountId',
-      'instanceId',
-      'centralManagedSeen',
-      'autoRunManuallyPaused',
-      'localPauseReason',
-      'releasedVoluntaryPause',
-      'releasedEmergencyPause',
-      'authNeeded',
-      'token',
-      'refreshToken',
-      'pendingJob',
-      'pendingCommandStart',
-      'pendingResults',
-    ])
-    if (
-      beforeStart.activeAccountId !== state.activeAccountId ||
-      beforeStart.instanceId !== state.instanceId ||
-      localPaused(beforeStart) ||
-      beforeStart.authNeeded ||
-      (!beforeStart.token && !beforeStart.refreshToken) ||
-      beforeStart.pendingJob ||
-      beforeStart.pendingCommandStart ||
-      hasQuarantinedResult(beforeStart.pendingResults, cmd.jobId)
-    ) {
-      await acknowledgeCentralCommand(
-        cmd.commandUid,
-        accountId,
-        state.instanceId,
-        'rejected',
-        'local_state_changed',
-        cmd.policyRevision,
-      ).catch(() => {})
-      await chrome.tabs.remove(tab.id).catch(() => {})
       return
     }
 
-    startInitiated = true
-    await executeCentralStart(state, cmd, tab.id, { isRecovery: false })
-  } catch (error) {
-    if (!startInitiated) await chrome.tabs.remove(tab.id).catch(() => {})
-    throw error
+    await recordConsumerDecision(accountId, 'job_selected', {
+      jobId: cmd.jobId,
+      commandUid: cmd.commandUid,
+      attempts: nextAttempts,
+      buildFingerprint,
+    })
+
+    let tabId = null
+    let reusedTab = false
+    if (Number.isInteger(matchingInit?.tabId) && (await isMarketplaceTabOpen(matchingInit.tabId))) {
+      tabId = matchingInit.tabId
+      reusedTab = true
+      knownMarketplaceTabIds.add(tabId)
+      const reusedRecord = {
+        ...matchingInit,
+        attempts: nextAttempts,
+        updatedAt: Date.now(),
+        previousStage: matchingInit.executionStage || 'tab_created',
+        executionStage: 'tab_reused',
+        buildFingerprint,
+      }
+      await chrome.storage.local.set({ activeCommandInit: reusedRecord })
+      await recordNavigationTelemetry({
+        accountId,
+        jobId: cmd.jobId,
+        commandUid: cmd.commandUid,
+        tabId,
+        navReason: 'tab_reused',
+        component: 'background.consumeManagedCommand',
+        attempts: nextAttempts,
+        previousStage: reusedRecord.previousStage,
+        executionStage: 'tab_reused',
+        elapsedMs: Math.max(0, Date.now() - initStartedAt),
+        buildFingerprint,
+      })
+    } else {
+      const budget = await checkAndRecordNavigationBudget(accountId, cmd, {
+        navReason: 'command_init_tab',
+        component: 'background.consumeManagedCommand',
+        previousStage: matchingInit?.executionStage || 'command_acked',
+        executionStage: 'tab_creating',
+      })
+      if (!budget.allowed) {
+        await acknowledgeCentralCommand(
+          cmd.commandUid,
+          accountId,
+          state.instanceId,
+          'rejected',
+          'navigation_loop_detected',
+          cmd.policyRevision,
+        ).catch(() => {})
+        await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+        await chrome.storage.local.set({
+          autoRun: false,
+          autoRunManuallyPaused: true,
+          localPauseReason: {
+            accountId,
+            code: 'dispatch_failed',
+            at: Date.now(),
+            jobId: cmd.jobId,
+          },
+          lastManualLaunchError: {
+            jobId: cmd.jobId,
+            message:
+              'Loop de navegação detectado ao abrir o Marketplace; execução interrompida com segurança.',
+            at: Date.now(),
+          },
+        })
+        return
+      }
+      const tab = await chrome.tabs.create({
+        url: 'https://www.facebook.com/marketplace/create/vehicle',
+        active: true,
+      })
+      if (!tab?.id) {
+        await acknowledgeCentralCommand(
+          cmd.commandUid,
+          accountId,
+          state.instanceId,
+          'rejected',
+          'tab_create_failed',
+          cmd.policyRevision,
+        ).catch(() => {})
+        throw new Error('O navegador não retornou o identificador da aba do Marketplace.')
+      }
+      tabId = tab.id
+      knownMarketplaceTabIds.add(tabId)
+      await chrome.storage.local.set({
+        activeCommandInit: {
+          commandUid: cmd.commandUid,
+          jobId: cmd.jobId,
+          accountId,
+          instanceId: state.instanceId,
+          tabId,
+          attempts: nextAttempts,
+          startedAt: initStartedAt,
+          updatedAt: Date.now(),
+          previousStage: matchingInit?.executionStage || 'command_acked',
+          executionStage: 'tab_created',
+          buildFingerprint,
+        },
+      })
+    }
+
+    let startInitiated = false
+    try {
+      const status = await marketplaceReady(tabId)
+      if (!status.ready) {
+        await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+        const failureCode = String(status.failureCode || '')
+        const isTechnicalInitFailure =
+          status.buildMismatch === true ||
+          failureCode === 'content_script_build_mismatch' ||
+          failureCode === 'content_script_unavailable' ||
+          failureCode === 'page_load_timeout' ||
+          failureCode === 'tab_closed'
+        if (isTechnicalInitFailure) {
+          const diagnosticCode = failureCode === 'tab_closed' ? 'command_init_aborted' : failureCode
+          const abortTelemetry = {
+            accountId,
+            jobId: cmd.jobId,
+            commandUid: cmd.commandUid,
+            tabId,
+            navReason: reusedTab ? 'tab_reused' : 'command_init_tab',
+            component: 'background.marketplaceReady',
+            attempts: nextAttempts,
+            previousStage: reusedTab ? 'tab_reused' : 'tab_created',
+            executionStage: 'init_aborted',
+            elapsedMs: Number.isSafeInteger(status.elapsedMs)
+              ? status.elapsedMs
+              : Math.max(0, Date.now() - initStartedAt),
+            buildFingerprint,
+            abortReason: failureCode || 'init_aborted',
+          }
+          await recordNavigationTelemetry(abortTelemetry)
+          await recordConsumerDecision(accountId, diagnosticCode, abortTelemetry)
+          await acknowledgeCentralCommand(
+            cmd.commandUid,
+            accountId,
+            state.instanceId,
+            'rejected',
+            failureCode || 'command_init_aborted',
+            cmd.policyRevision,
+          ).catch(() => {})
+          await chrome.storage.local.set({
+            autoRun: false,
+            autoRunManuallyPaused: true,
+            localPauseReason: {
+              accountId,
+              code: 'dispatch_failed',
+              at: Date.now(),
+              jobId: cmd.jobId,
+            },
+            lastManualLaunchError: {
+              jobId: cmd.jobId,
+              message: status.reason || 'Falha técnica ao preparar a aba do Marketplace.',
+              at: Date.now(),
+            },
+          })
+          // Keep open tab intact (preserves any draft and prevents reload loops).
+          return
+        }
+        await chrome.storage.local.set({
+          facebookSession: {
+            accountId: state.activeAccountId,
+            ready: false,
+            reason: status.reason,
+            checkedAt: Date.now(),
+          },
+          autoRun: false,
+          autoRunManuallyPaused: true,
+          localPauseReason: { accountId, code: 'facebook_not_ready' },
+        })
+        await acknowledgeCentralCommand(
+          cmd.commandUid,
+          accountId,
+          state.instanceId,
+          'rejected',
+          status.blocked
+            ? status.failureCode || 'facebook_not_ready'
+            : failureCode || 'facebook_not_ready',
+          cmd.policyRevision,
+        ).catch(() => {})
+        await recordConsumerDecision(accountId, 'facebook_not_ready', {
+          jobId: cmd.jobId,
+          commandUid: cmd.commandUid,
+          tabId,
+        })
+        // Keep the Facebook tab open for the human to log in or complete a security check.
+        return
+      }
+      await chrome.storage.local.set({
+        facebookSession: { accountId: state.activeAccountId, ready: true, checkedAt: Date.now() },
+      })
+      const beforeStart = await chrome.storage.local.get([
+        'activeAccountId',
+        'instanceId',
+        'centralManagedSeen',
+        'autoRunManuallyPaused',
+        'localPauseReason',
+        'releasedVoluntaryPause',
+        'releasedEmergencyPause',
+        'authNeeded',
+        'token',
+        'refreshToken',
+        'pendingJob',
+        'pendingCommandStart',
+        'pendingResults',
+      ])
+      if (
+        beforeStart.activeAccountId !== state.activeAccountId ||
+        beforeStart.instanceId !== state.instanceId ||
+        localPaused(beforeStart) ||
+        beforeStart.authNeeded ||
+        (!beforeStart.token && !beforeStart.refreshToken) ||
+        beforeStart.pendingJob ||
+        beforeStart.pendingCommandStart ||
+        hasQuarantinedResult(beforeStart.pendingResults, cmd.jobId)
+      ) {
+        await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+        await acknowledgeCentralCommand(
+          cmd.commandUid,
+          accountId,
+          state.instanceId,
+          'rejected',
+          'local_state_changed',
+          cmd.policyRevision,
+        ).catch(() => {})
+        await safeRemoveTab(tabId)
+        return
+      }
+
+      startInitiated = true
+      await executeCentralStart(state, cmd, tabId, { isRecovery: false })
+    } catch (error) {
+      await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+      if (!startInitiated) await safeRemoveTab(tabId)
+      throw error
+    }
+  } finally {
+    if (initializingCommandUid === cmd.commandUid) initializingCommandUid = null
   }
 }
 // After a one-time administrator opt-in (autopilot + auto-advance +
@@ -1634,13 +2084,13 @@ async function consumeQueue() {
     if (!accountId) return
     // Controlled technical auto-recovery for transient dispatch_failed ONLY after backoff
     // expires, when no pending work/publish/result remains and recovery attempts are bounded.
-    // Manual operator_pause, emergency_pause and legacy pauses without timestamp are NEVER cleared.
+    // Pre-v45 legacy dispatch_failed records lacking a timestamp receive a one-time backoff
+    // timestamp when no open work exists, while manual operator_pause, emergency_pause,
+    // result_conflict, facebook_not_ready and unknown/legacy pauses are NEVER cleared.
     if (
       state.centralManagedSeen &&
       state.localPauseReason?.accountId === accountId &&
-      state.localPauseReason?.code === 'dispatch_failed' &&
-      Number.isFinite(state.localPauseReason.at) &&
-      Date.now() - state.localPauseReason.at >= DISPATCH_FAILED_BACKOFF_MS
+      state.localPauseReason?.code === 'dispatch_failed'
     ) {
       const hasOpenWork = Boolean(
         state.pendingJob ||
@@ -1650,7 +2100,22 @@ async function consumeQueue() {
         Object.values(state.pendingResults || {}).some((entry) => !entry.resolvedAt),
       )
       const count = Number(state.dispatchFailedRecoveryCount) || 0
-      if (!hasOpenWork && count < MAX_DISPATCH_FAILED_AUTO_RECOVERIES) {
+      if (!Number.isFinite(state.localPauseReason.at)) {
+        if (!hasOpenWork && count < MAX_DISPATCH_FAILED_AUTO_RECOVERIES) {
+          const stampedReason = {
+            ...state.localPauseReason,
+            at: Date.now(),
+            legacyBackfilled: true,
+          }
+          await chrome.storage.local.set({ localPauseReason: stampedReason })
+          state.localPauseReason = stampedReason
+        }
+      } else if (
+        Date.now() - state.localPauseReason.at >= DISPATCH_FAILED_BACKOFF_MS &&
+        !hasOpenWork &&
+        count < MAX_DISPATCH_FAILED_AUTO_RECOVERIES
+      ) {
+        const previousJobId = Number(state.localPauseReason.jobId) || undefined
         await chrome.storage.local.set({
           autoRunManuallyPaused: false,
           localPauseReason: null,
@@ -1659,7 +2124,7 @@ async function consumeQueue() {
         state.autoRunManuallyPaused = false
         state.localPauseReason = null
         await recordConsumerDecision(accountId, 'dispatch_failed_auto_recovered', {
-          jobId: Number(state.localPauseReason?.jobId) || undefined,
+          jobId: previousJobId,
         })
       }
     }
@@ -1894,12 +2359,17 @@ async function consumeQueue() {
     } catch (error) {
       if (reserved)
         await recordConsumerDecision(accountId, 'dispatch_failed', { jobId: currentJobId })
-      if (!reserved) await chrome.tabs.remove(tab.id).catch(() => {})
+      if (!reserved) await safeRemoveTab(tab.id)
       else
         await chrome.storage.local.set({
           autoRun: false,
           autoRunManuallyPaused: true,
-          localPauseReason: { accountId, code: 'dispatch_failed' },
+          localPauseReason: {
+            accountId,
+            code: 'dispatch_failed',
+            at: Date.now(),
+            jobId: job.jobId,
+          },
           lastManualLaunchError: {
             jobId: job.jobId,
             message: error instanceof Error ? error.message : String(error),
@@ -1977,24 +2447,44 @@ async function validatePendingTab() {
   }
 }
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const wasProgrammaticClose = programmaticallyClosedTabIds.delete(tabId)
   void chrome.storage.local
-    .get(['pendingJob', 'pendingCommandStart', 'pendingPublishes', 'pendingPublish'])
-    .then(async ({ pendingJob, pendingCommandStart, pendingPublishes: stored, pendingPublish }) => {
-      const wasTrackedMarketplace =
-        pendingJob?.tabId === tabId ||
-        pendingCommandStart?.tabId === tabId ||
-        Object.values(pendingPublishes({ pendingPublishes: stored, pendingPublish })).some(
-          (entry) => entry.tabId === tabId,
-        ) ||
-        knownMarketplaceTabIds.delete(tabId)
-      if (pendingJob?.tabId === tabId) await clearPendingExecution(pendingJob)
-      if (pendingCommandStart?.tabId === tabId)
-        await chrome.storage.local.remove('pendingCommandStart')
-      // Avoid redundant /commands/poll traffic when unrelated browser tabs close.
-      if (!wasTrackedMarketplace) return
-      // Publication evidence and the result outbox survive tab closure.
-      await consumeQueue()
-    })
+    .get([
+      'pendingJob',
+      'pendingCommandStart',
+      'activeCommandInit',
+      'pendingPublishes',
+      'pendingPublish',
+    ])
+    .then(
+      async ({
+        pendingJob,
+        pendingCommandStart,
+        activeCommandInit,
+        pendingPublishes: stored,
+        pendingPublish,
+      }) => {
+        const wasTrackedMarketplace =
+          pendingJob?.tabId === tabId ||
+          pendingCommandStart?.tabId === tabId ||
+          activeCommandInit?.tabId === tabId ||
+          Object.values(pendingPublishes({ pendingPublishes: stored, pendingPublish })).some(
+            (entry) => entry.tabId === tabId,
+          ) ||
+          knownMarketplaceTabIds.delete(tabId)
+        if (pendingJob?.tabId === tabId) await clearPendingExecution(pendingJob)
+        if (pendingCommandStart?.tabId === tabId)
+          await chrome.storage.local.remove('pendingCommandStart')
+        if (activeCommandInit?.tabId === tabId)
+          await chrome.storage.local.remove('activeCommandInit')
+        // Programmatic cleanup (e.g. rejected /start or completed validation tab) must NEVER
+        // trigger an immediate re-poll loop.
+        if (wasProgrammaticClose || !wasTrackedMarketplace) return
+        if (queueConsumerRunning || recoveryInFlight || initializingCommandUid) return
+        // Publication evidence and the result outbox survive tab closure.
+        await consumeQueue()
+      },
+    )
     .catch((error) => console.warn('AutoFlow: falha ao liberar a aba', error))
 })
 // Startup and alarms share one recovery pass. Deliver durable results and
@@ -2189,7 +2679,7 @@ async function acknowledgeResult(entry) {
           closedAt: Date.now(),
         },
       })
-      void chrome.tabs.remove(pendingJob.tabId).catch(() => {})
+      void safeRemoveTab(pendingJob.tabId)
     }
   }
   if (entry.payload.published) removePendingPublish(entry.jobId, undefined, entry.leaseToken)
