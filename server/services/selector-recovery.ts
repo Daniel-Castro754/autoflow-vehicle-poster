@@ -1365,8 +1365,12 @@ export function evaluateDraftValidationReport(
     const expected = canonicalGroupTarget(outcome.expected)
     if (!authorizedGroups.has(expected)) return false
     if (expected.startsWith('id:')) {
-      const expectedId = String(outcome.expectedGroupId || '').trim().toLowerCase()
-      const observedId = String(outcome.observedGroupId || '').trim().toLowerCase()
+      const expectedId = String(outcome.expectedGroupId || '')
+        .trim()
+        .toLowerCase()
+      const observedId = String(outcome.observedGroupId || '')
+        .trim()
+        .toLowerCase()
       return expectedId === expected.slice(3) && observedId === expectedId
     }
     const observedName = String(outcome.observedName || '').trim()
