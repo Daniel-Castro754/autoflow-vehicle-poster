@@ -1,14 +1,18 @@
 FROM node:24-alpine AS build
 WORKDIR /app
+ARG AUTOFLOW_BUILD_COMMIT=
+ENV AUTOFLOW_BUILD_COMMIT=${AUTOFLOW_BUILD_COMMIT}
 COPY package*.json ./
 RUN npm ci
 COPY . .
-RUN npm run build && npm prune --omit=dev
+RUN npm run build && npm run build:extension && npm prune --omit=dev
+RUN if [ -n "$AUTOFLOW_BUILD_COMMIT" ]; then printf '%s\n' "$AUTOFLOW_BUILD_COMMIT" > /app/dist/build-commit.txt; fi
 
 FROM node:24-alpine
 WORKDIR /app
 ENV NODE_ENV=production HOST=0.0.0.0 PUBLIC_ORIGIN=http://127.0.0.1:3333
 COPY --from=build --chown=node:node /app/dist ./dist
+COPY --from=build --chown=node:node /app/extension ./extension
 COPY --from=build --chown=node:node /app/server ./server
 COPY --from=build --chown=node:node /app/scripts ./scripts
 COPY --from=build --chown=node:node /app/node_modules ./node_modules

@@ -21,7 +21,12 @@ import {
   getCompiledSelectorConfigVersion,
   isSelectorCircuitBreakerPause,
 } from './selector-health.ts'
-import { summarizeProfileRecoveryState } from './selector-recovery.ts'
+import { classifyPauseOrigin, summarizeProfileRecoveryState } from './selector-recovery.ts'
+import {
+  getExpectedExtensionBuildIdentity,
+  getServerBuildCommit,
+  verifyExtensionDistributionSync,
+} from './build-identity.ts'
 
 const modes = ['disabled', 'manual', 'supervised', 'full'] as const
 type Mode = (typeof modes)[number]
@@ -150,6 +155,7 @@ function viewProfile(row: Profile, enabled: boolean) {
     platform: row.platform,
     desiredMode: row.mode,
     desiredAutomaticConsumption: enabled && ['supervised', 'full'].includes(row.mode),
+    serverPaused: Boolean(row.automationPaused),
     policyUpdatedAt: row.updatedAt,
     acknowledgedRevision: null,
   }
@@ -248,6 +254,41 @@ function profileExecutorDiagnostics(
   const loadedSelectorVersion = lastKnownPresence?.selectorConfigVersion || null
   const compiledExtensionVersion = getCompiledExtensionVersion() || null
   const compiledSelectorVersion = getCompiledSelectorConfigVersion() || null
+  const expectedBuild = getExpectedExtensionBuildIdentity()
+  const loadedBuild = lastKnownPresence
+    ? {
+        extensionVersion: lastKnownPresence.extensionVersion || '',
+        selectorConfigVersion: lastKnownPresence.selectorConfigVersion || '',
+        executionEngineVersion: lastKnownPresence.executionEngineVersion || '',
+        evidenceContractVersion: lastKnownPresence.evidenceContractVersion || '',
+        buildCommit: lastKnownPresence.buildCommit || '',
+        buildFingerprint: lastKnownPresence.buildFingerprint || '',
+        protocolVersion: lastKnownPresence.protocol,
+        componentHashes: lastKnownPresence.componentHashes,
+      }
+    : null
+  const buildStatus: 'current' | 'stale' | 'incompatible' | 'unverified' = (() => {
+    if (!lastKnownPresence) return 'unverified'
+    if (lastKnownPresence.protocol !== 3) return 'incompatible'
+    if (!expectedBuild) return 'unverified'
+    if (!loadedBuild?.buildFingerprint) {
+      if (
+        expectedBuild.selectorConfigVersion &&
+        loadedSelectorVersion &&
+        loadedSelectorVersion !== expectedBuild.selectorConfigVersion
+      ) {
+        return 'stale'
+      }
+      return 'unverified'
+    }
+    if (loadedBuild.buildFingerprint === expectedBuild.buildFingerprint) return 'current'
+    return 'stale'
+  })()
+  const pauseOrigin = classifyPauseOrigin({
+    paused: row.automationPaused,
+    pauseSource: row.automationPauseSource,
+    pauseReason: row.automationPauseReason,
+  })
   const seenMs = parseSqliteTimestamp(row.lastSeenAt)
   const extensionConnected =
     row.accountStatus === 'connected' &&
@@ -255,6 +296,21 @@ function profileExecutorDiagnostics(
     seenMs <= now + 60_000 &&
     now - seenMs <= 300_000
   const capacity = profileCapacity(db, org, row.id, now)
+
+  const isolatedJobsCount = (() => {
+    try {
+      const r = db
+        .prepare(
+          `SELECT COUNT(*) count FROM publication_jobs
+           WHERE organization_id=? AND social_account_id=?
+             AND status='awaiting_confirmation' AND recovery_state='isolated_exhausted'`,
+        )
+        .get(org, row.id) as { count: number } | undefined
+      return r?.count ?? 0
+    } catch {
+      return 0
+    }
+  })()
 
   const currentJobRow = db
     .prepare(
@@ -264,7 +320,7 @@ function profileExecutorDiagnostics(
        printf('%d %s %s',v.year,v.make,v.model) vehicleTitle
        FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
        WHERE j.organization_id=? AND j.social_account_id=?
-         AND j.status IN ('filling','awaiting_confirmation')
+         AND (j.status='filling' OR (j.status='awaiting_confirmation' AND COALESCE(j.recovery_state,'')!='isolated_exhausted'))
        ORDER BY CASE j.status WHEN 'filling' THEN 0 ELSE 1 END, j.updated_at DESC
        LIMIT 1`,
     )
@@ -303,6 +359,7 @@ function profileExecutorDiagnostics(
     },
     loadedSelectorVersion || '',
     now,
+    loadedBuild,
   )
 
   const pendingJobs = db
@@ -415,6 +472,7 @@ function profileExecutorDiagnostics(
   let blockReason: string | null = null
   let nextPlannedAction: string
 
+  const blockingReviewJobsCount = Math.max(0, (observed?.reviewJobs ?? 0) - isolatedJobsCount)
   if (!row.browserProfile?.trim()) {
     availability = 'offline'
     blockReason = 'Perfil sem associação com diretório Brave.'
@@ -438,7 +496,7 @@ function profileExecutorDiagnostics(
         ? 'Sessão da extensão expirada ou revogada.'
         : 'Login ou formulário do Facebook indisponível.'
     nextPlannedAction = 'Reautenticar perfil no Brave'
-  } else if (currentJobRow?.status === 'awaiting_confirmation' || (observed?.reviewJobs ?? 0) > 0) {
+  } else if (currentJobRow?.status === 'awaiting_confirmation' || blockingReviewJobsCount > 0) {
     availability = 'review_blocked'
     blockReason = currentJobRow
       ? `Trabalho #${currentJobRow.id} aguardando revisão/confirmação.`
@@ -508,7 +566,7 @@ function profileExecutorDiagnostics(
     authState !== 'facebook_auth_required' &&
     authState !== 'security_checkpoint' &&
     currentJobRow?.status !== 'awaiting_confirmation' &&
-    (observed?.reviewJobs ?? 0) === 0
+    blockingReviewJobsCount === 0
   const profileAuthorized =
     p.centralManaged === 1 && p.enabled === 1 && ['manual', 'supervised', 'full'].includes(row.mode)
   const profileBlocked =
@@ -565,7 +623,7 @@ function profileExecutorDiagnostics(
     if (authState === 'security_checkpoint') return 'blocked_security_checkpoint'
     if (authState === 'extension_auth_required') return 'blocked_extension_auth'
     if (authState === 'facebook_auth_required') return 'blocked_facebook_auth'
-    if (currentJobRow?.status === 'awaiting_confirmation' || (observed?.reviewJobs ?? 0) > 0) {
+    if (currentJobRow?.status === 'awaiting_confirmation' || blockingReviewJobsCount > 0) {
       if (currentJobReconciliation?.classification === 'publication_uncertain')
         return 'blocked_uncertain_publication'
       if (currentJobReconciliation?.classification === 'platform_restriction')
@@ -615,7 +673,12 @@ function profileExecutorDiagnostics(
       loadedSelectorVersion,
       compiledExtensionVersion,
       compiledSelectorVersion,
-      selectorVersionOutdated: recovery.selectorVersionOutdated,
+      loadedBuild,
+      expectedBuild,
+      buildStatus,
+      pauseOrigin,
+      isolatedJobsCount,
+      selectorVersionOutdated: recovery.selectorVersionOutdated || buildStatus === 'stale',
       exactBlockCode,
       nextEligibleAt,
       recovery,
@@ -765,8 +828,13 @@ export function autonomyPolicyReport(db: DatabaseSync, org: number) {
   const modesCount = { disabled: 0, manual: 0, supervised: 0, full: 0 }
   for (const profile of profiles) modesCount[profile.desiredMode]++
 
+  const expectedBuild = getExpectedExtensionBuildIdentity()
+  const extensionSync = verifyExtensionDistributionSync()
   return {
     ...common(p),
+    serverCommit: getServerBuildCommit(),
+    expectedBuild,
+    extensionSync,
     truncated: rows.length > 250,
     existingAutomation: existing ?? null,
     activationReadiness: managementReadiness(db, org, p, rows),

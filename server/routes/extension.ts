@@ -16,9 +16,11 @@ import {
   completeExecutionCommand,
   pollExecutionCommand,
   recordOrchestratorDecision,
+  recordPresenceSupervisionDecision,
   STAGE_TIMEOUT_MAX_SECONDS,
   startExecutionCommand,
 } from '../services/central-orchestrator.ts'
+import { sanitizeBuildIdentity } from '../services/build-identity.ts'
 import {
   abortDraftValidationInTx,
   completeDraftValidationInTx,
@@ -377,6 +379,7 @@ export async function handleExtensionRoute(
           !Array.isArray(body.facebookSession)
             ? (body.facebookSession as Record<string, unknown>)
             : null
+        const presenceBuild = sanitizeBuildIdentity(body)
         if (
           recordStagedObservation(
             db,
@@ -397,6 +400,19 @@ export async function handleExtensionRoute(
                 : {}),
               ...(typeof body.selectorConfigVersion === 'string'
                 ? { selectorConfigVersion: body.selectorConfigVersion }
+                : {}),
+              ...(presenceBuild.executionEngineVersion
+                ? { executionEngineVersion: presenceBuild.executionEngineVersion }
+                : {}),
+              ...(presenceBuild.evidenceContractVersion
+                ? { evidenceContractVersion: presenceBuild.evidenceContractVersion }
+                : {}),
+              ...(presenceBuild.buildCommit ? { buildCommit: presenceBuild.buildCommit } : {}),
+              ...(presenceBuild.buildFingerprint
+                ? { buildFingerprint: presenceBuild.buildFingerprint }
+                : {}),
+              ...(presenceBuild.componentHashes
+                ? { componentHashes: presenceBuild.componentHashes }
                 : {}),
             },
           )
@@ -421,6 +437,30 @@ export async function handleExtensionRoute(
             body.autoRun,
             now,
           )
+          if (current.enforcement === 'managed_guard') {
+            const syncRaw =
+              body.autonomySync && typeof body.autonomySync === 'object'
+                ? (body.autonomySync as Record<string, unknown>)
+                : null
+            const localPauseCode =
+              typeof syncRaw?.localPause === 'string' ? syncRaw.localPause : 'none'
+            const acctPause = db
+              .prepare(
+                'SELECT automation_paused paused, automation_pause_reason pauseReason FROM social_accounts WHERE id=? AND organization_id=?',
+              )
+              .get(accountId, auth.organizationId) as
+              { paused?: number; pauseReason?: string | null } | undefined
+            recordPresenceSupervisionDecision(db, {
+              organizationId: auth.organizationId,
+              accountId,
+              policyRevision: current.revision,
+              autonomyMode: current.profile.desiredMode,
+              localPause: localPauseCode,
+              serverPaused: Boolean(acctPause?.paused),
+              pauseReason: acctPause?.pauseReason,
+              now,
+            })
+          }
           const release = takePauseRelease(
             db,
             auth.organizationId,
@@ -2618,11 +2658,71 @@ export async function handleExtensionRoute(
         Math.trunc(Number(reportInput.groupsConfirmed ?? previousReport.groupsConfirmed) || 0),
       ),
     )
+    const incomingBuild = sanitizeBuildIdentity(reportInput)
+    const rawPhotoEv =
+      (reportInput.photoEvidence &&
+      typeof reportInput.photoEvidence === 'object' &&
+      !Array.isArray(reportInput.photoEvidence)
+        ? (reportInput.photoEvidence as Record<string, unknown>)
+        : null) ||
+      (b.draftValidation &&
+      typeof b.draftValidation === 'object' &&
+      !Array.isArray(b.draftValidation) &&
+      (b.draftValidation as Record<string, unknown>).photoEvidence &&
+      typeof (b.draftValidation as Record<string, unknown>).photoEvidence === 'object'
+        ? ((b.draftValidation as Record<string, unknown>).photoEvidence as Record<string, unknown>)
+        : null)
+    const sanitizedPhotoEvidence = rawPhotoEv
+      ? {
+          expectedCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.expectedCount) || 0)),
+          ),
+          selectedCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.selectedCount) || 0)),
+          ),
+          cumulativeSelectedCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.cumulativeSelectedCount) || 0)),
+          ),
+          cumulativeAcceptedCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.cumulativeAcceptedCount) || 0)),
+          ),
+          currentInputFileCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.currentInputFileCount) || 0)),
+          ),
+          completedImageCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.completedImageCount) || 0)),
+          ),
+          pendingImageCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.pendingImageCount) || 0)),
+          ),
+          uploadMode: String(rawPhotoEv.uploadMode || '').slice(0, 24),
+          uploadCompleted: rawPhotoEv.uploadCompleted === true,
+          verified: rawPhotoEv.verified === true,
+          inputFound: rawPhotoEv.inputFound !== false,
+        }
+      : undefined
     const report = {
       ...(soldInterrupted ? { saleInterrupted: true } : {}),
       filledCount: Math.max(0, Number(reportInput.filledCount) || 0),
       totalCount: Math.max(0, Number(reportInput.totalCount) || 0),
       imageCount: Math.max(0, Number(reportInput.imageCount) || 0),
+      ...(sanitizedPhotoEvidence ? { photoEvidence: sanitizedPhotoEvidence } : {}),
+      ...(incomingBuild.executionEngineVersion
+        ? { executionEngineVersion: incomingBuild.executionEngineVersion }
+        : {}),
+      ...(incomingBuild.evidenceContractVersion
+        ? { evidenceContractVersion: incomingBuild.evidenceContractVersion }
+        : {}),
+      ...(incomingBuild.buildFingerprint
+        ? { buildFingerprint: incomingBuild.buildFingerprint }
+        : {}),
       missing: Array.isArray(reportInput.missing)
         ? reportInput.missing.map(String).slice(0, 30)
         : [],
@@ -2812,6 +2912,10 @@ export async function handleExtensionRoute(
             typeof b.workerSelectorConfigVersion === 'string'
               ? b.workerSelectorConfigVersion
               : null,
+          expectedBuildFingerprint: pendingVal?.buildFingerprint || null,
+          workerBuildFingerprint:
+            typeof b.workerBuildFingerprint === 'string' ? b.workerBuildFingerprint : null,
+          allowRelevantBuildUpgrade: pendingVal?.allowRelevantBuildUpgrade === true,
           resultUrl: incomingResultUrl,
           unexpectedPublishSignal: b.unexpectedPublishSignal === true,
           diagnostics,
