@@ -47,11 +47,7 @@ export function evaluateFixtureEvidence(contract, snapshot) {
     return result()
   }
 
-  if (
-    !record(snapshot) ||
-    !Array.isArray(snapshot.controls) ||
-    snapshot.controls.length > 100
-  ) {
+  if (!record(snapshot) || !Array.isArray(snapshot.controls) || snapshot.controls.length > 100) {
     reasons.add('invalid_snapshot')
     return result()
   }

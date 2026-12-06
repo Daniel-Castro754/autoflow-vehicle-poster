@@ -81,3 +81,11 @@ Os testes incluem um cenário sintético de 20 controles, com uma variante de tr
 Executar: `npm run test:extension-evidence-contract`.
 
 A branch desta etapa parte do commit de formatação 27b9821 do PR #262 para evitar reintroduzir a falha conhecida. A integração depende da aprovação e integração do PR #262. Não é uma alteração operacional nem uma homologação do Extension Core.
+
+## Evidências coletadas em navegador — quarta etapa
+
+O laboratório usa o contrato de evidência com 20 checkboxes de uma página inventada e compara duas leituras consecutivas. Exercita a ausência de três controles e a mudança de valor e estado habilitado. A identidade é um atributo definido pela própria fixture, não uma prova de identidade externa. A estabilidade entre duas leituras não garante estabilidade futura. O teste não chama o executor, não clica em destinos e não usa redes sociais.
+
+O CI passa a disponibilizar o JSON das 90 amostras do teste de instrumentação como artefato extension-core-local-measurements, inclusive em execuções aprovadas. Somente o arquivo de medições sintéticas é incluído nesse novo artefato. Não se trata de um benchmark A/B da extensão operacional.
+
+O diagnóstico de formatação passa a mostrar as diferenças de todos os arquivos rastreados, sem fazer commit nem aprovar automaticamente o check. A regra de formatação continua obrigatória.

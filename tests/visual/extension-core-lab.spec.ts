@@ -1,4 +1,6 @@
 import { expect, test } from '@playwright/test'
+import { writeFileSync } from 'node:fs'
+import { evaluateFixtureEvidence } from '../helpers/extension-evidence-contract.mjs'
 
 const fixture = `
 <main>
@@ -52,6 +54,76 @@ test.describe('Extension Core: laboratório local de evidências', () => {
     const stage = page.getByRole('region', { name: 'Etapa de revisão' })
     await expect(stage).toHaveAttribute('aria-busy', 'true')
     await expect(stage.getByRole('button')).toHaveCount(0)
+  })
+
+  test('valida snapshots de controles sintéticos e rejeita alterações', async ({ page }) => {
+    await page.route('**/*', (route) => route.abort())
+    const contract = {
+      fixtureId: 'local-review',
+      revision: 1,
+      controls: Array.from({ length: 20 }, (_, index) => ({
+        id: 'item-' + index,
+        value: true,
+      })),
+    }
+    const controls = contract.controls.map(({ id }) => {
+      return '<input type="checkbox" data-id="' + id + '" checked>'
+    })
+    const markup =
+      '<main data-fixture="local-review" data-revision="1">' + controls.join('') + '</main>'
+    await page.setContent(markup)
+
+    const read = () =>
+      page.evaluate(() => {
+        const root = document.querySelector('main')
+        const revision = Number(root?.getAttribute('data-revision'))
+        const items = Array.from(document.querySelectorAll<HTMLInputElement>('main input'))
+        return {
+          fixtureId: root?.getAttribute('data-fixture'),
+          revision,
+          complete: Boolean(root),
+          busy: root?.getAttribute('aria-busy') === 'true',
+          controls: items.map((item) => ({
+            id: item.dataset.id,
+            observedId: item.dataset.id,
+            revision,
+            connected: item.isConnected,
+            visible: item.getClientRects().length > 0,
+            enabled: !item.matches(':disabled'),
+            value: item.checked,
+          })),
+        }
+      })
+    const observe = async () => {
+      const first = await read()
+      const second = await read()
+      const stable = JSON.stringify(first) === JSON.stringify(second)
+      return {
+        ...second,
+        stable,
+        controls: second.controls.map((item) => ({ ...item, stable })),
+      }
+    }
+
+    const valid = await observe()
+    expect(evaluateFixtureEvidence(contract, valid).passed).toBe(true)
+    await page.locator('main input').nth(19).evaluate((item) => item.remove())
+    await page.locator('main input').nth(18).evaluate((item) => item.remove())
+    await page.locator('main input').nth(17).evaluate((item) => item.remove())
+    const partial = await observe()
+    expect(partial.controls).toHaveLength(17)
+    expect(evaluateFixtureEvidence(contract, partial).reasons).toContain('missing_observation')
+
+    await page.setContent(markup)
+    await page.locator('main input').first().evaluate((item) => {
+      const control = item as HTMLInputElement
+      control.checked = false
+      control.disabled = true
+    })
+    const changed = evaluateFixtureEvidence(contract, await observe())
+    expect(changed.passed).toBe(false)
+    expect(changed.reasons).toContain('value_mismatch')
+    expect(changed.reasons).toContain('control_state_unverified')
   })
 
   test('coleta monotônica em 30 fixtures locais por cenário', async ({ page }, testInfo) => {
@@ -110,8 +182,11 @@ test.describe('Extension Core: laboratório local de evidências', () => {
       }
     }
     expect(samples).toHaveLength(90)
+    const report = JSON.stringify({ schema: 1, kind: 'instrumentation-smoke', samples }, null, 2)
+    const output = testInfo.outputPath('extension-core-lab-measurements.json')
+    writeFileSync(output, report)
     await testInfo.attach('extension-core-local-measurements', {
-      body: JSON.stringify({ schema: 1, kind: 'instrumentation-smoke', samples }, null, 2),
+      path: output,
       contentType: 'application/json',
     })
   })
