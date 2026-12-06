@@ -14,6 +14,8 @@ export type SelectorHealthReport = {
 }
 
 const SELECTOR_CIRCUIT_BREAKER_PREFIX = 'Possível mudança no formulário do Facebook:'
+const LEGACY_SELECTOR_PAUSE_PATTERN =
+  /(?:falha|erro).{0,80}(?:identifica|localiza|encontra).{0,80}(?:campo|seletor|formul)|(?:campo|seletor|formul).{0,80}(?:não|nao).{0,40}(?:encontr|identific|localiz)/i
 let cachedCompiledSelectorVersion: string | null = null
 let cachedCompiledExtensionVersion: string | null = null
 const pauseMetaColumnsCache = new WeakMap<DatabaseSync, boolean>()
@@ -106,7 +108,45 @@ export function isSelectorCircuitBreakerPause(account: {
   if (source === 'manual') return false
   if (source === 'selector_circuit_breaker') return true
   const reason = String(account.pauseReason || '').trim()
-  return !source && reason.startsWith(SELECTOR_CIRCUIT_BREAKER_PREFIX)
+  return (
+    !source &&
+    (reason.startsWith(SELECTOR_CIRCUIT_BREAKER_PREFIX) ||
+      LEGACY_SELECTOR_PAUSE_PATTERN.test(reason))
+  )
+}
+
+export function backfillLegacySelectorPauseMetadata(
+  db: DatabaseSync,
+  organizationId: number,
+  accountId: number,
+  selectorVersion?: string | null,
+) {
+  if (!hasPauseMetaColumns(db)) return false
+  const account = db
+    .prepare(
+      `SELECT automation_paused paused, automation_pause_source pauseSource,
+        automation_pause_reason pauseReason, automation_pause_selector_version pauseVersion
+       FROM social_accounts WHERE id=? AND organization_id=?`,
+    )
+    .get(accountId, organizationId) as
+    | {
+        paused: number
+        pauseSource: string | null
+        pauseReason: string | null
+        pauseVersion: string | null
+      }
+    | undefined
+  if (!account || !isSelectorCircuitBreakerPause(account)) return false
+  const cleanVersion = sanitizeVersionToken(selectorVersion)
+  const result = db
+    .prepare(
+      `UPDATE social_accounts
+       SET automation_pause_source=CASE WHEN COALESCE(automation_pause_source,'')='' THEN 'selector_circuit_breaker' ELSE automation_pause_source END,
+           automation_pause_selector_version=CASE WHEN COALESCE(automation_pause_selector_version,'')='' AND ?!='' THEN ? ELSE automation_pause_selector_version END
+       WHERE id=? AND organization_id=? AND automation_paused=1`,
+    )
+    .run(cleanVersion, cleanVersion, accountId, organizationId)
+  return result.changes > 0
 }
 
 export function latestSelectorFailureVersionForAccount(

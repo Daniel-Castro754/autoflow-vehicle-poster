@@ -2089,6 +2089,9 @@ const sampleVehicleTask = (jobId) => ({
   assert.deepEqual([...report.missing], [])
   assert.equal(report.advanced, true)
   assert.equal(report.published, true)
+  assert.equal(report.groupsExpected, 2)
+  assert.equal(report.groupsConfirmed, 2)
+  assert.deepEqual([...report.groupsUnavailable], [])
   assert.equal(report.groupOutcomes.length, 2, 'Normal execution must expose per-group outcomes')
   assert.deepEqual(
     JSON.parse(JSON.stringify(report.groupOutcomes.map((outcome) => outcome.status))),

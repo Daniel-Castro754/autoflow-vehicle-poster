@@ -112,14 +112,37 @@ export function handleDashboardRoute(
       .prepare(
         `SELECT COUNT(*) total,
       SUM(CASE WHEN status IN ('pending','filling','awaiting_confirmation') THEN 1 ELSE 0 END) pending,
-      SUM(CASE WHEN status IN ('completed','removed') THEN 1 ELSE 0 END) completed,
+      SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) pendingOnly,
+      SUM(CASE WHEN status='filling' THEN 1 ELSE 0 END) filling,
+      SUM(CASE WHEN status='awaiting_confirmation' THEN 1 ELSE 0 END) awaitingConfirmation,
+      SUM(CASE WHEN status='awaiting_confirmation' AND COALESCE(recovery_state,'')='isolated_exhausted' THEN 1 ELSE 0 END) isolatedExhausted,
+      SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) completed,
+      SUM(CASE WHEN status='removed' THEN 1 ELSE 0 END) removed,
+      SUM(CASE WHEN status='canceled' THEN 1 ELSE 0 END) canceled,
       SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) errors,
       SUM(CASE WHEN status IN ('pending','filling','error','awaiting_confirmation') AND extension_visible=1 AND paused=0 AND (scheduled_at IS NULL OR datetime(scheduled_at)<=CURRENT_TIMESTAMP) THEN 1 ELSE 0 END) extensionAvailable,
       SUM(CASE WHEN status IN ('pending','filling','error','awaiting_confirmation') AND scheduled_at IS NOT NULL AND datetime(scheduled_at)>CURRENT_TIMESTAMP THEN 1 ELSE 0 END) scheduled
       FROM publication_jobs WHERE organization_id=?`,
       )
-      .get(auth.organizationId)
-    send(res, 200, { vehicles, publications })
+      .get(auth.organizationId) as Record<string, unknown>
+    let confirmedLedgerActive: number
+    try {
+      const ledgerRow = db
+        .prepare(
+          `SELECT COUNT(*) count FROM publication_listing_ledger WHERE organization_id=? AND status='active'`,
+        )
+        .get(auth.organizationId) as { count?: number } | undefined
+      confirmedLedgerActive = Number(ledgerRow?.count || 0)
+    } catch {
+      confirmedLedgerActive = 0
+    }
+    send(res, 200, {
+      vehicles,
+      publications: {
+        ...publications,
+        confirmedLedgerActive,
+      },
+    })
     return true
   }
   if (req.method === 'GET' && url.pathname === '/api/overview') {

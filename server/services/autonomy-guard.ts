@@ -281,9 +281,10 @@ export function centralReservationGuard(
 
   const job = db
     .prepare(
-      'SELECT status,paused,extension_visible visible FROM publication_jobs WHERE id=? AND organization_id=? AND social_account_id=?',
+      'SELECT vehicle_id vehicleId,status,paused,extension_visible visible FROM publication_jobs WHERE id=? AND organization_id=? AND social_account_id=?',
     )
-    .get(jobId, org, accountId) as { status: string; paused: number; visible: number } | undefined
+    .get(jobId, org, accountId) as
+    { vehicleId: number; status: string; paused: number; visible: number } | undefined
   if (isDraftValidation) {
     if (
       !job ||
@@ -315,16 +316,39 @@ export function centralReservationGuard(
         return deny('unresolved_work')
     }
   } else {
-    if (job?.status !== 'pending' || job.paused !== 0 || job.visible !== 1)
+    if (!job || job.status !== 'pending' || job.paused !== 0 || job.visible !== 1)
       return deny('pending_only')
-    if (
-      db
-        .prepare(
-          "SELECT id FROM publication_jobs WHERE organization_id=? AND social_account_id=? AND status IN ('filling','awaiting_confirmation') LIMIT 1",
-        )
-        .get(org, accountId)
-    )
-      return deny('unresolved_work')
+    const unresolvedOthers = db
+      .prepare(
+        `SELECT id, vehicle_id vehicleId, status, COALESCE(recovery_state,'') recoveryState
+         FROM publication_jobs
+         WHERE organization_id=? AND social_account_id=?
+           AND status IN ('filling','awaiting_confirmation')`,
+      )
+      .all(org, accountId) as Array<{
+      id: number
+      vehicleId: number
+      status: string
+      recoveryState: string
+    }>
+    for (const other of unresolvedOthers) {
+      // Active execution always blocks the entire profile.
+      if (other.status === 'filling') return deny('unresolved_work')
+      // Only explicitly isolated exhausted pre-publish jobs for a DIFFERENT vehicle may
+      // coexist with a new publish reservation, and every safety fence is re-verified live.
+      if (other.recoveryState !== 'isolated_exhausted' || other.vehicleId === job.vehicleId) {
+        return deny('unresolved_work')
+      }
+      const assessment = classifyJobReconciliation(db, org, other.id)
+      if (
+        !assessment ||
+        assessment.publicationMayExist ||
+        assessment.evidence.openConflict ||
+        (assessment.classification === 'platform_restriction' && !assessment.evidence.vehicleSold)
+      ) {
+        return deny('unresolved_work')
+      }
+    }
   }
 
   const autoPublish = !isDraftValidation && currentMode === 'full' && command.autoPublish === 1

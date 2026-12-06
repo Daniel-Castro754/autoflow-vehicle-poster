@@ -79,6 +79,16 @@ export type HistoricalFillSummary = {
   updatedAt: string | null
 }
 
+export type BuildIdentitySummary = {
+  extensionVersion: string
+  selectorConfigVersion: string
+  executionEngineVersion: string
+  evidenceContractVersion: string
+  buildCommit: string
+  buildFingerprint: string
+  protocolVersion?: number
+}
+
 export type ExecutorDiagnostics = {
   availability:
     | 'available'
@@ -108,6 +118,11 @@ export type ExecutorDiagnostics = {
   loadedSelectorVersion?: string | null
   compiledExtensionVersion?: string | null
   compiledSelectorVersion?: string | null
+  loadedBuild?: BuildIdentitySummary | null
+  expectedBuild?: BuildIdentitySummary | null
+  buildStatus?: 'current' | 'stale' | 'incompatible' | 'unverified'
+  pauseOrigin?: 'none' | 'manual' | 'selector_circuit_breaker' | 'unknown_legacy'
+  isolatedJobsCount?: number
   selectorVersionOutdated?: boolean
   exactBlockCode?: string | null
   nextEligibleAt?: string | null
@@ -240,6 +255,14 @@ export type AutonomyReport = {
   enabled: boolean
   revision: number
   truncated: boolean
+  serverCommit?: string
+  expectedBuild?: BuildIdentitySummary | null
+  extensionSync?: {
+    checked: boolean
+    inSync: boolean
+    sourceFingerprint: string
+    distFingerprint: string
+  } | null
   summary?: {
     onlineProfiles: number
     offlineProfiles: number
@@ -334,6 +357,9 @@ export type ProfileCardSummary = {
   currentWorkLabel: string | null
   loadedVersionLabel: string
   selectorOutdated: boolean
+  buildStatus: 'current' | 'stale' | 'incompatible' | 'unverified'
+  pauseOrigin: 'none' | 'manual' | 'selector_circuit_breaker' | 'unknown_legacy'
+  isolatedJobsCount: number
   recoveryStateLabel: string
   recoveryTone: Tone
   executionElapsedLabel: string | null
@@ -738,7 +764,12 @@ export function summarizeProfileCard(
     currentSituationLabel = 'Bloqueado (aguardando confirmação)'
     tone = 'warning'
   } else if (exec?.availability === 'server_paused') {
-    currentSituationLabel = 'Pausado no servidor'
+    currentSituationLabel =
+      exec.pauseOrigin === 'selector_circuit_breaker'
+        ? 'Pausado (circuito de seletores)'
+        : exec.pauseOrigin === 'unknown_legacy'
+          ? 'Pausa legada no servidor'
+          : 'Pausado no servidor'
     tone = 'warning'
   } else if (exec?.availability === 'local_paused') {
     currentSituationLabel =
@@ -796,12 +827,29 @@ export function summarizeProfileCard(
   const loadedExt = exec?.loadedExtensionVersion ? `v${exec.loadedExtensionVersion}` : null
   const loadedSel = exec?.loadedSelectorVersion || null
   const compiledSel = exec?.compiledSelectorVersion || null
-  const selectorOutdated = Boolean(exec?.selectorVersionOutdated)
+  const loadedEngine = exec?.loadedBuild?.executionEngineVersion || null
+  const loadedFp = exec?.loadedBuild?.buildFingerprint
+    ? exec.loadedBuild.buildFingerprint.slice(0, 8)
+    : null
+  const buildStatus = exec?.buildStatus ?? 'unverified'
+  const selectorOutdated = Boolean(exec?.selectorVersionOutdated || buildStatus === 'stale')
   const loadedVersionLabel = loadedSel
-    ? `${loadedExt ? `${loadedExt} · ` : ''}seletores ${loadedSel}${selectorOutdated && compiledSel ? ` (compilado ${compiledSel})` : ''}`
+    ? [
+        loadedExt,
+        `seletores ${loadedSel}`,
+        loadedEngine ? `motor ${loadedEngine}` : null,
+        loadedFp ? `build ${loadedFp}` : null,
+        selectorOutdated && compiledSel && compiledSel !== loadedSel
+          ? `(compilado ${compiledSel})`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')
     : loadedExt
       ? `${loadedExt} · seletores não reportados`
       : 'Versão não reportada'
+  const isolatedJobsCount = exec?.isolatedJobsCount ?? 0
+  const pauseOrigin = exec?.pauseOrigin ?? 'none'
 
   const rec = exec?.recovery
   const recoveryState = rec?.state ?? (exec?.profileRecovering ? 'validation_backoff' : 'idle')
@@ -882,6 +930,9 @@ export function summarizeProfileCard(
     currentWorkLabel,
     loadedVersionLabel,
     selectorOutdated,
+    buildStatus,
+    pauseOrigin,
+    isolatedJobsCount,
     recoveryStateLabel,
     recoveryTone,
     executionElapsedLabel: elapsedFormatted

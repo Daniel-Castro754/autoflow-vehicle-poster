@@ -28,6 +28,13 @@ jobs:
       - run: npm run build:extension
       - run: npm test
       - run: npm run format:check
+        id: format_check
+      - name: Show exact formatting diff on failure
+        if: ${{ failure() && steps.format_check.outcome == 'failure' }}
+        run: |
+          npx --no-install prettier --write .
+          git diff --stat
+          git diff --
       # Keep the vulnerability gate mandatory, but run formatting first so
       # a security advisory does not hide unrelated format regressions.
       - run: npm audit --audit-level=high
@@ -55,6 +62,13 @@ jobs:
           echo "AUTOFLOW_E2E_AUTH_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
       - name: Run Playwright UI, theme, WCAG AA and visual regression suite
         run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: extension-core-local-measurements
+          path: test-results/**/extension-core-lab-measurements.json
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

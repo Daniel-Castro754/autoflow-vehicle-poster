@@ -9,6 +9,7 @@ import { selectedPublicationPhotoIds } from './photo-curation.ts'
 import { openResultConflict } from './result-conflicts.ts'
 import {
   closeSelectorCircuitBreaker,
+  backfillLegacySelectorPauseMetadata,
   getCompiledSelectorConfigVersion,
   isNewerSelectorVersion,
   isSelectorCircuitBreakerPause,
@@ -26,6 +27,15 @@ import {
   sanitizeFillQuality,
   type FieldDiagnostics,
 } from './fill-quality.ts'
+import {
+  compareBuildRelevance,
+  functionalBuildBudgetKey,
+  getExpectedExtensionBuildIdentity,
+  inferFailureDomain,
+  sanitizeBuildIdentity,
+  type ExtensionBuildIdentity,
+  type FailureDomain,
+} from './build-identity.ts'
 
 export const MAX_VALIDATION_ATTEMPTS_PER_VERSION = 2
 export const VALIDATION_BACKOFF_MS = [0, 5 * 60 * 1000] as const
@@ -216,6 +226,26 @@ export function expectedFormContractForVehicle(vehicleType?: string | null): {
   }
 }
 
+export type PauseOrigin = 'none' | 'manual' | 'selector_circuit_breaker' | 'unknown_legacy'
+
+export function classifyPauseOrigin(account: {
+  paused?: number | boolean | null
+  pauseSource?: string | null
+  pauseReason?: string | null
+}): PauseOrigin {
+  if (!account.paused) return 'none'
+  if (isSelectorCircuitBreakerPause(account)) return 'selector_circuit_breaker'
+  const src = String(account.pauseSource || '')
+    .trim()
+    .toLowerCase()
+  const reason = String(account.pauseReason || '').trim()
+  if (src === 'manual' || src === 'operator' || src === 'admin') return 'manual'
+  if (!src && !reason) return 'unknown_legacy'
+  if (!src && /pausad[ao].*manual|operador|admin/i.test(reason)) return 'manual'
+  if (!src) return 'unknown_legacy'
+  return 'manual'
+}
+
 export type SelectorRecoveryDecision =
   | {
       eligible: true
@@ -226,6 +256,10 @@ export type SelectorRecoveryDecision =
       loadedSelectorVersion: string
       attemptsSoFar: number
       reason: string
+      allowRelevantBuildUpgrade?: boolean
+      budgetKey?: string
+      failureDomain?: FailureDomain
+      loadedBuildFingerprint?: string
     }
   | {
       eligible: false
@@ -246,6 +280,8 @@ export type SelectorRecoveryDecision =
       blockingJobId: number | null
       classification: string | null
       reason: string
+      budgetKey?: string
+      buildRelevance?: string
     }
 
 export type DraftValidationVerdict = {
@@ -258,6 +294,7 @@ export type DraftValidationVerdict = {
   photosOk: boolean
   nativeFormValid: boolean
   groupsStageRecognized: boolean
+  groupsSelectionConfirmed: boolean
   groupsExpected: number
   groupsConfirmed: number
   groupsUnavailable: string[]
@@ -283,6 +320,9 @@ export type DraftValidationEvaluationContext = {
   expectedSelectorVersion?: string | null
   previousSelectorVersion?: string | null
   workerSelectorConfigVersion?: string | null
+  expectedBuildFingerprint?: string | null
+  workerBuildFingerprint?: string | null
+  allowRelevantBuildUpgrade?: boolean
   resultUrl?: string | null
   unexpectedPublishSignal?: boolean
   diagnostics?: unknown[]
@@ -313,6 +353,10 @@ export type LatestValidationRecord = {
   previousSelectorVersion: string
   loadedSelectorVersion: string
   extensionVersion: string
+  executionEngineVersion?: string
+  evidenceContractVersion?: string
+  buildFingerprint?: string
+  budgetKey?: string
   status: string
   fieldsConfirmed: number
   fieldsTotal: number
@@ -438,6 +482,75 @@ function hasRecoveryColumns(db: DatabaseSync): boolean {
   }
 }
 
+function hasValidationBuildColumns(db: DatabaseSync): boolean {
+  if (!hasValidationTable(db)) return false
+  try {
+    const cols = db.prepare('PRAGMA table_info(selector_recovery_validations)').all() as Array<{
+      name: string
+    }>
+    return (
+      cols.some((c) => c.name === 'budget_key') &&
+      cols.some((c) => c.name === 'execution_engine_version') &&
+      cols.some((c) => c.name === 'build_fingerprint')
+    )
+  } catch {
+    return false
+  }
+}
+
+function readJobFailureBuild(
+  db: DatabaseSync,
+  organizationId: number,
+  jobId: number,
+): Partial<ExtensionBuildIdentity> {
+  try {
+    const cols = db.prepare('PRAGMA table_info(publication_jobs)').all() as Array<{ name: string }>
+    const hasBuildCols =
+      cols.some((c) => c.name === 'execution_engine_version') &&
+      cols.some((c) => c.name === 'build_fingerprint')
+    const row = db
+      .prepare(
+        hasBuildCols
+          ? `SELECT extension_version extensionVersion, selector_config_version selectorConfigVersion,
+              execution_engine_version executionEngineVersion, evidence_contract_version evidenceContractVersion,
+              build_fingerprint buildFingerprint, fill_report fillReport
+             FROM publication_jobs WHERE organization_id=? AND id=?`
+          : `SELECT extension_version extensionVersion, selector_config_version selectorConfigVersion,
+              fill_report fillReport
+             FROM publication_jobs WHERE organization_id=? AND id=?`,
+      )
+      .get(organizationId, jobId) as
+      | {
+          extensionVersion?: string
+          selectorConfigVersion?: string
+          executionEngineVersion?: string
+          evidenceContractVersion?: string
+          buildFingerprint?: string
+          fillReport?: string
+        }
+      | undefined
+    if (!row) return {}
+    let reportParsed: Record<string, unknown> = {}
+    try {
+      const p = JSON.parse(row.fillReport || '{}')
+      if (p && typeof p === 'object' && !Array.isArray(p)) {
+        reportParsed = p as Record<string, unknown>
+      }
+    } catch {
+      reportParsed = {}
+    }
+    return sanitizeBuildIdentity({
+      extensionVersion: row.extensionVersion || reportParsed.extensionVersion,
+      selectorConfigVersion: row.selectorConfigVersion || reportParsed.selectorConfigVersion,
+      executionEngineVersion: row.executionEngineVersion || reportParsed.executionEngineVersion,
+      evidenceContractVersion: row.evidenceContractVersion || reportParsed.evidenceContractVersion,
+      buildFingerprint: row.buildFingerprint || reportParsed.buildFingerprint,
+    })
+  } catch {
+    return {}
+  }
+}
+
 export function resolveExpectedJobPhotoCount(
   db: DatabaseSync,
   organizationId: number,
@@ -503,45 +616,110 @@ export function validationBudgetForVersion(
   accountId: number,
   loadedSelectorVersion: string,
   now = Date.now(),
+  budgetKey?: string,
 ): {
   attempts: number
+  preStartAborts: number
   exhausted: boolean
   backoffActive: boolean
   nextEligibleAt: string | null
 } {
-  if (!hasValidationTable(db) || !loadedSelectorVersion) {
-    return { attempts: 0, exhausted: false, backoffActive: false, nextEligibleAt: null }
+  if (!hasValidationTable(db) || (!loadedSelectorVersion && !budgetKey)) {
+    return {
+      attempts: 0,
+      preStartAborts: 0,
+      exhausted: false,
+      backoffActive: false,
+      nextEligibleAt: null,
+    }
   }
-  const rows = db
-    .prepare(
-      `SELECT id, status, COALESCE(completed_at, started_at, created_at) at
-       FROM selector_recovery_validations
-       WHERE organization_id=? AND social_account_id=? AND loaded_selector_version=?
-         AND status IN ('failed','aborted')
-       ORDER BY id DESC`,
-    )
-    .all(organizationId, accountId, loadedSelectorVersion) as Array<{
+  const withBuildCols = hasValidationBuildColumns(db)
+  const isModernBuildBudgetKey = Boolean(
+    withBuildCols && budgetKey && budgetKey !== loadedSelectorVersion,
+  )
+  const useLegacyFallbackKey = Boolean(withBuildCols && budgetKey && !isModernBuildBudgetKey)
+  const rows = (
+    isModernBuildBudgetKey
+      ? // Modern fingerprinted build: count ONLY validations recorded for this exact functional
+        // build key. Never attribute pre-v45 legacy rows (budget_key='') to a newer build.
+        db
+          .prepare(
+            `SELECT id, status, failure_reason failureReason, COALESCE(completed_at, started_at, created_at) at
+             FROM selector_recovery_validations
+             WHERE organization_id=? AND social_account_id=?
+               AND budget_key=?
+               AND status IN ('failed','aborted')
+             ORDER BY id DESC`,
+          )
+          .all(organizationId, accountId, budgetKey!)
+      : useLegacyFallbackKey
+        ? db
+            .prepare(
+              `SELECT id, status, failure_reason failureReason, COALESCE(completed_at, started_at, created_at) at
+               FROM selector_recovery_validations
+               WHERE organization_id=? AND social_account_id=?
+                 AND (budget_key=? OR (budget_key='' AND loaded_selector_version=?))
+                 AND status IN ('failed','aborted')
+               ORDER BY id DESC`,
+            )
+            .all(organizationId, accountId, budgetKey!, loadedSelectorVersion)
+        : db
+            .prepare(
+              `SELECT id, status, failure_reason failureReason, COALESCE(completed_at, started_at, created_at) at
+               FROM selector_recovery_validations
+               WHERE organization_id=? AND social_account_id=? AND loaded_selector_version=?
+                 AND status IN ('failed','aborted')
+               ORDER BY id DESC`,
+            )
+            .all(organizationId, accountId, loadedSelectorVersion)
+  ) as Array<{
     id: number
     status: string
+    failureReason: string | null
     at: string | null
   }>
-  const attempts = rows.length
-  if (attempts >= MAX_VALIDATION_ATTEMPTS_PER_VERSION) {
-    return { attempts, exhausted: true, backoffActive: false, nextEligibleAt: null }
+
+  // Pre-start command expirations and pre-start init rejections (command never even
+  // reached /start or executed a form field) do not burn the 2-attempt selector validation
+  // failure budget, but are bounded separately (max 4) to prevent loops.
+  const PRE_START_ABORT_REASONS = new Set([
+    'pre_start_command_expired',
+    'content_script_unavailable',
+    'content_script_build_mismatch',
+    'page_load_timeout',
+    'tab_closed',
+    'init_attempts_exhausted',
+    'navigation_loop_detected',
+    'tab_create_failed',
+    'local_state_changed',
+    'local_pause',
+    'executor_busy',
+  ])
+  const isPreStartAbort = (row: { status: string; failureReason: string | null }) =>
+    row.status === 'aborted' &&
+    typeof row.failureReason === 'string' &&
+    (PRE_START_ABORT_REASONS.has(row.failureReason) || row.failureReason.startsWith('pre_start_'))
+  const preStartRows = rows.filter(isPreStartAbort)
+  const effectiveRows = rows.filter((r) => !isPreStartAbort(r))
+  const attempts = effectiveRows.length
+  const preStartAborts = preStartRows.length
+  if (attempts >= MAX_VALIDATION_ATTEMPTS_PER_VERSION || preStartAborts >= 4) {
+    return { attempts, preStartAborts, exhausted: true, backoffActive: false, nextEligibleAt: null }
   }
   if (attempts > 0) {
-    const lastMs = parseSqliteTimestamp(rows[0]?.at)
+    const lastMs = parseSqliteTimestamp(effectiveRows[0]?.at)
     const delayMs = VALIDATION_BACKOFF_MS[Math.min(attempts, VALIDATION_BACKOFF_MS.length - 1)]
     if (lastMs !== null && lastMs + delayMs > now) {
       return {
         attempts,
+        preStartAborts,
         exhausted: false,
         backoffActive: true,
         nextEligibleAt: new Date(lastMs + delayMs).toISOString(),
       }
     }
   }
-  return { attempts, exhausted: false, backoffActive: false, nextEligibleAt: null }
+  return { attempts, preStartAborts, exhausted: false, backoffActive: false, nextEligibleAt: null }
 }
 
 export function evaluateSelectorRecoveryCandidate(
@@ -564,11 +742,31 @@ export function evaluateSelectorRecoveryCandidate(
       excludeJobId?: number,
     ) => (Record<string, unknown> & { message: string }) | null
     now?: number
+    loadedBuild?: Partial<ExtensionBuildIdentity> | null
+    expectedBuild?: ExtensionBuildIdentity | null
   },
 ): SelectorRecoveryDecision {
   const now = options.now ?? Date.now()
-  const loadedSelectorVersion = sanitizeVersionToken(loadedSelectorVersionRaw)
+  const loadedSelectorVersion = sanitizeVersionToken(
+    loadedSelectorVersionRaw || options.loadedBuild?.selectorConfigVersion,
+  )
   const hasValidLoadedVersion = parseSelectorVersion(loadedSelectorVersion) !== null
+  const loadedBuildClean = sanitizeBuildIdentity({
+    ...options.loadedBuild,
+    selectorConfigVersion: loadedSelectorVersion,
+  })
+  const expectedBuild = options.expectedBuild ?? getExpectedExtensionBuildIdentity()
+  const computedBudgetKey = functionalBuildBudgetKey(loadedBuildClean)
+
+  // Older pauses may predate the source/version columns. Record the source only when
+  // the legacy reason has selector-specific evidence. Leave the version empty when
+  // history cannot establish it, so recovery never invents a baseline.
+  if (account.paused !== 0 && isSelectorCircuitBreakerPause(account)) {
+    const legacyBaseline =
+      account.pauseSelectorVersion ||
+      latestSelectorFailureVersionForAccount(db, organizationId, account.id)
+    backfillLegacySelectorPauseMetadata(db, organizationId, account.id, legacyBaseline)
+  }
 
   const unresolvedJobs = db
     .prepare(
@@ -693,10 +891,32 @@ export function evaluateSelectorRecoveryCandidate(
         reason: 'Versão anterior dos seletores não identificada para validar atualização.',
       }
     }
-    if (
-      !hasValidLoadedVersion ||
-      !isNewerSelectorVersion(loadedSelectorVersion, previousSelectorVersion)
-    ) {
+    const lastFailedVal = latestValidationForAccount(db, organizationId, account.id)
+    const lastFailedBuild: Partial<ExtensionBuildIdentity> = {
+      selectorConfigVersion:
+        lastFailedVal?.status === 'failed' && lastFailedVal.loadedSelectorVersion
+          ? lastFailedVal.loadedSelectorVersion
+          : previousSelectorVersion,
+      executionEngineVersion:
+        lastFailedVal?.status === 'failed' ? lastFailedVal.executionEngineVersion || '' : '',
+      evidenceContractVersion:
+        lastFailedVal?.status === 'failed' ? lastFailedVal.evidenceContractVersion || '' : '',
+      buildFingerprint:
+        lastFailedVal?.status === 'failed' ? lastFailedVal.buildFingerprint || '' : '',
+    }
+    const cbFailureDomain = inferFailureDomain({
+      errorCode: lastFailedVal?.failureReason || account.pauseReason || '',
+    })
+    const cbSelectorNewer =
+      hasValidLoadedVersion &&
+      isNewerSelectorVersion(loadedSelectorVersion, previousSelectorVersion)
+    const cbBuildCheck = !cbSelectorNewer
+      ? compareBuildRelevance(loadedBuildClean, lastFailedBuild, cbFailureDomain, expectedBuild)
+      : null
+    const cbAllowRelevantUpgrade = Boolean(
+      !cbSelectorNewer && cbBuildCheck?.status === 'relevant_fix',
+    )
+    if (!cbSelectorNewer && !cbAllowRelevantUpgrade) {
       return {
         eligible: false,
         state: 'outdated_extension',
@@ -706,9 +926,12 @@ export function evaluateSelectorRecoveryCandidate(
         nextEligibleAt: null,
         blockingJobId: null,
         classification: null,
-        reason: loadedSelectorVersion
-          ? `Executor ainda carrega seletores ${loadedSelectorVersion} (falha ocorreu em ${previousSelectorVersion}). Recarregue a extensão atualizada no Brave.`
-          : `Executor não reportou versão carregada dos seletores (falha ocorreu em ${previousSelectorVersion}).`,
+        buildRelevance: cbBuildCheck?.status,
+        reason:
+          cbBuildCheck?.reason ||
+          (loadedSelectorVersion
+            ? `Executor ainda carrega seletores ${loadedSelectorVersion} (falha ocorreu em ${previousSelectorVersion}). Recarregue a extensão atualizada no Brave.`
+            : `Executor não reportou versão carregada dos seletores (falha ocorreu em ${previousSelectorVersion}).`),
       }
     }
 
@@ -718,6 +941,7 @@ export function evaluateSelectorRecoveryCandidate(
       account.id,
       loadedSelectorVersion,
       now,
+      computedBudgetKey,
     )
     if (budget.exhausted) {
       return {
@@ -729,7 +953,8 @@ export function evaluateSelectorRecoveryCandidate(
         nextEligibleAt: null,
         blockingJobId: null,
         classification: null,
-        reason: `Validação controlada em rascunho falhou ${budget.attempts}x na versão ${loadedSelectorVersion}. Pausa mantida até nova atualização de seletores.`,
+        budgetKey: computedBudgetKey,
+        reason: `Validação controlada em rascunho falhou ${budget.attempts}x na build ${computedBudgetKey || loadedSelectorVersion}. Pausa mantida até nova correção relevante.`,
       }
     }
     if (budget.backoffActive) {
@@ -742,17 +967,30 @@ export function evaluateSelectorRecoveryCandidate(
         nextEligibleAt: budget.nextEligibleAt,
         blockingJobId: null,
         classification: null,
-        reason: `Aguardando janela de espera antes de nova validação em rascunho na versão ${loadedSelectorVersion}.`,
+        budgetKey: computedBudgetKey,
+        reason: `Aguardando janela de espera antes de nova validação em rascunho na build ${computedBudgetKey || loadedSelectorVersion}.`,
       }
     }
 
     // Prefer a proven pre-publish awaiting_confirmation job on this profile (e.g. Pai Job #8).
     for (const { job, assessment } of reviewAssessments) {
       const jobFailedVersion = assessment.failedSelectorVersion || previousSelectorVersion
-      if (
-        !assessment.safeForSelectorRecovery ||
-        !isNewerSelectorVersion(loadedSelectorVersion, jobFailedVersion)
-      ) {
+      const jobSelectorNewer = isNewerSelectorVersion(loadedSelectorVersion, jobFailedVersion)
+      const jobFailedBuild = readJobFailureBuild(db, organizationId, job.id)
+      const jobDomain = inferFailureDomain({
+        classification: assessment.classification,
+        errorCode: assessment.reason,
+        missingFields: assessment.missingFields,
+      })
+      const jobBuildRelevant =
+        !jobSelectorNewer &&
+        compareBuildRelevance(
+          loadedBuildClean,
+          { ...jobFailedBuild, selectorConfigVersion: jobFailedVersion },
+          jobDomain,
+          expectedBuild,
+        ).status === 'relevant_fix'
+      if (!assessment.safeForSelectorRecovery || (!jobSelectorNewer && !jobBuildRelevant)) {
         continue
       }
       if (job.vehicleStatus === 'Vendido' || job.soldAt !== null) continue
@@ -769,7 +1007,13 @@ export function evaluateSelectorRecoveryCandidate(
         previousSelectorVersion: jobFailedVersion,
         loadedSelectorVersion,
         attemptsSoFar: budget.attempts,
-        reason: `Seletores atualizados (${jobFailedVersion} → ${loadedSelectorVersion}); validando trabalho #${job.id} em rascunho controlado.`,
+        allowRelevantBuildUpgrade: !jobSelectorNewer && jobBuildRelevant,
+        budgetKey: computedBudgetKey,
+        failureDomain: jobDomain,
+        loadedBuildFingerprint: loadedBuildClean.buildFingerprint || '',
+        reason: jobSelectorNewer
+          ? `Seletores atualizados (${jobFailedVersion} → ${loadedSelectorVersion}); validando trabalho #${job.id} em rascunho controlado.`
+          : `Build do motor/contrato atualizada (${computedBudgetKey}); validando trabalho #${job.id} em rascunho controlado.`,
       }
     }
 
@@ -827,7 +1071,13 @@ export function evaluateSelectorRecoveryCandidate(
         previousSelectorVersion,
         loadedSelectorVersion,
         attemptsSoFar: budget.attempts,
-        reason: `Seletores atualizados (${previousSelectorVersion} → ${loadedSelectorVersion}); validando circuito de seletores com trabalho #${candidate.id} em rascunho controlado.`,
+        allowRelevantBuildUpgrade: cbAllowRelevantUpgrade,
+        budgetKey: computedBudgetKey,
+        failureDomain: cbFailureDomain,
+        loadedBuildFingerprint: loadedBuildClean.buildFingerprint || '',
+        reason: cbSelectorNewer
+          ? `Seletores atualizados (${previousSelectorVersion} → ${loadedSelectorVersion}); validando circuito de seletores com trabalho #${candidate.id} em rascunho controlado.`
+          : `Build do motor/contrato atualizada (${computedBudgetKey}); validando circuito com trabalho #${candidate.id} em rascunho controlado.`,
       }
     }
 
@@ -892,10 +1142,29 @@ export function evaluateSelectorRecoveryCandidate(
       reason: `Trabalho #${recoverable.job.id} não possui versão anterior de seletores identificada.`,
     }
   }
-  if (
-    !hasValidLoadedVersion ||
-    !isNewerSelectorVersion(loadedSelectorVersion, previousSelectorVersion)
-  ) {
+  const reviewJobFailureBuild = readJobFailureBuild(db, organizationId, recoverable.job.id)
+  const reviewFailureDomain = inferFailureDomain({
+    classification: recoverable.assessment.classification,
+    errorCode: recoverable.assessment.reason,
+    missingFields: recoverable.assessment.missingFields,
+  })
+  const reviewSelectorNewer =
+    hasValidLoadedVersion && isNewerSelectorVersion(loadedSelectorVersion, previousSelectorVersion)
+  const reviewBuildCheck = !reviewSelectorNewer
+    ? compareBuildRelevance(
+        loadedBuildClean,
+        {
+          ...reviewJobFailureBuild,
+          selectorConfigVersion: previousSelectorVersion,
+        },
+        reviewFailureDomain,
+        expectedBuild,
+      )
+    : null
+  const reviewAllowRelevantUpgrade = Boolean(
+    !reviewSelectorNewer && reviewBuildCheck?.status === 'relevant_fix',
+  )
+  if (!reviewSelectorNewer && !reviewAllowRelevantUpgrade) {
     return {
       eligible: false,
       state: 'outdated_extension',
@@ -905,9 +1174,12 @@ export function evaluateSelectorRecoveryCandidate(
       nextEligibleAt: null,
       blockingJobId: recoverable.job.id,
       classification: recoverable.assessment.classification,
-      reason: loadedSelectorVersion
-        ? `Executor carrega seletores ${loadedSelectorVersion}, igual ou inferior à falha (${previousSelectorVersion}) do trabalho #${recoverable.job.id}.`
-        : `Executor não reportou versão de seletores carregada; trabalho #${recoverable.job.id} falhou em ${previousSelectorVersion}.`,
+      buildRelevance: reviewBuildCheck?.status,
+      reason:
+        reviewBuildCheck?.reason ||
+        (loadedSelectorVersion
+          ? `Executor carrega seletores ${loadedSelectorVersion}, igual ou inferior à falha (${previousSelectorVersion}) do trabalho #${recoverable.job.id}.`
+          : `Executor não reportou versão de seletores carregada; trabalho #${recoverable.job.id} falhou em ${previousSelectorVersion}.`),
     }
   }
 
@@ -917,6 +1189,7 @@ export function evaluateSelectorRecoveryCandidate(
     account.id,
     loadedSelectorVersion,
     now,
+    computedBudgetKey,
   )
   if (budget.exhausted) {
     return {
@@ -928,7 +1201,8 @@ export function evaluateSelectorRecoveryCandidate(
       nextEligibleAt: null,
       blockingJobId: recoverable.job.id,
       classification: recoverable.assessment.classification,
-      reason: `Validação em rascunho do trabalho #${recoverable.job.id} falhou ${budget.attempts}x na versão ${loadedSelectorVersion}.`,
+      budgetKey: computedBudgetKey,
+      reason: `Validação em rascunho do trabalho #${recoverable.job.id} falhou ${budget.attempts}x na build ${computedBudgetKey || loadedSelectorVersion}.`,
     }
   }
   if (budget.backoffActive) {
@@ -941,7 +1215,8 @@ export function evaluateSelectorRecoveryCandidate(
       nextEligibleAt: budget.nextEligibleAt,
       blockingJobId: recoverable.job.id,
       classification: recoverable.assessment.classification,
-      reason: `Aguardando janela de backoff antes de revalidar trabalho #${recoverable.job.id} na versão ${loadedSelectorVersion}.`,
+      budgetKey: computedBudgetKey,
+      reason: `Aguardando janela de backoff antes de revalidar trabalho #${recoverable.job.id} na build ${computedBudgetKey || loadedSelectorVersion}.`,
     }
   }
 
@@ -977,7 +1252,13 @@ export function evaluateSelectorRecoveryCandidate(
     previousSelectorVersion,
     loadedSelectorVersion,
     attemptsSoFar: budget.attempts,
-    reason: `Seletores atualizados (${previousSelectorVersion} → ${loadedSelectorVersion}); validando trabalho #${candidate.id} em rascunho controlado sem publicar.`,
+    allowRelevantBuildUpgrade: reviewAllowRelevantUpgrade,
+    budgetKey: computedBudgetKey,
+    failureDomain: reviewFailureDomain,
+    loadedBuildFingerprint: loadedBuildClean.buildFingerprint || '',
+    reason: reviewSelectorNewer
+      ? `Seletores atualizados (${previousSelectorVersion} → ${loadedSelectorVersion}); validando trabalho #${candidate.id} em rascunho controlado sem publicar.`
+      : `Build do motor/contrato atualizada (${computedBudgetKey}); validando trabalho #${candidate.id} em rascunho controlado sem publicar.`,
   }
 }
 
@@ -1157,7 +1438,7 @@ function evaluatePhotoEvidence(
   if (!Number.isSafeInteger(evSelected) || evSelected < expectedPhotoCount) {
     return {
       ok: false,
-      reason: `Arquivos selecionados para upload (${photoEvidence.selectedCount ?? 'ausente'}) inconsistentes com ${expectedPhotoCount} foto(s) esperadas.`,
+      reason: `Arquivos selecionados para upload (${Number.isSafeInteger(evSelected) ? evSelected : 'ausente'}) inconsistentes com ${expectedPhotoCount} foto(s) esperadas.`,
     }
   }
   if (!Number.isSafeInteger(evCompleted) || evCompleted !== expectedPhotoCount || evPending !== 0) {
@@ -1166,7 +1447,9 @@ function evaluatePhotoEvidence(
       reason: `Registro cumulativo de fotografias incompleto (${evCompleted}/${expectedPhotoCount} concluídas, ${evPending} pendentes).`,
     }
   }
-  if (!Number.isSafeInteger(evCurrentInput) || evCurrentInput !== 1) {
+  // In individual upload mode, Facebook keeps only the latest single file (1) or clears input.files (0)
+  // after accepting each upload into the listing preview gallery. Reject batch contradictions (>1).
+  if (!Number.isSafeInteger(evCurrentInput) || (evCurrentInput !== 1 && evCurrentInput !== 0)) {
     return {
       ok: false,
       reason: 'O contador atual do input de fotos não corresponde ao upload individual esperado.',
@@ -1430,12 +1713,29 @@ export function evaluateDraftValidationReport(
     )
   }
 
-  // Groups stage recognition must agree positively between report.advanced and draftValidation.
-  const groupsStageRecognized = report.advanced === true && raw.groupsStageRecognized === true
+  // Decouple three independent checks so verdict flags and failure reasons never contradict:
+  // 1) audienceStageControlsOk / groupsStageRecognized (did we genuinely reach & stabilize on step 2?)
+  // 2) nativeFormValid (checked independently above)
+  // 3) groupsSelectionConfirmed (were all authorized groups selected & confirmed?)
   const groupsExpected = Number(raw.groupsExpected)
   const groupsConfirmed = Number(raw.groupsConfirmed)
   const groupsUnavailable = Array.isArray(raw.groupsUnavailable) ? raw.groupsUnavailable : []
   const audienceStage = asRecord(raw.audienceStage)
+  const audienceControlsConfirmed =
+    ctx.commandPurpose !== 'draft_validation' ||
+    (audienceStage?.state === 'audience_ready' &&
+      audienceStage.stable === true &&
+      audienceStage.controlsConfirmed === true &&
+      Number(audienceStage.stabilityObservations) >= 2)
+  const groupsStageContradiction =
+    (raw.groupsStageRecognized === true && report.advanced !== true) ||
+    (raw.groupsStageRecognized === false && report.advanced === true)
+  const groupsStageRecognized =
+    !groupsStageContradiction &&
+    report.advanced === true &&
+    raw.groupsStageRecognized === true &&
+    audienceControlsConfirmed
+
   const authorizedGroups = new Set(
     (ctx.authorizedGroupTargets || []).map(canonicalGroupTarget).filter(Boolean),
   )
@@ -1444,55 +1744,99 @@ export function evaluateDraftValidationReport(
       .map(canonicalGroupTarget)
       .filter(Boolean),
   )
-  const groupOutcomes = Array.isArray(raw.groupOutcomes) ? raw.groupOutcomes : []
+  const reportRecord = report as Record<string, unknown>
+  const groupOutcomes = Array.isArray(raw.groupOutcomes)
+    ? raw.groupOutcomes
+    : Array.isArray(reportRecord.groupOutcomes)
+      ? reportRecord.groupOutcomes
+      : []
+  const confirmedOutcomes = groupOutcomes.filter((item) => {
+    const outcome = asRecord(item)
+    if (
+      !outcome ||
+      outcome.status !== 'confirmed' ||
+      outcome.identityMatched !== true ||
+      outcome.availability !== 'selected'
+    ) {
+      return false
+    }
+    const expected = canonicalGroupTarget(outcome.expected)
+    if (!authorizedGroups.has(expected)) return false
+    if (expected.startsWith('id:')) {
+      const expectedId = String(outcome.expectedGroupId || '')
+        .trim()
+        .toLowerCase()
+      const observedId = String(outcome.observedGroupId || '')
+        .trim()
+        .toLowerCase()
+      return expectedId === expected.slice(3) && observedId === expectedId
+    }
+    const observedName = String(outcome.observedName || '').trim()
+    return Boolean(observedName) && canonicalGroupTarget(observedName) === expected
+  })
   const confirmedGroupOutcomes = new Set(
-    groupOutcomes
-      .filter((item) => {
-        const outcome = asRecord(item)
-        return outcome?.status === 'confirmed'
-      })
-      .map((item) => canonicalGroupTarget(asRecord(item)?.expected))
-      .filter(Boolean),
+    confirmedOutcomes.map((item) => canonicalGroupTarget(asRecord(item)?.expected)).filter(Boolean),
   )
   const authorizedGroupsMatch =
     authorizedGroups.size > 0 &&
+    groupOutcomes.length === authorizedGroups.size &&
     selectedGroups.size === authorizedGroups.size &&
     [...authorizedGroups].every((target) => selectedGroups.has(target)) &&
     confirmedGroupOutcomes.size === authorizedGroups.size &&
     [...authorizedGroups].every((target) => confirmedGroupOutcomes.has(target))
-  const groupsValidationComplete =
+  const groupsSelectionConfirmed =
     ctx.commandPurpose !== 'draft_validation' ||
     (authorizedGroupsMatch &&
       Number.isSafeInteger(groupsExpected) &&
       groupsExpected === authorizedGroups.size &&
       Number.isSafeInteger(groupsConfirmed) &&
       groupsConfirmed === authorizedGroups.size &&
-      groupsUnavailable.length === 0 &&
-      audienceStage?.state === 'audience_ready' &&
-      audienceStage.stable === true &&
-      audienceStage.controlsConfirmed === true &&
-      Number(audienceStage.stabilityObservations) >= 2)
-  if (
-    (raw.groupsStageRecognized === true && report.advanced !== true) ||
-    (raw.groupsStageRecognized === false && report.advanced === true)
-  ) {
+      groupsUnavailable.length === 0)
+
+  if (groupsStageContradiction) {
     reasons.push(
       'Contradição entre avanço de etapa (advanced) e reconhecimento da etapa de grupos.',
     )
-  } else if (!groupsStageRecognized || !groupsValidationComplete) {
-    reasons.push('Etapa de grupos/audiência (Avançar) não foi positivamente reconhecida.')
+  } else if (!groupsStageRecognized) {
+    reasons.push(
+      report.advanced === true && raw.groupsStageRecognized === true && !audienceControlsConfirmed
+        ? 'Etapa de grupos aberta, mas estabilidade/controles da audiência não foram positivamente confirmados.'
+        : 'Etapa de grupos/audiência (Avançar) não foi positivamente reconhecida.',
+    )
+  } else if (!groupsSelectionConfirmed) {
+    if (authorizedGroups.size === 0) {
+      reasons.push(
+        'Etapa de grupos reconhecida, mas nenhum grupo autorizado foi configurado para validação.',
+      )
+    } else {
+      const unavailNote = groupsUnavailable.length
+        ? `; indisponíveis: ${groupsUnavailable.map(String).slice(0, 5).join(', ')}`
+        : ''
+      reasons.push(
+        `Etapa de grupos reconhecida, mas seleção de grupos incompleta (${confirmedGroupOutcomes.size}/${authorizedGroups.size} confirmados${unavailNote}).`,
+      )
+    }
   }
 
   if (report.layoutDriftSuspected || selectorHealth.severe) {
     reasons.push('Sinal de deriva severa de seletores ainda presente.')
   }
 
-  // Strict selector version binding when validation context is provided.
+  // Strict selector version and build fingerprint binding when validation context is provided.
   const executedVersion = sanitizeVersionToken(report.selectorConfigVersion)
   const healthVersion = sanitizeVersionToken(selectorHealth.configVersion)
   const expectedVersion = sanitizeVersionToken(ctx.expectedSelectorVersion)
   const previousVersion = sanitizeVersionToken(ctx.previousSelectorVersion)
   const workerVersion = sanitizeVersionToken(ctx.workerSelectorConfigVersion)
+  const executedFingerprint = sanitizeBuildIdentity({
+    buildFingerprint: (report as Record<string, unknown>).buildFingerprint,
+  }).buildFingerprint
+  const expectedFingerprint = sanitizeBuildIdentity({
+    buildFingerprint: ctx.expectedBuildFingerprint,
+  }).buildFingerprint
+  const workerFingerprint = sanitizeBuildIdentity({
+    buildFingerprint: ctx.workerBuildFingerprint,
+  }).buildFingerprint
 
   if (expectedVersion) {
     if (!executedVersion || !parseSelectorVersion(executedVersion)) {
@@ -1515,9 +1859,21 @@ export function evaluateDraftValidationReport(
       )
     }
   }
+  if (workerFingerprint && executedFingerprint && workerFingerprint !== executedFingerprint) {
+    reasons.push(
+      `Divergência de build entre service worker (${workerFingerprint}) e content script (${executedFingerprint}); recarregue a aba e a extensão.`,
+    )
+  }
+  if (expectedFingerprint && executedFingerprint && expectedFingerprint !== executedFingerprint) {
+    reasons.push(
+      `Fingerprint da build executada (${executedFingerprint}) diverge da build autorizada (${expectedFingerprint}).`,
+    )
+  }
   if (
     previousVersion &&
-    (!executedVersion || !isNewerSelectorVersion(executedVersion, previousVersion))
+    (!executedVersion ||
+      (!isNewerSelectorVersion(executedVersion, previousVersion) &&
+        !(ctx.allowRelevantBuildUpgrade === true && executedVersion === expectedVersion)))
   ) {
     reasons.push(
       `Versão executada (${executedVersion || 'ausente'}) não é superior à versão da falha anterior (${previousVersion}).`,
@@ -1550,6 +1906,7 @@ export function evaluateDraftValidationReport(
     photosOk,
     nativeFormValid,
     groupsStageRecognized,
+    groupsSelectionConfirmed,
     groupsExpected: Number.isSafeInteger(groupsExpected) ? groupsExpected : 0,
     groupsConfirmed: Number.isSafeInteger(groupsConfirmed) ? groupsConfirmed : 0,
     groupsUnavailable: groupsUnavailable.map(String).slice(0, 20),
@@ -1576,29 +1933,74 @@ export function recordDraftValidationStartedInTx(
     previousSelectorVersion: string
     loadedSelectorVersion: string
     extensionVersion: string
+    executionEngineVersion?: string
+    evidenceContractVersion?: string
+    buildFingerprint?: string
+    budgetKey?: string
+    failureDomain?: string
+    allowRelevantBuildUpgrade?: boolean
     expectedPhotoCount?: number
   },
 ) {
   if (!hasValidationTable(db)) return
-  const initialEvidence =
-    Number.isSafeInteger(input.expectedPhotoCount) && (input.expectedPhotoCount ?? 0) > 0
-      ? JSON.stringify({ expectedPhotoCount: input.expectedPhotoCount })
-      : '{}'
-  db.prepare(
-    `INSERT INTO selector_recovery_validations
-      (organization_id,social_account_id,publication_job_id,command_uid,
-       previous_selector_version,loaded_selector_version,extension_version,status,evidence_json)
-     VALUES (?,?,?,?,?,?,?,'pending',?)`,
-  ).run(
-    input.organizationId,
-    input.accountId,
-    input.jobId,
-    input.commandUid,
-    sanitizeVersionToken(input.previousSelectorVersion),
-    sanitizeVersionToken(input.loadedSelectorVersion),
-    sanitizeVersionToken(input.extensionVersion),
-    initialEvidence,
-  )
+  const initialEvidenceObj: Record<string, unknown> = {}
+  if (Number.isSafeInteger(input.expectedPhotoCount) && (input.expectedPhotoCount ?? 0) > 0) {
+    initialEvidenceObj.expectedPhotoCount = input.expectedPhotoCount
+  }
+  if (input.allowRelevantBuildUpgrade) {
+    initialEvidenceObj.allowRelevantBuildUpgrade = true
+  }
+  if (input.buildFingerprint) {
+    initialEvidenceObj.expectedBuildFingerprint = input.buildFingerprint
+  }
+  const initialEvidence = JSON.stringify(initialEvidenceObj)
+  const cleanBuild = sanitizeBuildIdentity({
+    selectorConfigVersion: input.loadedSelectorVersion,
+    executionEngineVersion: input.executionEngineVersion,
+    evidenceContractVersion: input.evidenceContractVersion,
+    buildFingerprint: input.buildFingerprint,
+  })
+  const budgetKey = input.budgetKey || functionalBuildBudgetKey(cleanBuild)
+  if (hasValidationBuildColumns(db)) {
+    db.prepare(
+      `INSERT INTO selector_recovery_validations
+        (organization_id,social_account_id,publication_job_id,command_uid,
+         previous_selector_version,loaded_selector_version,extension_version,
+         execution_engine_version,evidence_contract_version,build_fingerprint,budget_key,failure_domain,
+         status,evidence_json)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)`,
+    ).run(
+      input.organizationId,
+      input.accountId,
+      input.jobId,
+      input.commandUid,
+      sanitizeVersionToken(input.previousSelectorVersion),
+      sanitizeVersionToken(input.loadedSelectorVersion),
+      sanitizeVersionToken(input.extensionVersion),
+      cleanBuild.executionEngineVersion || '',
+      cleanBuild.evidenceContractVersion || '',
+      cleanBuild.buildFingerprint || '',
+      budgetKey,
+      String(input.failureDomain || '').slice(0, 40),
+      initialEvidence,
+    )
+  } else {
+    db.prepare(
+      `INSERT INTO selector_recovery_validations
+        (organization_id,social_account_id,publication_job_id,command_uid,
+         previous_selector_version,loaded_selector_version,extension_version,status,evidence_json)
+       VALUES (?,?,?,?,?,?,?,'pending',?)`,
+    ).run(
+      input.organizationId,
+      input.accountId,
+      input.jobId,
+      input.commandUid,
+      sanitizeVersionToken(input.previousSelectorVersion),
+      sanitizeVersionToken(input.loadedSelectorVersion),
+      sanitizeVersionToken(input.extensionVersion),
+      initialEvidence,
+    )
+  }
   recordExecutorValidationResult(db, input.organizationId, input.accountId, {
     status: 'pending',
     selectorConfigVersion: input.loadedSelectorVersion,
@@ -1649,16 +2051,27 @@ export function readPendingValidationRecord(
   previousSelectorVersion: string
   loadedSelectorVersion: string
   status: string
+  buildFingerprint?: string
+  allowRelevantBuildUpgrade?: boolean
 } | null {
   if (!hasValidationTable(db) || !commandUid) return null
   try {
+    const withBuild = hasValidationBuildColumns(db)
     const row = db
       .prepare(
-        `SELECT id, previous_selector_version previousSelectorVersion,
-           loaded_selector_version loadedSelectorVersion, status
-         FROM selector_recovery_validations
-         WHERE organization_id=? AND command_uid=?
-         ORDER BY id DESC LIMIT 1`,
+        withBuild
+          ? `SELECT id, previous_selector_version previousSelectorVersion,
+               loaded_selector_version loadedSelectorVersion, status,
+               build_fingerprint buildFingerprint, evidence_json evidenceJson
+             FROM selector_recovery_validations
+             WHERE organization_id=? AND command_uid=?
+             ORDER BY id DESC LIMIT 1`
+          : `SELECT id, previous_selector_version previousSelectorVersion,
+               loaded_selector_version loadedSelectorVersion, status,
+               evidence_json evidenceJson
+             FROM selector_recovery_validations
+             WHERE organization_id=? AND command_uid=?
+             ORDER BY id DESC LIMIT 1`,
       )
       .get(organizationId, commandUid) as
       | {
@@ -1666,9 +2079,26 @@ export function readPendingValidationRecord(
           previousSelectorVersion: string
           loadedSelectorVersion: string
           status: string
+          buildFingerprint?: string
+          evidenceJson?: string
         }
       | undefined
-    return row ?? null
+    if (!row) return null
+    let allowRelevantBuildUpgrade = false
+    try {
+      const parsed = JSON.parse(row.evidenceJson || '{}') as Record<string, unknown>
+      allowRelevantBuildUpgrade = parsed.allowRelevantBuildUpgrade === true
+    } catch {
+      allowRelevantBuildUpgrade = false
+    }
+    return {
+      id: row.id,
+      previousSelectorVersion: row.previousSelectorVersion,
+      loadedSelectorVersion: row.loadedSelectorVersion,
+      status: row.status,
+      buildFingerprint: row.buildFingerprint || '',
+      allowRelevantBuildUpgrade,
+    }
   } catch {
     return null
   }
@@ -2128,21 +2558,41 @@ export function latestValidationForAccount(
 ): LatestValidationRecord | null {
   if (!hasValidationTable(db)) return null
   try {
+    const withBuild = hasValidationBuildColumns(db)
     const row = db
       .prepare(
-        `SELECT id, publication_job_id jobId, command_uid commandUid,
-          previous_selector_version previousSelectorVersion,
-          loaded_selector_version loadedSelectorVersion,
-          extension_version extensionVersion, status,
-          fields_confirmed fieldsConfirmed, fields_total fieldsTotal,
-          location_ok locationOk, options_ok optionsOk, dependencies_ok dependenciesOk,
-          photos_ok photosOk, native_form_valid nativeFormValid,
-          groups_stage_recognized groupsStageRecognized,
-          missing_fields missingFields, failure_reason failureReason,
-          started_at startedAt, completed_at completedAt
-         FROM selector_recovery_validations
-         WHERE organization_id=? AND social_account_id=?
-         ORDER BY id DESC LIMIT 1`,
+        withBuild
+          ? `SELECT id, publication_job_id jobId, command_uid commandUid,
+              previous_selector_version previousSelectorVersion,
+              loaded_selector_version loadedSelectorVersion,
+              extension_version extensionVersion,
+              execution_engine_version executionEngineVersion,
+              evidence_contract_version evidenceContractVersion,
+              build_fingerprint buildFingerprint,
+              budget_key budgetKey,
+              status,
+              fields_confirmed fieldsConfirmed, fields_total fieldsTotal,
+              location_ok locationOk, options_ok optionsOk, dependencies_ok dependenciesOk,
+              photos_ok photosOk, native_form_valid nativeFormValid,
+              groups_stage_recognized groupsStageRecognized,
+              missing_fields missingFields, failure_reason failureReason,
+              started_at startedAt, completed_at completedAt
+             FROM selector_recovery_validations
+             WHERE organization_id=? AND social_account_id=?
+             ORDER BY id DESC LIMIT 1`
+          : `SELECT id, publication_job_id jobId, command_uid commandUid,
+              previous_selector_version previousSelectorVersion,
+              loaded_selector_version loadedSelectorVersion,
+              extension_version extensionVersion, status,
+              fields_confirmed fieldsConfirmed, fields_total fieldsTotal,
+              location_ok locationOk, options_ok optionsOk, dependencies_ok dependenciesOk,
+              photos_ok photosOk, native_form_valid nativeFormValid,
+              groups_stage_recognized groupsStageRecognized,
+              missing_fields missingFields, failure_reason failureReason,
+              started_at startedAt, completed_at completedAt
+             FROM selector_recovery_validations
+             WHERE organization_id=? AND social_account_id=?
+             ORDER BY id DESC LIMIT 1`,
       )
       .get(organizationId, accountId) as
       | {
@@ -2152,6 +2602,10 @@ export function latestValidationForAccount(
           previousSelectorVersion: string
           loadedSelectorVersion: string
           extensionVersion: string
+          executionEngineVersion?: string
+          evidenceContractVersion?: string
+          buildFingerprint?: string
+          budgetKey?: string
           status: string
           fieldsConfirmed: number
           fieldsTotal: number
@@ -2182,6 +2636,10 @@ export function latestValidationForAccount(
       previousSelectorVersion: row.previousSelectorVersion,
       loadedSelectorVersion: row.loadedSelectorVersion,
       extensionVersion: row.extensionVersion,
+      executionEngineVersion: row.executionEngineVersion || '',
+      evidenceContractVersion: row.evidenceContractVersion || '',
+      buildFingerprint: row.buildFingerprint || '',
+      budgetKey: row.budgetKey || '',
       status: row.status,
       fieldsConfirmed: row.fieldsConfirmed,
       fieldsTotal: row.fieldsTotal,
@@ -2264,12 +2722,25 @@ export function summarizeProfileRecoveryState(
   },
   loadedSelectorVersion: string,
   now = Date.now(),
+  loadedBuild?: Partial<ExtensionBuildIdentity> | null,
 ) {
   const compiledSelectorVersion = getCompiledSelectorConfigVersion()
+  const expectedBuild = getExpectedExtensionBuildIdentity()
+  const cleanLoadedBuild = sanitizeBuildIdentity({
+    ...loadedBuild,
+    selectorConfigVersion: loadedSelectorVersion || loadedBuild?.selectorConfigVersion,
+  })
+  const budgetKey = functionalBuildBudgetKey(cleanLoadedBuild)
+  const pauseOrigin = classifyPauseOrigin(account)
   const selectorVersionOutdated = Boolean(
     compiledSelectorVersion &&
     (!loadedSelectorVersion ||
       isNewerSelectorVersion(compiledSelectorVersion, loadedSelectorVersion)),
+  )
+  const buildFingerprintOutdated = Boolean(
+    expectedBuild?.buildFingerprint &&
+    cleanLoadedBuild.buildFingerprint &&
+    expectedBuild.buildFingerprint !== cleanLoadedBuild.buildFingerprint,
   )
   const lastValidation = latestValidationForAccount(db, organizationId, account.id)
   const historicalFillFor = (jobId: number | null | undefined) =>
@@ -2309,12 +2780,16 @@ export function summarizeProfileRecoveryState(
         account.id,
         loadedSelectorVersion,
         now,
+        budgetKey,
       ).attempts,
       maxAttempts: MAX_VALIDATION_ATTEMPTS_PER_VERSION,
       previousSelectorVersion: lastValidation?.previousSelectorVersion || null,
       loadedSelectorVersion: loadedSelectorVersion || null,
       compiledSelectorVersion: compiledSelectorVersion || null,
       selectorVersionOutdated,
+      buildFingerprintOutdated,
+      budgetKey: budgetKey || null,
+      pauseOrigin,
       nextEligibleAt: null,
       blockingJobId: activeValidationCmd.jobId,
       classification: null,
@@ -2332,6 +2807,8 @@ export function summarizeProfileRecoveryState(
       quarantinedJobIds: new Set<number>(),
       publicationDuplicateRisk: () => null,
       now,
+      loadedBuild: cleanLoadedBuild,
+      expectedBuild,
     },
   )
 
@@ -2345,6 +2822,9 @@ export function summarizeProfileRecoveryState(
       loadedSelectorVersion: decision.loadedSelectorVersion,
       compiledSelectorVersion: compiledSelectorVersion || null,
       selectorVersionOutdated,
+      buildFingerprintOutdated,
+      budgetKey: budgetKey || null,
+      pauseOrigin,
       nextEligibleAt: null,
       blockingJobId: decision.jobId,
       classification: decision.trigger,
@@ -2367,6 +2847,9 @@ export function summarizeProfileRecoveryState(
     loadedSelectorVersion: decision.loadedSelectorVersion,
     compiledSelectorVersion: compiledSelectorVersion || null,
     selectorVersionOutdated,
+    buildFingerprintOutdated,
+    budgetKey: budgetKey || null,
+    pauseOrigin,
     nextEligibleAt: decision.nextEligibleAt,
     blockingJobId: decision.blockingJobId,
     classification: decision.classification,

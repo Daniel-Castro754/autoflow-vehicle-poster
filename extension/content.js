@@ -4,6 +4,9 @@
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   const randomDelay = (min, max) => sleep(min + Math.random() * (max - min))
+  const EXECUTION_ENGINE_VERSION = '2026.12.2'
+  const EVIDENCE_CONTRACT_VERSION = '2026.12.2'
+  const buildInfo = globalThis.AUTOFLOW_EXTENSION_BUILD || null
   const selectorConfig = globalThis.AUTOFLOW_SELECTOR_CONFIG || {
     version: 'embedded',
     fallbackLocale: 'pt-BR',
@@ -3523,7 +3526,18 @@
         { failureCode: 'photo_identity_unverified' },
       )
     }
-    if (initial >= target.length) return initial
+    if (initial >= target.length) {
+      if (state) {
+        photoEvidenceByExecution.set(key, {
+          cumulativeSelectedCount: Math.max(state.cumulativeSelectedCount || 0, target.length),
+          cumulativeAcceptedCount: Math.max(state.cumulativeAcceptedCount || 0, initial),
+          completedImageCount: Math.max(state.completed?.size || 0, target.length),
+          pendingImageCount: 0,
+          executionBinding: state.executionBinding,
+        })
+      }
+      return initial
+    }
     if (!state) {
       state = {
         completed: new Set(),
@@ -3854,6 +3868,25 @@
   }
 
   function marketplaceSessionStatus() {
+    const activeBuild =
+      typeof buildInfo !== 'undefined' ? buildInfo : globalThis.AUTOFLOW_EXTENSION_BUILD || null
+    const activeSelectorCfg =
+      typeof selectorConfig !== 'undefined'
+        ? selectorConfig
+        : globalThis.AUTOFLOW_SELECTOR_CONFIG || null
+    const buildMeta = {
+      buildFingerprint: String(activeBuild?.buildFingerprint || ''),
+      executionEngineVersion:
+        typeof EXECUTION_ENGINE_VERSION !== 'undefined'
+          ? EXECUTION_ENGINE_VERSION
+          : String(activeBuild?.executionEngineVersion || ''),
+      evidenceContractVersion:
+        typeof EVIDENCE_CONTRACT_VERSION !== 'undefined'
+          ? EVIDENCE_CONTRACT_VERSION
+          : String(activeBuild?.evidenceContractVersion || ''),
+      selectorConfigVersion: String(activeSelectorCfg?.version || ''),
+      documentState: typeof document !== 'undefined' ? String(document.readyState || '') : '',
+    }
     const page = normalize(document.body?.innerText || '')
     if (hasHumanChallenge())
       return {
@@ -3861,6 +3894,7 @@
         blocked: true,
         reason: 'Confirme a verificação de segurança do Facebook.',
         failureCode: 'facebook_checkpoint_required',
+        ...buildMeta,
       }
     if (
       document.querySelector('input[type="password"]') ||
@@ -3872,6 +3906,7 @@
         blocked: true,
         reason: 'Entre na sua conta do Facebook nesta aba.',
         failureCode: 'facebook_auth_required',
+        ...buildMeta,
       }
     let form = null
     if (typeof document.querySelectorAll === 'function') {
@@ -3910,11 +3945,12 @@
       )
     }
     return form
-      ? { ready: true }
+      ? { ready: true, ...buildMeta }
       : {
           ready: false,
           reason: 'O formulário de veículo ainda não está disponível.',
           failureCode: 'marketplace_form_timeout',
+          ...buildMeta,
         }
   }
 
@@ -4284,6 +4320,7 @@
       if (typeof setExecutionStage === 'function') setExecutionStage('advance_dispatched')
       traceFn('stage_transition', { stage: 'advance_dispatched', stageStateCode: 2 })
       firePointerClick(current)
+      let loadingTraced = false
       const advanced = await waitForDom(() => {
         if (isChallenge()) return false
         const stage =
@@ -4292,7 +4329,10 @@
             : { stage: marketplaceStage() }
         if (observeStableAudience()) return stage
         if (typeof setExecutionStage === 'function') setExecutionStage('audience_loading')
-        traceFn('stage_transition', { stage: 'audience_loading', stageStateCode: 3 })
+        if (!loadingTraced) {
+          loadingTraced = true
+          traceFn('stage_transition', { stage: 'audience_loading', stageStateCode: 3 })
+        }
         return false
       }, 9000)
       if (advanced) {
@@ -4319,7 +4359,14 @@
       }
       if (isChallenge()) return false
       traceFn('stage_transition_timeout', { stage: 'audience_loading', stageStateCode: 3 })
-      if (typeof setExecutionStage === 'function') setExecutionStage('audience_loading')
+      if (attempt < 2 && repair) {
+        if ((await repair(attempt)) === false) {
+          if (typeof setExecutionStage === 'function') setExecutionStage('stage_transition_timeout')
+          return false
+        }
+        continue
+      }
+      if (typeof setExecutionStage === 'function') setExecutionStage('stage_transition_timeout')
       if (repair) await repair(attempt)
       return false
     }
@@ -4341,7 +4388,9 @@
       raw: value,
       name,
       normalizedName: normalize(name),
-      groupId: normalize(idMatch?.[1] || ''),
+      groupId: String(idMatch?.[1] || '')
+        .trim()
+        .toLowerCase(),
     }
   }
 
@@ -4416,43 +4465,62 @@
     const matches = []
     const sameNameDifferentIdentity = []
     for (const checkbox of groupCheckboxes()) {
-      let row = checkbox
-      for (let depth = 0; row && depth < 9; depth++, row = row.parentElement) {
-        if (row.querySelectorAll('input[type="checkbox"],[role="checkbox"]').length === 1) break
+      let row = null
+      let node = checkbox
+      for (let depth = 0; node && depth < 9; depth++, node = node.parentElement) {
+        const count = node.querySelectorAll('input[type="checkbox"],[role="checkbox"]').length
+        if (count > 1) break
+        if (count === 1) {
+          row = node
+          if (node.querySelector('a[href*="/groups/"]')) break
+        }
       }
       if (!row) continue
       const link = row.querySelector('a[href*="/groups/"]')
       const href = String(link?.getAttribute?.('href') || '')
-      const observedGroupId = normalize(
-        href.match(/\/groups\/([^/?#]+)/i)?.[1] ||
-          row.getAttribute?.('data-group-id') ||
-          checkbox.getAttribute?.('data-group-id') ||
-          '',
-      )
-      const observedName = normalize(
-        String(
-          link?.innerText || link?.textContent || checkbox.getAttribute?.('aria-label') || '',
-        ).trim(),
-      )
+      const observedIds = [
+        href.match(/\/groups\/([^/?#]+)/i)?.[1],
+        row.getAttribute?.('data-group-id'),
+        checkbox.getAttribute?.('data-group-id'),
+      ]
+        .map((value) =>
+          String(value || '')
+            .trim()
+            .toLowerCase(),
+        )
+        .filter(Boolean)
+      const distinctIds = [...new Set(observedIds)]
+      const observedGroupId = distinctIds[0] || ''
+      const rawName =
+        link?.innerText || link?.textContent || checkbox.getAttribute?.('aria-label') || ''
+      const observedName = normalize(String(rawName).trim())
       const idMatch = Boolean(target.groupId && observedGroupId === target.groupId)
       const nameMatch = Boolean(
         !target.groupId && observedName && observedName === target.normalizedName,
       )
-      if (idMatch || nameMatch) matches.push({ checkbox, row, observedGroupId, observedName })
-      else if (
+      if (distinctIds.length > 1) {
+        if (idMatch || nameMatch || observedName === target.normalizedName) {
+          sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
+        }
+        continue
+      }
+      if (idMatch || nameMatch) {
+        matches.push({ checkbox, row, observedGroupId, observedName })
+      } else if (
         target.groupId &&
         observedName &&
         observedName === target.normalizedName &&
         observedGroupId &&
         observedGroupId !== target.groupId
-      )
+      ) {
         sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
+      }
     }
-    if (matches.length === 1) return matches[0]
-    if (matches.length > 1) return { ambiguous: true, candidates: matches }
     if (sameNameDifferentIdentity.length) {
       return { identityMismatch: true, candidates: sameNameDifferentIdentity }
     }
+    if (matches.length === 1) return matches[0]
+    if (matches.length > 1) return { ambiguous: true, candidates: matches }
     return null
   }
 
@@ -4653,7 +4721,7 @@
     const targets = []
     for (const configured of groups) {
       const target = groupTarget(configured)
-      const key = target.groupId || target.normalizedName || normalize(target.raw)
+      const key = normalize(target.groupId) || target.normalizedName || normalize(target.raw)
       if (!key || seen.has(key)) continue
       seen.add(key)
       targets.push(target)
@@ -4708,11 +4776,11 @@
           })
           continue
         }
-        if (checkboxState(match.checkbox)) {
+        if (checkboxState(match.checkbox) && !checkboxDisabled(match.checkbox)) {
           selected.push(target.raw)
           addOutcome(target, {
-            observedName: match.observedName || '',
             observedGroupId: match.observedGroupId || '',
+            observedName: match.observedName || '',
             status: 'confirmed',
             identityMatched: true,
             availability: 'selected',
@@ -4725,7 +4793,6 @@
           limitReached = true
           missing.push(target.raw)
           addOutcome(target, {
-            observedName: match.observedName || '',
             observedGroupId: match.observedGroupId || '',
             status: checkboxDisabled(match.checkbox) ? 'permission_denied' : 'limit_reached',
             identityMatched: true,
@@ -4752,12 +4819,13 @@
           finalMatch &&
           !finalMatch.ambiguous &&
           !finalMatch.identityMismatch &&
+          !checkboxDisabled(finalMatch.checkbox) &&
           checkboxState(finalMatch.checkbox)
         ) {
           selected.push(target.raw)
           addOutcome(target, {
-            observedName: finalMatch.observedName || '',
             observedGroupId: finalMatch.observedGroupId || '',
+            observedName: finalMatch.observedName || '',
             status: 'confirmed',
             identityMatched: true,
             availability: 'selected',
@@ -4767,7 +4835,6 @@
         } else {
           missing.push(target.raw)
           addOutcome(target, {
-            observedName: finalMatch?.observedName || '',
             observedGroupId: finalMatch?.observedGroupId || '',
             status: 'not_confirmed',
             identityMatched: Boolean(
@@ -4807,6 +4874,58 @@
         permission: 'unknown',
         failureReason: 'not_found',
       })
+    }
+    // A previously selected checkbox is not proof of its final state.
+    // Re-verify across visible controls (scrolling back through virtualized/long lists when
+    // needed) without clicking anything extra or inferring hidden state.
+    const verifiedFinal = new Set()
+    const checkVisibleSelected = () => {
+      for (const target of targets) {
+        if (verifiedFinal.has(target.raw) || !selected.includes(target.raw)) continue
+        const current = groupRow(target)
+        if (
+          current &&
+          !current.ambiguous &&
+          !current.identityMismatch &&
+          !checkboxDisabled(current.checkbox) &&
+          checkboxState(current.checkbox)
+        ) {
+          verifiedFinal.add(target.raw)
+        }
+      }
+    }
+    checkVisibleSelected()
+    if (verifiedFinal.size < selected.length) {
+      const scroller = groupsScroller()
+      if (scroller && scroller.scrollTop > 0) {
+        scroller.scrollTop = 0
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
+        await sleep(120)
+        let prevTop = -1
+        for (let step = 0; step < 90 && verifiedFinal.size < selected.length; step++) {
+          checkVisibleSelected()
+          if (verifiedFinal.size >= selected.length) break
+          const beforeTop = scroller.scrollTop
+          const delta = Math.max(240, Math.round(scroller.clientHeight * 0.7))
+          scroller.scrollTop = Math.min(scroller.scrollHeight, beforeTop + delta)
+          scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
+          await sleep(120)
+          if (scroller.scrollTop === beforeTop || scroller.scrollTop === prevTop) break
+          prevTop = scroller.scrollTop
+        }
+      }
+    }
+    for (const target of targets) {
+      const index = selected.indexOf(target.raw)
+      if (index < 0 || verifiedFinal.has(target.raw)) continue
+      selected.splice(index, 1)
+      missing.push(target.raw)
+      const outcome = outcomes.find((item) => item.expected === target.raw)
+      if (outcome) {
+        outcome.status = 'selection_unverified'
+        outcome.identityMatched = false
+        outcome.availability = 'final_state_unknown'
+      }
     }
     return {
       selected,
@@ -5961,7 +6080,13 @@
           fields: currentResults.map((item) => ({ name: item[0], ok: Boolean(item[1]) })),
           advanced,
           selectedGroups,
-          missingGroups: [],
+          missingGroups,
+          groupsExpected: Array.isArray(automation.targetGroups)
+            ? Math.min(automation.targetGroups.length, MAX_MARKETPLACE_GROUPS)
+            : 0,
+          groupsConfirmed: selectedGroups.length,
+          groupsUnavailable: [...missingGroups],
+          groupOutcomes,
           flowIssues: [],
           publishAttempted: true,
           diagnostics: [...diagnostics],
@@ -6203,6 +6328,43 @@
           : 0
     fillQuality.formInvalidCount = Math.min(20, finalFormInvalidCount)
     fillQuality.nativeFormValid = finalFormInvalidCount === 0 && missing.length === 0
+    const cumulativePhotoSelected = Number(finalPhotoState?.cumulativeSelectedCount) || 0
+    const currentInputPhotos = Number(finalPhotoState?.currentInputFileCount) || 0
+    const normalizedPhotoEvidence = {
+      expectedCount: expectedImageCount,
+      uploadMode: 'individual',
+      currentInputFileCount: currentInputPhotos,
+      cumulativeSelectedCount: cumulativePhotoSelected,
+      cumulativeAcceptedCount: Number(finalPhotoState?.cumulativeAcceptedCount) || 0,
+      completedImageCount: Number(finalPhotoState?.completedImageCount) || 0,
+      pendingImageCount: Number(finalPhotoState?.pendingImageCount) || 0,
+      executionBinding: finalPhotoState?.executionBinding || null,
+      // selectedCount reflects total files actually dispatched in this execution (not just the
+      // last 1-file DataTransfer snapshot remaining in input.files during individual uploads).
+      selectedCount: Math.max(cumulativePhotoSelected, currentInputPhotos),
+      acceptedCount:
+        finalPhotoState?.acceptedPhotoCount === null ||
+        finalPhotoState?.acceptedPhotoCount === undefined
+          ? null
+          : Number(finalPhotoState.acceptedPhotoCount),
+      verified: Boolean(finalPhotoState?.verified),
+      uploadCompleted: Boolean(
+        expectedImageCount > 0 &&
+        imageCount === expectedImageCount &&
+        finalPhotoState?.verified &&
+        finalPhotoState?.acceptedPhotoCount === expectedImageCount,
+      ),
+      inputFound: Boolean(finalPhotoState?.inputFound),
+    }
+    const transitionPending = [
+      'advance_dispatched',
+      'audience_loading',
+      'audience_mounted',
+      'groups_validating',
+    ].includes(currentExecutionStage)
+    const groupsStageReached = Boolean(
+      advanced && audienceEvidence?.stable === true && audienceEvidence.controlsConfirmed === true,
+    )
     const draftValidation = validationOnly
       ? {
           fieldsConfirmed: results.length - missing.length,
@@ -6236,41 +6398,20 @@
             finalPhotoState?.verified &&
             finalPhotoState?.acceptedPhotoCount === expectedImageCount,
           ),
-          photoEvidence: {
-            expectedCount: expectedImageCount,
-            currentInputFileCount: Number(finalPhotoState?.currentInputFileCount) || 0,
-            cumulativeSelectedCount: Number(finalPhotoState?.cumulativeSelectedCount) || 0,
-            cumulativeAcceptedCount: Number(finalPhotoState?.cumulativeAcceptedCount) || 0,
-            completedImageCount: Number(finalPhotoState?.completedImageCount) || 0,
-            pendingImageCount: Number(finalPhotoState?.pendingImageCount) || 0,
-            executionBinding: finalPhotoState?.executionBinding || null,
-            selectedCount: Number(finalPhotoState?.currentInputFileCount) || 0,
-            acceptedCount:
-              finalPhotoState?.acceptedPhotoCount === null ||
-              finalPhotoState?.acceptedPhotoCount === undefined
-                ? null
-                : Number(finalPhotoState.acceptedPhotoCount),
-            verified: Boolean(finalPhotoState?.verified),
-            uploadCompleted: Boolean(
-              expectedImageCount > 0 &&
-              imageCount === expectedImageCount &&
-              finalPhotoState?.verified &&
-              finalPhotoState?.acceptedPhotoCount === expectedImageCount,
-            ),
-            inputFound: Boolean(finalPhotoState?.inputFound),
-          },
+          photoEvidence: normalizedPhotoEvidence,
           // Audience loading and group outcomes are reported independently and must not turn a
           // valid vehicle form into an invalid native form.
           nativeFormValid: fillQuality.nativeFormValid,
           formInvalidCount: finalFormInvalidCount,
-          groupsStageRecognized: Boolean(
-            audienceEvidence?.stable === true &&
-            audienceEvidence.controlsConfirmed === true &&
-            (!validationOnly || groupsReady),
-          ),
+          // Keep stage recognition strictly separate from group selection completeness so a
+          // partial group failure never causes a false contradiction with `advanced: true`.
+          groupsStageRecognized: groupsStageReached,
+          groupsSelectionComplete: Boolean(groupsReady),
           validationOnly,
           validationCompleted: true,
-          validationTerminal: Boolean(flowIssues.length > 0 || (advanced && groupsReady)),
+          validationTerminal: Boolean(
+            !transitionPending && (flowIssues.length > 0 || (advanced && groupsReady)),
+          ),
           audienceStage: {
             state: String(audienceEvidence?.state || currentExecutionStage),
             stable: audienceEvidence?.stable === true,
@@ -6279,23 +6420,12 @@
             hasGroupControls: Number(audienceEvidence?.hasGroupControls) || 0,
             buttonState: Number(audienceEvidence?.buttonState) || 0,
             urlMatched: Number(audienceEvidence?.urlMatched) || 0,
-            transitionPending: [
-              'advance_dispatched',
-              'audience_loading',
-              'audience_mounted',
-              'groups_validating',
-            ].includes(currentExecutionStage),
+            transitionPending,
           },
           tabCloseReason:
             audienceEvidence?.stable === true && groupsReady
               ? 'audience_ready_groups_validated'
-              : flowIssues.length > 0 &&
-                  ![
-                    'advance_dispatched',
-                    'audience_loading',
-                    'audience_mounted',
-                    'groups_validating',
-                  ].includes(currentExecutionStage)
+              : !transitionPending && (flowIssues.length > 0 || !advanced)
                 ? 'terminal_validation_failure'
                 : '',
           groupsExpected: Array.isArray(automation.targetGroups)
@@ -6317,6 +6447,7 @@
         filledCount: results.length - missing.length,
         totalCount: results.length,
         imageCount,
+        photoEvidence: normalizedPhotoEvidence,
         missing,
         fields: results.map((item) => ({
           key: labelToKey.get(item[0]) || item[0],
@@ -6327,6 +6458,11 @@
         advanced,
         selectedGroups,
         missingGroups,
+        groupsExpected: Array.isArray(automation.targetGroups)
+          ? Math.min(automation.targetGroups.length, MAX_MARKETPLACE_GROUPS)
+          : 0,
+        groupsConfirmed: selectedGroups.length,
+        groupsUnavailable: [...missingGroups],
         groupOutcomes,
         // Never mask unexpected publication signals in draft_validation: preserve true observed
         // values so the server fences and reconciles instead of hiding real external side effects.
@@ -6338,6 +6474,11 @@
         layoutDriftSuspected,
         notFoundFields,
         selectorConfigVersion: selectorHealth.configVersion,
+        executionEngineVersion: EXECUTION_ENGINE_VERSION,
+        evidenceContractVersion: EVIDENCE_CONTRACT_VERSION,
+        ...(buildInfo?.buildFingerprint ? { buildFingerprint: buildInfo.buildFingerprint } : {}),
+        ...(buildInfo?.buildCommit ? { buildCommit: buildInfo.buildCommit } : {}),
+        ...(buildInfo?.componentHashes ? { componentHashes: buildInfo.componentHashes } : {}),
         pageLocale: selectorHealth.pageLocale,
         selectorHealth,
         fieldDiagnostics,

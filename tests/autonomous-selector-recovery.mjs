@@ -11,10 +11,12 @@ import {
   classifyJobReconciliation,
   isPublicationResultUrl,
 } from '../server/services/execution-reconciliation.ts'
+import { publicationReviewKind } from '../server/services/publication-evidence.ts'
 import {
   compareSelectorVersions,
   isNewerSelectorVersion,
   getCompiledSelectorConfigVersion,
+  isSelectorCircuitBreakerPause,
   sanitizeSelectorHealth,
 } from '../server/services/selector-health.ts'
 import {
@@ -124,7 +126,14 @@ function buildValidAutomobileDraftPayload({
       groupsExpected: VALIDATION_GROUPS.length,
       groupsConfirmed: VALIDATION_GROUPS.length,
       groupsUnavailable: [],
-      groupOutcomes: VALIDATION_GROUPS.map((expected) => ({ expected, status: 'confirmed' })),
+      groupOutcomes: VALIDATION_GROUPS.map((expected, index) => ({
+        expected,
+        expectedGroupId: `autoflow-validation-${index + 1}`,
+        observedGroupId: `autoflow-validation-${index + 1}`,
+        status: 'confirmed',
+        identityMatched: true,
+        availability: 'selected',
+      })),
       audienceStage: {
         state: 'audience_ready',
         stable: true,
@@ -210,6 +219,54 @@ assert.equal(isNewerSelectorVersion('2026.12.7', '2026.12.1'), true)
 assert.equal(isNewerSelectorVersion('2026.12.1', '2026.12.1'), false)
 assert.equal(isNewerSelectorVersion('', '2026.12.1'), false)
 assert.equal(getCompiledSelectorConfigVersion(), '2026.12.7')
+assert.equal(
+  isSelectorCircuitBreakerPause({
+    paused: 1,
+    pauseSource: '',
+    pauseReason: 'Falha na identificação de 7 campos do formulário.',
+  }),
+  true,
+)
+assert.equal(
+  isSelectorCircuitBreakerPause({
+    paused: 1,
+    pauseSource: 'manual',
+    pauseReason: 'Falha na identificação de 7 campos do formulário.',
+  }),
+  false,
+)
+assert.equal(
+  publicationReviewKind({
+    status: 'awaiting_confirmation',
+    publishAttemptAt: null,
+    fillReport: JSON.stringify({
+      filledCount: 15,
+      totalCount: 15,
+      published: false,
+      publishAttempted: false,
+      groupsExpected: 20,
+      groupsConfirmed: 17,
+      missingGroups: ['Grupo A', 'Grupo B', 'Grupo C'],
+    }),
+  }),
+  'fill_incomplete',
+)
+assert.equal(
+  publicationReviewKind({
+    status: 'awaiting_confirmation',
+    publishAttemptAt: null,
+    fillReport: JSON.stringify({
+      filledCount: 15,
+      totalCount: 15,
+      published: false,
+      publishAttempted: false,
+      selectedGroups: Array.from({ length: 17 }, (_, index) => `Grupo ${index + 1}`),
+      groupOutcomes: [],
+      groupOutcomesMissing: true,
+    }),
+  }),
+  'fill_incomplete',
+)
 assert.equal(isPublicationResultUrl('https://www.facebook.com/marketplace/item/123456789'), true)
 assert.equal(isPublicationResultUrl('https://www.facebook.com/marketplace/you/selling'), true)
 assert.equal(isPublicationResultUrl('https://www.facebook.com/marketplace/create/vehicle'), false)
@@ -217,6 +274,31 @@ assert.equal(isPublicationResultUrl(''), false)
 
 // Baseline valid 15/15 automobile draft report passes strictly.
 assert.equal(evalUnitDraft(buildValidAutomobileDraftPayload({ photoCount: 8 })).passed, true)
+
+// Draft validation requires independently observed, authorized group identities.
+{
+  const ctx = {
+    commandPurpose: 'draft_validation',
+    authorizedGroupTargets: VALIDATION_GROUPS,
+  }
+  const valid = buildValidAutomobileDraftPayload()
+  assert.equal(evalUnitDraft(valid, ctx).passed, true)
+  for (const invalid of [
+    { observedGroupId: 'different-group' },
+    { observedGroupId: '' },
+    { identityMatched: false },
+    { availability: 'disabled' },
+    { status: 'selection_unverified' },
+  ]) {
+    const report = buildValidAutomobileDraftPayload()
+    Object.assign(report.draftValidation.groupOutcomes[0], invalid)
+    assert.equal(evalUnitDraft(report, ctx).passed, false)
+  }
+  const duplicate = buildValidAutomobileDraftPayload()
+  duplicate.draftValidation.groupOutcomes.push(duplicate.draftValidation.groupOutcomes[0])
+  assert.equal(evalUnitDraft(duplicate, ctx).passed, false)
+  assert.equal(evalUnitDraft(valid, { ...ctx, authorizedGroupTargets: [] }).passed, false)
+}
 
 // H1: Truncated 1/1 field report MUST be rejected even when fieldsConfirmed >= fieldsTotal.
 {
@@ -791,6 +873,82 @@ try {
     return started
   }
 
+  // Propagation regression: a report arriving in the extension's nested shape must
+  // preserve group outcomes and classify an incomplete pre-publish selection without
+  // creating publication evidence.
+  {
+    const propagationVehicle = await createReadyVehicle('Corolla Group Telemetry')
+    const propagationJobId = enqueueJob(propagationVehicle, fenceAcc.id, 1)
+    const propagationPoll = await poll(fenceAcc.id, 'executor_group_telemetry', policy.revision, {
+      selectorConfigVersion: '2026.12.1',
+    })
+    assert.equal(propagationPoll.decision, 'dispatched')
+    const propagationStarted = await startBoundCommand(
+      propagationPoll.command,
+      'executor_group_telemetry',
+      111,
+      'doc_group_telemetry',
+      { selectorConfigVersion: '2026.12.1' },
+    )
+    const nestedReport = {
+      filledCount: 15,
+      totalCount: 15,
+      imageCount: 1,
+      fields: [],
+      advanced: true,
+      selectedGroups: ['Grupo 1', 'Grupo 2'],
+      missingGroups: ['Grupo 18', 'Grupo 19', 'Grupo 20'],
+      groupsExpected: 20,
+      groupsConfirmed: 17,
+      groupsUnavailable: ['Grupo 18', 'Grupo 19', 'Grupo 20'],
+      groupOutcomes: [
+        {
+          expected: 'Grupo 1',
+          expectedGroupId: 'grupo-1',
+          observedGroupId: 'grupo-1',
+          status: 'confirmed',
+          identityMatched: true,
+          availability: 'selected',
+        },
+      ],
+      published: false,
+      publishAttempted: false,
+      selectorConfigVersion: '2026.12.1',
+    }
+    const propagationResult = await api(`/extension/jobs/${propagationJobId}/fill-result`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        leaseToken: propagationStarted.leaseToken,
+        tabId: 111,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_group_telemetry',
+        report: nestedReport,
+      }),
+    })
+    assert.equal(propagationResult.status, 'awaiting_confirmation')
+    assert.equal(propagationResult.reviewKind, 'fill_incomplete')
+    const propagationStored = db
+      .prepare(
+        'SELECT publish_attempt_at publishAttemptAt,fill_report fillReport FROM publication_jobs WHERE id=?',
+      )
+      .get(propagationJobId)
+    assert.equal(propagationStored.publishAttemptAt, null)
+    const storedReport = JSON.parse(propagationStored.fillReport)
+    assert.equal(storedReport.groupOutcomes.length, 1)
+    assert.equal(storedReport.groupsExpected, 20)
+    assert.equal(storedReport.groupsConfirmed, 17)
+    const propagationCommand = db
+      .prepare(
+        'SELECT delivery_state deliveryState,decision_reason decisionReason FROM central_execution_commands WHERE publication_job_id=? ORDER BY id DESC LIMIT 1',
+      )
+      .get(propagationJobId)
+    assert.equal(propagationCommand.deliveryState, 'completed')
+    assert.equal(propagationCommand.decisionReason, 'fill_incomplete')
+    db.prepare(
+      "UPDATE publication_jobs SET status='canceled',paused=0,extension_visible=1,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL WHERE id=?",
+    ).run(propagationJobId)
+  }
+
   // =========================================================================
   // 1. REAL PRODUCTION SCENARIO — DANIEL (Job #7 in awaiting_confirmation, 14/15 location failure on 2026.12.1)
   // =========================================================================
@@ -842,7 +1000,7 @@ try {
   const outdatedCard = summarizeProfileCard(danielOutdatedProfile, reportWhileOutdated)
   assert.equal(outdatedCard.selectorOutdated, true)
   assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.1/)
-  assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.7/)
+  assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.6/)
   assert.match(outdatedCard.evidenceSummaryLabel || '', /Falha pré-publicação/)
 
   // 1b. Daniel reloads extension -> executor effectively reports 2026.12.7 -> dispatches draft_validation!
@@ -1070,12 +1228,12 @@ try {
   // =========================================================================
   const vMae = await createReadyVehicle('Tracker Mae')
   const maeJobId = enqueueJob(vMae, maeAcc.id, 1)
-  // Simulate legacy schema 43 state: automation_pause_source='', pause reason prefix matches circuit breaker,
-  // and failure version recorded only in selector_health_events!
+  // Simulate legacy schema 43 state: automation_pause_source/version are empty,
+  // while the reason and selector history are the only recovery evidence.
   db.prepare(
     `UPDATE social_accounts
      SET automation_paused=1,
-         automation_pause_reason='Possível mudança no formulário do Facebook: 7 campos críticos não encontrados.',
+         automation_pause_reason='Falha na identificação de 7 campos do formulário.',
          automation_paused_at=CURRENT_TIMESTAMP,
          automation_pause_source='',
          automation_pause_selector_version=''
@@ -1090,6 +1248,13 @@ try {
   const maePoll = await poll(maeAcc.id, 'executor_mae_001', policy.revision, {
     selectorConfigVersion: '2026.12.7',
   })
+  const maePauseMetadata = db
+    .prepare(
+      'SELECT automation_pause_source source, automation_pause_selector_version version FROM social_accounts WHERE id=?',
+    )
+    .get(maeAcc.id)
+  assert.equal(maePauseMetadata.source, 'selector_circuit_breaker')
+  assert.equal(maePauseMetadata.version, '2026.12.1')
   assert.equal(maePoll.decision, 'selector_recovery_dispatched')
   assert.equal(maePoll.command.jobId, maeJobId)
   assert.equal(maePoll.command.commandPurpose, 'draft_validation')

@@ -59,6 +59,13 @@ const consumerCodes = new Set([
   'prepare_rejected',
   'dispatch_confirmed',
   'dispatch_failed',
+  'dispatch_failed_auto_recovered',
+  'navigation_loop_detected',
+  'init_attempts_exhausted',
+  'command_init_aborted',
+  'content_script_unavailable',
+  'content_script_build_mismatch',
+  'page_load_timeout',
   'consumer_check_failed',
 ])
 function sanitizeEntry(
@@ -153,8 +160,21 @@ export function sanitizeConsumerDiagnostic(value: unknown) {
       leaseRemainingSeconds: 86400000,
       stageCode: 20,
       transitionPending: 1,
+      tabId: Number.MAX_SAFE_INTEGER,
+      attempts: 100,
+      elapsedMs: 86400000,
     },
-    { commandUid: 120, executionStage: 40, leaseState: 30 },
+    {
+      commandUid: 120,
+      executionStage: 40,
+      previousStage: 40,
+      leaseState: 30,
+      documentId: 120,
+      navReason: 60,
+      component: 40,
+      buildFingerprint: 64,
+      abortReason: 80,
+    },
   )
 }
 

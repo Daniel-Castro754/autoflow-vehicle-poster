@@ -16,9 +16,11 @@ import {
   completeExecutionCommand,
   pollExecutionCommand,
   recordOrchestratorDecision,
+  recordPresenceSupervisionDecision,
   STAGE_TIMEOUT_MAX_SECONDS,
   startExecutionCommand,
 } from '../services/central-orchestrator.ts'
+import { sanitizeBuildIdentity } from '../services/build-identity.ts'
 import {
   abortDraftValidationInTx,
   completeDraftValidationInTx,
@@ -377,6 +379,7 @@ export async function handleExtensionRoute(
           !Array.isArray(body.facebookSession)
             ? (body.facebookSession as Record<string, unknown>)
             : null
+        const presenceBuild = sanitizeBuildIdentity(body)
         if (
           recordStagedObservation(
             db,
@@ -397,6 +400,19 @@ export async function handleExtensionRoute(
                 : {}),
               ...(typeof body.selectorConfigVersion === 'string'
                 ? { selectorConfigVersion: body.selectorConfigVersion }
+                : {}),
+              ...(presenceBuild.executionEngineVersion
+                ? { executionEngineVersion: presenceBuild.executionEngineVersion }
+                : {}),
+              ...(presenceBuild.evidenceContractVersion
+                ? { evidenceContractVersion: presenceBuild.evidenceContractVersion }
+                : {}),
+              ...(presenceBuild.buildCommit ? { buildCommit: presenceBuild.buildCommit } : {}),
+              ...(presenceBuild.buildFingerprint
+                ? { buildFingerprint: presenceBuild.buildFingerprint }
+                : {}),
+              ...(presenceBuild.componentHashes
+                ? { componentHashes: presenceBuild.componentHashes }
                 : {}),
             },
           )
@@ -421,6 +437,30 @@ export async function handleExtensionRoute(
             body.autoRun,
             now,
           )
+          if (current.enforcement === 'managed_guard') {
+            const syncRaw =
+              body.autonomySync && typeof body.autonomySync === 'object'
+                ? (body.autonomySync as Record<string, unknown>)
+                : null
+            const localPauseCode =
+              typeof syncRaw?.localPause === 'string' ? syncRaw.localPause : 'none'
+            const acctPause = db
+              .prepare(
+                'SELECT automation_paused paused, automation_pause_reason pauseReason FROM social_accounts WHERE id=? AND organization_id=?',
+              )
+              .get(accountId, auth.organizationId) as
+              { paused?: number; pauseReason?: string | null } | undefined
+            recordPresenceSupervisionDecision(db, {
+              organizationId: auth.organizationId,
+              accountId,
+              policyRevision: current.revision,
+              autonomyMode: current.profile.desiredMode,
+              localPause: localPauseCode,
+              serverPaused: Boolean(acctPause?.paused),
+              pauseReason: acctPause?.pauseReason,
+              now,
+            })
+          }
           const release = takePauseRelease(
             db,
             auth.organizationId,
@@ -2290,6 +2330,7 @@ export async function handleExtensionRoute(
           photosOk: false,
           nativeFormValid: false,
           groupsStageRecognized: false,
+          groupsSelectionConfirmed: false,
           groupsExpected: 0,
           groupsConfirmed: 0,
           groupsUnavailable: [],
@@ -2612,56 +2653,163 @@ export async function handleExtensionRoute(
         requiresIntervention: failure.disposition === 'intervention',
       })
     }
-    const incomingNotFoundFields = Array.isArray(b.notFoundFields)
-      ? b.notFoundFields.map(String).slice(0, 20)
+    const nestedReport =
+      b.report && typeof b.report === 'object' && !Array.isArray(b.report)
+        ? (b.report as Record<string, unknown>)
+        : {}
+    const reportInput = Object.keys(nestedReport).length ? { ...nestedReport, ...b } : b
+    const reportArray = (key: string, fallback: unknown[] = []) =>
+      Array.isArray(reportInput[key])
+        ? reportInput[key]
+        : Array.isArray(previousReport[key])
+          ? previousReport[key]
+          : fallback
+    const incomingNotFoundFields = Array.isArray(reportInput.notFoundFields)
+      ? reportInput.notFoundFields.map(String).slice(0, 20)
       : []
-    const selectorHealth = sanitizeSelectorHealth(b.selectorHealth, incomingNotFoundFields)
+    const selectorHealth = sanitizeSelectorHealth(
+      reportInput.selectorHealth,
+      incomingNotFoundFields,
+    )
+    const incomingGroupOutcomes = reportArray('groupOutcomes')
+    const incomingSelectedGroups = reportArray('selectedGroups')
+    const incomingMissingGroups = reportArray('missingGroups')
+    const incomingFlowIssues = reportArray('flowIssues')
+    const groupsExpected = Math.max(
+      0,
+      Math.min(
+        20,
+        Math.trunc(Number(reportInput.groupsExpected ?? previousReport.groupsExpected) || 0),
+      ),
+    )
+    const groupsConfirmed = Math.max(
+      0,
+      Math.min(
+        20,
+        Math.trunc(Number(reportInput.groupsConfirmed ?? previousReport.groupsConfirmed) || 0),
+      ),
+    )
+    const incomingBuild = sanitizeBuildIdentity(reportInput)
+    const rawPhotoEv =
+      (reportInput.photoEvidence &&
+      typeof reportInput.photoEvidence === 'object' &&
+      !Array.isArray(reportInput.photoEvidence)
+        ? (reportInput.photoEvidence as Record<string, unknown>)
+        : null) ||
+      (b.draftValidation &&
+      typeof b.draftValidation === 'object' &&
+      !Array.isArray(b.draftValidation) &&
+      (b.draftValidation as Record<string, unknown>).photoEvidence &&
+      typeof (b.draftValidation as Record<string, unknown>).photoEvidence === 'object'
+        ? ((b.draftValidation as Record<string, unknown>).photoEvidence as Record<string, unknown>)
+        : null)
+    const sanitizedPhotoEvidence = rawPhotoEv
+      ? {
+          expectedCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.expectedCount) || 0)),
+          ),
+          selectedCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.selectedCount) || 0)),
+          ),
+          cumulativeSelectedCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.cumulativeSelectedCount) || 0)),
+          ),
+          cumulativeAcceptedCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.cumulativeAcceptedCount) || 0)),
+          ),
+          currentInputFileCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.currentInputFileCount) || 0)),
+          ),
+          completedImageCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.completedImageCount) || 0)),
+          ),
+          pendingImageCount: Math.max(
+            0,
+            Math.min(20, Math.trunc(Number(rawPhotoEv.pendingImageCount) || 0)),
+          ),
+          uploadMode: String(rawPhotoEv.uploadMode || '').slice(0, 24),
+          uploadCompleted: rawPhotoEv.uploadCompleted === true,
+          verified: rawPhotoEv.verified === true,
+          inputFound: rawPhotoEv.inputFound !== false,
+        }
+      : undefined
     const report = {
       ...(soldInterrupted ? { saleInterrupted: true } : {}),
-      filledCount: Math.max(0, Number(b.filledCount) || 0),
-      totalCount: Math.max(0, Number(b.totalCount) || 0),
-      imageCount: Math.max(0, Number(b.imageCount) || 0),
-      missing: Array.isArray(b.missing) ? b.missing.map(String).slice(0, 30) : [],
-      fields: Array.isArray(b.fields) ? b.fields.slice(0, 30) : [],
-      advanced: Boolean(b.advanced),
-      selectedGroups: Array.isArray(b.selectedGroups)
-        ? b.selectedGroups.map(String).slice(0, 20)
+      filledCount: Math.max(0, Number(reportInput.filledCount) || 0),
+      totalCount: Math.max(0, Number(reportInput.totalCount) || 0),
+      imageCount: Math.max(0, Number(reportInput.imageCount) || 0),
+      ...(sanitizedPhotoEvidence ? { photoEvidence: sanitizedPhotoEvidence } : {}),
+      ...(incomingBuild.executionEngineVersion
+        ? { executionEngineVersion: incomingBuild.executionEngineVersion }
+        : {}),
+      ...(incomingBuild.evidenceContractVersion
+        ? { evidenceContractVersion: incomingBuild.evidenceContractVersion }
+        : {}),
+      ...(incomingBuild.buildFingerprint
+        ? { buildFingerprint: incomingBuild.buildFingerprint }
+        : {}),
+      missing: Array.isArray(reportInput.missing)
+        ? reportInput.missing.map(String).slice(0, 30)
         : [],
-      groupOutcomes: Array.isArray(b.groupOutcomes)
-        ? b.groupOutcomes.slice(0, 20).map((item) => {
-            const value = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
-            return {
-              expected: String(value.expected || '').slice(0, 240),
-              expectedGroupId: String(value.expectedGroupId || '').slice(0, 140),
-              observedName: String(value.observedName || '').slice(0, 180),
-              observedGroupId: String(value.observedGroupId || '').slice(0, 140),
-              status: String(value.status || '').slice(0, 30),
-              identityMatched: value.identityMatched === true,
-              availability: String(value.availability || '').slice(0, 30),
-              permission: String(value.permission || '').slice(0, 20),
-              failureReason: String(value.failureReason || '').slice(0, 40),
-              durationMs: Math.min(600000, Math.max(0, Number(value.durationMs) || 0)),
-              scrollOperations: Math.min(200, Math.max(0, Number(value.scrollOperations) || 0)),
-            }
-          })
-        : [],
-      missingGroups: Array.isArray(b.missingGroups) ? b.missingGroups.map(String).slice(0, 20) : [],
-      flowIssues: Array.isArray(b.flowIssues)
-        ? b.flowIssues.map((value) => String(value).slice(0, 240)).slice(0, 10)
-        : [],
-      published: Boolean(b.published),
-      publishAttempted: Boolean(b.publishAttempted) || publicationMayExist(job),
-      layoutDriftSuspected: Boolean(b.layoutDriftSuspected),
+      fields: Array.isArray(reportInput.fields) ? reportInput.fields.slice(0, 30) : [],
+      advanced: Boolean(reportInput.advanced),
+      selectedGroups: incomingSelectedGroups.map(String).slice(0, 20),
+      groupOutcomes: incomingGroupOutcomes.slice(0, 20).map((item) => {
+        const value = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
+        return {
+          expected: String(value.expected || '').slice(0, 240),
+          expectedGroupId: String(value.expectedGroupId || '').slice(0, 140),
+          observedGroupId: String(value.observedGroupId || '').slice(0, 140),
+          status: String(value.status || '').slice(0, 30),
+          identityMatched: value.identityMatched === true,
+          availability: String(value.availability || '').slice(0, 30),
+          observedName: String(value.observedName || '').slice(0, 240),
+          permission: String(value.permission || '').slice(0, 20),
+          failureReason: String(value.failureReason || '').slice(0, 40),
+          durationMs:
+            typeof value.durationMs === 'number' && Number.isSafeInteger(value.durationMs)
+              ? Math.max(0, Math.min(600000, value.durationMs))
+              : null,
+          scrollOperations:
+            typeof value.scrollOperations === 'number' &&
+            Number.isSafeInteger(value.scrollOperations)
+              ? Math.max(0, Math.min(90, value.scrollOperations))
+              : null,
+        }
+      }),
+      missingGroups: incomingMissingGroups.map(String).slice(0, 20),
+      groupsExpected,
+      groupsConfirmed,
+      groupsUnavailable: (Array.isArray(reportInput.groupsUnavailable)
+        ? reportInput.groupsUnavailable
+        : incomingMissingGroups
+      )
+        .map(String)
+        .slice(0, 20),
+      flowIssues: incomingFlowIssues.map((value) => String(value).slice(0, 240)).slice(0, 10),
+      published: Boolean(reportInput.published),
+      publishAttempted: Boolean(reportInput.publishAttempted) || publicationMayExist(job),
+      layoutDriftSuspected: Boolean(reportInput.layoutDriftSuspected),
       notFoundFields: incomingNotFoundFields,
       selectorConfigVersion: String(
-        b.selectorConfigVersion || selectorHealth.configVersion || '',
+        reportInput.selectorConfigVersion || selectorHealth.configVersion || '',
       ).slice(0, 50),
-      pageLocale: String(b.pageLocale || selectorHealth.pageLocale || '').slice(0, 20),
+      pageLocale: String(reportInput.pageLocale || selectorHealth.pageLocale || '').slice(0, 20),
       selectorHealth,
       diagnostics,
-      fieldDiagnostics: sanitizeFieldDiagnostics(b.fieldDiagnostics),
-      fillQuality: sanitizeFillQuality(b.fillQuality),
-      fieldTimings: sanitizeFieldTimings(b.fieldTimings),
+      fieldDiagnostics: sanitizeFieldDiagnostics(reportInput.fieldDiagnostics),
+      fillQuality: sanitizeFillQuality(reportInput.fillQuality),
+      fieldTimings: sanitizeFieldTimings(reportInput.fieldTimings),
+      ...(incomingGroupOutcomes.length === 0 &&
+      (groupsExpected > 0 || incomingSelectedGroups.length > 0 || incomingMissingGroups.length > 0)
+        ? { groupOutcomesMissing: true }
+        : {}),
       accountAutomationPaused: false,
       ...(latePublished ? { lateConfirmation: true } : {}),
     }
@@ -2775,11 +2923,9 @@ export async function handleExtensionRoute(
           if (Array.isArray(details?.authorizedGroupTargets))
             return details.authorizedGroupTargets.map(String).slice(0, 20)
         } catch {
-          /* fall back to the current server configuration below */
+          /* Missing command snapshot is not evidence of authorization. */
         }
-        return marketplaceGroups(auth.organizationId, true)
-          .slice(0, 20)
-          .map((group) => groupTarget(group))
+        return []
       })()
       const verdict = evaluateDraftValidationReport(
         {
@@ -2799,6 +2945,10 @@ export async function handleExtensionRoute(
             typeof b.workerSelectorConfigVersion === 'string'
               ? b.workerSelectorConfigVersion
               : null,
+          expectedBuildFingerprint: pendingVal?.buildFingerprint || null,
+          workerBuildFingerprint:
+            typeof b.workerBuildFingerprint === 'string' ? b.workerBuildFingerprint : null,
+          allowRelevantBuildUpgrade: pendingVal?.allowRelevantBuildUpgrade === true,
           resultUrl: incomingResultUrl,
           unexpectedPublishSignal: b.unexpectedPublishSignal === true,
           diagnostics,
