@@ -427,6 +427,10 @@ export function createRealDomHarness(
     advanceToGroups,
     classifyLocationSuggestion,
     locationInputMatches,
+    groupTarget,
+    groupCheckboxes,
+    selectConfiguredGroups,
+    collectAudienceGroupsMetadata,
   }
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {`,
     )

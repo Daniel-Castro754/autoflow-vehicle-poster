@@ -41,10 +41,14 @@ const CANONICAL_AUTOMOBILE_FIELDS = [
   { key: 'location', name: 'Localização', ok: true },
   { key: 'photos', name: 'Fotos', ok: true },
 ]
+const VALIDATION_GROUPS = [
+  'AutoFlow Validação 1 | https://www.facebook.com/groups/autoflow-validation-1',
+  'AutoFlow Validação 2 | https://www.facebook.com/groups/autoflow-validation-2',
+]
 
 function buildValidAutomobileDraftPayload({
   photoCount = 1,
-  selectorConfigVersion = '2026.12.5',
+  selectorConfigVersion = '2026.12.6',
   overrides = {},
 } = {}) {
   const fields = CANONICAL_AUTOMOBILE_FIELDS.map((item) => ({ ...item }))
@@ -57,6 +61,7 @@ function buildValidAutomobileDraftPayload({
     totalCount: fields.length,
     imageCount: photoCount,
     fields,
+    selectedGroups: VALIDATION_GROUPS,
     missing: [],
     notFoundFields: [],
     flowIssues: [],
@@ -82,6 +87,17 @@ function buildValidAutomobileDraftPayload({
       photosOk: true,
       nativeFormValid: true,
       groupsStageRecognized: true,
+      validationOnly: true,
+      groupsExpected: VALIDATION_GROUPS.length,
+      groupsConfirmed: VALIDATION_GROUPS.length,
+      groupsUnavailable: [],
+      groupOutcomes: VALIDATION_GROUPS.map((expected) => ({ expected, status: 'confirmed' })),
+      audienceStage: {
+        state: 'audience_ready',
+        stable: true,
+        controlsConfirmed: true,
+        stabilityObservations: 2,
+      },
       formInvalidCount: 0,
       unexpectedPublishSignal: false,
       locationEvidence: {
@@ -92,12 +108,17 @@ function buildValidAutomobileDraftPayload({
         listBusy: false,
         nativeValid: 2,
         proofState: 2,
-        geoKind: 1,
+        geoKind: 3,
         matchMode: 2,
       },
       photoEvidence: {
         inputFound: true,
         expectedCount: photoCount,
+        currentInputFileCount: photoCount > 0 ? 1 : 0,
+        cumulativeSelectedCount: photoCount,
+        cumulativeAcceptedCount: photoCount,
+        completedImageCount: photoCount,
+        pendingImageCount: 0,
         selectedCount: photoCount,
         acceptedCount: photoCount,
         verified: true,
@@ -116,12 +137,25 @@ function buildValidAutomobileDraftPayload({
   }
 }
 
+function bindDraftPhotoEvidence(payload, jobId, commandUid, documentId) {
+  return {
+    ...payload,
+    draftValidation: {
+      ...payload.draftValidation,
+      photoEvidence: {
+        ...payload.draftValidation.photoEvidence,
+        executionBinding: { jobId, commandUid, documentId },
+      },
+    },
+  }
+}
+
 function evalUnitDraft(payload, ctx = {}) {
   const health = sanitizeSelectorHealth(payload.selectorHealth, payload.notFoundFields || [])
   return evaluateDraftValidationReport(payload, health, payload.draftValidation, {
     expectedPhotoCount: payload.imageCount,
     vehicleType: 'Carro/picape',
-    expectedSelectorVersion: '2026.12.5',
+    expectedSelectorVersion: '2026.12.6',
     previousSelectorVersion: '2026.12.1',
     workerSelectorConfigVersion:
       payload.workerSelectorConfigVersion ?? payload.selectorConfigVersion,
@@ -135,14 +169,14 @@ function evalUnitDraft(payload, ctx = {}) {
 // PURE HARDENING UNIT CHECKS (Contract, Fields, Photos, Location, Evidence, URLs)
 // =========================================================================
 assert.equal(AUTOMOBILE_REQUIRED_FIELDS.length, 15)
-assert.equal(compareSelectorVersions('2026.12.5', '2026.12.1'), 1)
-assert.equal(compareSelectorVersions('2026.12.1', '2026.12.5'), -1)
-assert.equal(compareSelectorVersions('2026.12.5', '2026.12.5'), 0)
+assert.equal(compareSelectorVersions('2026.12.6', '2026.12.1'), 1)
+assert.equal(compareSelectorVersions('2026.12.1', '2026.12.6'), -1)
+assert.equal(compareSelectorVersions('2026.12.6', '2026.12.6'), 0)
 assert.equal(compareSelectorVersions('unknown', '2026.12.1'), null)
-assert.equal(isNewerSelectorVersion('2026.12.5', '2026.12.1'), true)
+assert.equal(isNewerSelectorVersion('2026.12.6', '2026.12.1'), true)
 assert.equal(isNewerSelectorVersion('2026.12.1', '2026.12.1'), false)
 assert.equal(isNewerSelectorVersion('', '2026.12.1'), false)
-assert.equal(getCompiledSelectorConfigVersion(), '2026.12.5')
+assert.equal(getCompiledSelectorConfigVersion(), '2026.12.6')
 assert.equal(isPublicationResultUrl('https://www.facebook.com/marketplace/item/123456789'), true)
 assert.equal(isPublicationResultUrl('https://www.facebook.com/marketplace/you/selling'), true)
 assert.equal(isPublicationResultUrl('https://www.facebook.com/marketplace/create/vehicle'), false)
@@ -468,7 +502,7 @@ assert.equal(evalUnitDraft(buildValidAutomobileDraftPayload({ photoCount: 8 })).
   assert.equal(
     evalUnitDraft(
       buildValidAutomobileDraftPayload({
-        selectorConfigVersion: '2026.12.5',
+        selectorConfigVersion: '2026.12.6',
         overrides: { workerSelectorConfigVersion: '2026.12.1' },
       }),
     ).passed,
@@ -477,7 +511,7 @@ assert.equal(evalUnitDraft(buildValidAutomobileDraftPayload({ photoCount: 8 })).
   assert.equal(
     evalUnitDraft(
       buildValidAutomobileDraftPayload({
-        selectorConfigVersion: '2026.12.5',
+        selectorConfigVersion: '2026.12.6',
         overrides: {
           selectorHealth: {
             configVersion: '2026.12.1',
@@ -536,6 +570,24 @@ try {
   db.prepare(
     'UPDATE organization_settings SET autopilot_enabled=0,auto_publish=0,auto_advance=1,execution_interval_minutes=0,daily_limit=20,stuck_timeout_minutes=15 WHERE organization_id=?',
   ).run(owner.org)
+  db.prepare(
+    'INSERT INTO marketplace_groups (organization_id,name,url,group_key,active,priority) VALUES (?,?,?,?,1,?)',
+  ).run(
+    owner.org,
+    'AutoFlow Validação 1',
+    'https://www.facebook.com/groups/autoflow-validation-1',
+    'autoflow-validation-1',
+    1,
+  )
+  db.prepare(
+    'INSERT INTO marketplace_groups (organization_id,name,url,group_key,active,priority) VALUES (?,?,?,?,1,?)',
+  ).run(
+    owner.org,
+    'AutoFlow Validação 2',
+    'https://www.facebook.com/groups/autoflow-validation-2',
+    'autoflow-validation-2',
+    2,
+  )
 
   let seedCounter = 1
   async function createReadyVehicle(model, { totalPhotos = 1, selectedPhotos = totalPhotos } = {}) {
@@ -667,7 +719,7 @@ try {
     instanceId,
     tabId,
     documentId,
-    { selectorConfigVersion = '2026.12.5', client = api } = {},
+    { selectorConfigVersion = '2026.12.6', client = api } = {},
   ) {
     await client(`/extension/commands/${cmd.commandUid}/ack`, {
       method: 'POST',
@@ -737,7 +789,7 @@ try {
   assert.equal(danielAssessment?.safeForSelectorRecovery, true)
   assert.equal(danielAssessment?.failedSelectorVersion, '2026.12.1')
 
-  // 1a. Compiled repo has 2026.12.5, but Daniel's executor still reports 2026.12.1 -> MUST stay blocked!
+  // 1a. Compiled repo has 2026.12.6, but Daniel's executor still reports 2026.12.1 -> MUST stay blocked!
   const danielOldPoll = await poll(danielAcc.id, 'executor_daniel_001', policy.revision, {
     selectorConfigVersion: '2026.12.1',
   })
@@ -750,19 +802,19 @@ try {
     (p) => p.accountId === danielAcc.id,
   )
   assert.equal(danielOutdatedProfile.executor.loadedSelectorVersion, '2026.12.1')
-  assert.equal(danielOutdatedProfile.executor.compiledSelectorVersion, '2026.12.5')
+  assert.equal(danielOutdatedProfile.executor.compiledSelectorVersion, '2026.12.6')
   assert.equal(danielOutdatedProfile.executor.selectorVersionOutdated, true)
   assert.equal(danielOutdatedProfile.executor.recovery.state, 'outdated_extension')
   assert.equal(danielOutdatedProfile.executor.exactBlockCode, 'blocked_extension_outdated')
   const outdatedCard = summarizeProfileCard(danielOutdatedProfile, reportWhileOutdated)
   assert.equal(outdatedCard.selectorOutdated, true)
   assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.1/)
-  assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.5/)
+  assert.match(outdatedCard.loadedVersionLabel, /2026\.12\.6/)
   assert.match(outdatedCard.evidenceSummaryLabel || '', /Falha pré-publicação/)
 
-  // 1b. Daniel reloads extension -> executor effectively reports 2026.12.5 -> dispatches draft_validation!
+  // 1b. Daniel reloads extension -> executor effectively reports 2026.12.6 -> dispatches draft_validation!
   const danielNewPoll = await poll(danielAcc.id, 'executor_daniel_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(danielNewPoll.decision, 'selector_recovery_dispatched')
   assert(danielNewPoll.command)
@@ -773,7 +825,7 @@ try {
 
   // Concurrent poll from another instance cannot duplicate the validation command!
   const danielConcurrent = await poll(danielAcc.id, 'executor_daniel_other', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(danielConcurrent.command, null)
   assert.equal(danielConcurrent.decision, 'blocked_other_instance')
@@ -788,7 +840,7 @@ try {
   assert.equal(danielStarted.automation.validationOnly, true)
   assert.equal(danielStarted.automation.autoPublish, false)
   assert.equal(danielStarted.automation.autoAdvance, true)
-  assert.equal(danielStarted.automation.fillGroups, false)
+  assert.equal(danielStarted.automation.fillGroups, true)
 
   await expectStatus(
     api(`/extension/jobs/${danielJobId}/publish-check`, {
@@ -849,7 +901,12 @@ try {
       commandUid: danielNewPoll.command.commandUid,
       instanceId: 'executor_daniel_001',
       policyRevision: policy.revision,
-      ...buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.5' }),
+      ...bindDraftPhotoEvidence(
+        buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.6' }),
+        danielJobId,
+        danielNewPoll.command.commandUid,
+        'doc_daniel_val_01',
+      ),
     }),
   })
   assert.equal(danielValResult.ok, true)
@@ -859,7 +916,7 @@ try {
 
   // Verify Daniel's Job #7 is now automatically dispatched in normal Full autonomy mode!
   const danielResumePoll = await poll(danielAcc.id, 'executor_daniel_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(danielResumePoll.decision, 'dispatched')
   assert.equal(danielResumePoll.command.jobId, danielJobId)
@@ -870,7 +927,7 @@ try {
     "UPDATE central_execution_commands SET delivery_state='completed' WHERE command_uid=?",
   ).run(danielResumePoll.command.commandUid)
   console.log(
-    '✓ Scenario 1 (Daniel): outdated 2026.12.1 blocked -> 2026.12.5 draft validation -> automatic Full recovery',
+    '✓ Scenario 1 (Daniel): outdated 2026.12.1 blocked -> 2026.12.6 draft validation -> automatic Full recovery',
   )
 
   // =========================================================================
@@ -914,7 +971,7 @@ try {
   assert.equal(paiOldPoll.command, null)
 
   const paiNewPoll = await poll(paiAcc.id, 'executor_pai_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(paiNewPoll.decision, 'selector_recovery_dispatched')
   assert.equal(paiNewPoll.command.jobId, paiJobId)
@@ -937,7 +994,12 @@ try {
       commandUid: paiNewPoll.command.commandUid,
       instanceId: 'executor_pai_001',
       policyRevision: policy.revision,
-      ...buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.5' }),
+      ...bindDraftPhotoEvidence(
+        buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.6' }),
+        paiJobId,
+        paiNewPoll.command.commandUid,
+        'doc_pai_val_01',
+      ),
     }),
   })
   assert.equal(paiValResult.draftValidation.passed, true)
@@ -948,7 +1010,7 @@ try {
     .get(paiAcc.id)
   assert.equal(paiAccountRow.paused, 0)
   const paiResumePoll = await poll(paiAcc.id, 'executor_pai_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(paiResumePoll.decision, 'dispatched')
   assert.equal(paiResumePoll.command.jobId, paiJobId)
@@ -983,7 +1045,7 @@ try {
   ).run(owner.org, maeAcc.id, maeJobId)
 
   const maePoll = await poll(maeAcc.id, 'executor_mae_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(maePoll.decision, 'selector_recovery_dispatched')
   assert.equal(maePoll.command.jobId, maeJobId)
@@ -1006,7 +1068,12 @@ try {
       commandUid: maePoll.command.commandUid,
       instanceId: 'executor_mae_001',
       policyRevision: policy.revision,
-      ...buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.5' }),
+      ...bindDraftPhotoEvidence(
+        buildValidAutomobileDraftPayload({ photoCount: 1, selectorConfigVersion: '2026.12.6' }),
+        maeJobId,
+        maePoll.command.commandUid,
+        'doc_mae_val_01',
+      ),
     }),
   })
   assert.equal(maeVal.draftValidation.passed, true)
@@ -1030,7 +1097,7 @@ try {
     body: JSON.stringify({ paused: true, reason: 'Pausa administrativa de rotina.' }),
   })
   const manualPausePoll = await poll(manualPauseAcc.id, 'executor_manual_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(manualPausePoll.decision, 'blocked_pause')
   assert.equal(manualPausePoll.command, null)
@@ -1077,7 +1144,7 @@ try {
   assert.equal(uncertainAssessment?.safeForSelectorRecovery, false)
 
   const fencePoll = await poll(fenceAcc.id, 'executor_fence_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(fencePoll.decision, 'blocked_unresolved_work')
   assert.equal(fencePoll.command, null)
@@ -1114,7 +1181,7 @@ try {
   const vStall = await createReadyVehicle('Onix Travado 6h50')
   const stallJobId = enqueueJob(vStall, stallAcc.id, 1)
   const stallPoll = await poll(stallAcc.id, 'executor_stall_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(stallPoll.decision, 'dispatched')
   const stallStarted = await startBoundCommand(
@@ -1206,7 +1273,7 @@ try {
   const stallUncertainId = enqueueJob(vStallUncertain, stallAcc.id, 1)
   db.prepare("UPDATE publication_jobs SET status='canceled' WHERE id=?").run(stallJobId)
   const stallPoll2 = await poll(stallAcc.id, 'executor_stall_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   await startBoundCommand(stallPoll2.command, 'executor_stall_001', 105, 'doc_stall_02')
   db.prepare(
@@ -1250,9 +1317,9 @@ try {
     failJobId,
   )
 
-  // Attempt 1 on 2026.12.5 fails location validation -> job remains awaiting_confirmation, backoff starts!
+  // Attempt 1 on 2026.12.6 fails location validation -> job remains awaiting_confirmation, backoff starts!
   const failPoll1 = await poll(failAcc.id, 'executor_fail_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(failPoll1.decision, 'selector_recovery_dispatched')
   const failStart1 = await startBoundCommand(
@@ -1272,7 +1339,7 @@ try {
       instanceId: 'executor_fail_001',
       policyRevision: policy.revision,
       extensionVersion: '0.14.0',
-      selectorConfigVersion: '2026.12.5',
+      selectorConfigVersion: '2026.12.6',
       filledCount: 14,
       totalCount: 15,
       imageCount: 1,
@@ -1300,7 +1367,7 @@ try {
 
   // Immediate re-poll must respect backoff (no infinite loop!).
   const failBackoffPoll = await poll(failAcc.id, 'executor_fail_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(failBackoffPoll.command, null)
   assert.equal(failBackoffPoll.decision, 'blocked_unresolved_work')
@@ -1310,7 +1377,7 @@ try {
     `UPDATE selector_recovery_validations SET completed_at=datetime('now','-10 minutes') WHERE social_account_id=?`,
   ).run(failAcc.id)
   const failPoll2 = await poll(failAcc.id, 'executor_fail_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(failPoll2.decision, 'selector_recovery_dispatched')
   await startBoundCommand(failPoll2.command, 'executor_fail_001', 107, 'doc_fail_02')
@@ -1324,17 +1391,17 @@ try {
     'awaiting_confirmation',
   )
 
-  // Now attempts == MAX_VALIDATION_ATTEMPTS_PER_VERSION (2) on 2026.12.5 -> stopped until 2026.12.6!
+  // Now attempts == MAX_VALIDATION_ATTEMPTS_PER_VERSION (2) on 2026.12.6 -> stopped until 2026.12.7!
   assert.equal(MAX_VALIDATION_ATTEMPTS_PER_VERSION, 2)
   const failExhaustedPoll = await poll(failAcc.id, 'executor_fail_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(failExhaustedPoll.command, null)
   assert.equal(failExhaustedPoll.decision, 'blocked_unresolved_work')
 
-  // Loading an even newer selector version (2026.12.6) grants a fresh validation budget!
+  // Loading an even newer selector version (2026.12.7) grants a fresh validation budget!
   const failNextVersionPoll = await poll(failAcc.id, 'executor_fail_001', policy.revision, {
-    selectorConfigVersion: '2026.12.6',
+    selectorConfigVersion: '2026.12.7',
   })
   assert.equal(failNextVersionPoll.decision, 'selector_recovery_dispatched')
   assert.equal(failNextVersionPoll.command.commandPurpose, 'draft_validation')
@@ -1356,7 +1423,7 @@ try {
      VALUES (?,?,'filling_started',?)`,
   ).run(owner.org, limitDoneId, JSON.stringify({ accountId: maeAcc.id }))
   const maeCapacityPoll = await poll(maeAcc.id, 'executor_mae_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(maeCapacityPoll.command, null)
   assert.equal(maeCapacityPoll.decision, 'blocked_capacity')
@@ -1366,7 +1433,7 @@ try {
     owner.org,
   )
   const maeIntervalPoll = await poll(maeAcc.id, 'executor_mae_001', policy.revision, {
-    selectorConfigVersion: '2026.12.5',
+    selectorConfigVersion: '2026.12.6',
   })
   assert.equal(maeIntervalPoll.command, null)
   assert.equal(maeIntervalPoll.decision, 'blocked_interval')
@@ -1374,7 +1441,7 @@ try {
   // Final observability verification on /api/operations/autonomy.
   const finalReport = await api('/operations/autonomy')
   const danielFinal = finalReport.profiles.find((p) => p.accountId === danielAcc.id)
-  assert.equal(danielFinal.executor.loadedSelectorVersion, '2026.12.5')
+  assert.equal(danielFinal.executor.loadedSelectorVersion, '2026.12.6')
   assert.equal(danielFinal.executor.selectorVersionOutdated, false)
   assert.equal(danielFinal.executor.recovery.lastValidation.status, 'passed')
   assert.equal(danielFinal.executor.recovery.lastValidation.fieldsConfirmed, 15)

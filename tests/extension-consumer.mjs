@@ -14,6 +14,7 @@ async function runConsumer(queue, network = {}, settings = {}) {
     token: 'extension-token',
     instanceId: settings.instanceId ?? 'worker-1',
     ...(settings.centralManagedSeen ? { centralManagedSeen: true } : {}),
+    ...(settings.pendingJob ? { pendingJob: settings.pendingJob } : {}),
     ...(settings.pendingCommandStart ? { pendingCommandStart: settings.pendingCommandStart } : {}),
     ...(settings.pendingResults ? { pendingResults: settings.pendingResults } : {}),
     ...(settings.localPauseReason ? { localPauseReason: settings.localPauseReason } : {}),
@@ -26,6 +27,7 @@ async function runConsumer(queue, network = {}, settings = {}) {
   }
   const requests = []
   const createdTabs = []
+  const removedTabs = []
   const chrome = {
     runtime: {
       lastError: undefined,
@@ -105,7 +107,9 @@ async function runConsumer(queue, network = {}, settings = {}) {
         )
       },
       onUpdated: { addListener: () => {}, removeListener: () => {} },
-      remove: async () => {},
+      remove: async (id) => {
+        removedTabs.push(id)
+      },
     },
     storage: {
       local: {
@@ -344,7 +348,7 @@ async function runConsumer(queue, network = {}, settings = {}) {
       resolve,
     ),
   )
-  return { requests, createdTabs, listeners, stored }
+  return { requests, createdTabs, removedTabs, listeners, stored }
 }
 
 {
@@ -628,6 +632,94 @@ console.log('✓ Reconnection revalidates authorization, profile and manual paus
 console.log('✓ Consumer recovery reports current decisions and preserves specific HTTP errors.')
 
 console.log('✓ Queue consumer ignores non-retryable errors and uncertain publications.')
+
+{
+  const pending = await runConsumer(
+    { jobs: [] },
+    {},
+    {
+      autoRun: true,
+      centralManagedSeen: true,
+      pendingResults: { '77:lease-77': { payload: {} } },
+      pendingJob: {
+        jobId: 77,
+        leaseToken: 'lease-77',
+        commandUid: 'command-daniel-77',
+        executionStage: 'audience_loading',
+        leaseExpiresAt: new Date(Date.now() + 90_000).toISOString(),
+      },
+    },
+  )
+  const decision = pending.stored.consumerDiagnostics.at(-1)
+  assert.equal(decision.code, 'execution_pending')
+  assert.equal(decision.commandUid, 'command-daniel-77')
+  assert.equal(decision.executionStage, 'audience_loading')
+  assert.equal(decision.pendingResultCount, 1)
+  assert.equal(decision.transitionPending, 1)
+  assert.equal(decision.leaseState, 'active')
+  console.log('✓ execution_pending correlaciona comando, lease, etapa e resultado pendente.')
+}
+
+{
+  const result = await runConsumer({ jobs: [] }, {})
+  result.stored.pendingJob = {
+    jobId: 78,
+    leaseToken: 'lease-78',
+    commandUid: 'command-validation-78',
+    commandPurpose: 'draft_validation',
+    tabId: 78,
+    document: '/marketplace/create/vehicle',
+    documentId: 'document-validation-78',
+  }
+  const sender = {
+    tab: { id: 78 },
+    frameId: 0,
+    url: 'https://www.facebook.com/marketplace/create/vehicle',
+    documentId: 'document-validation-78',
+  }
+  const send = (message) =>
+    new Promise((resolve) => result.listeners.message(message, sender, resolve))
+  const incomplete = await send({
+    type: 'AUTOFLOW_FILL_RESULT',
+    jobId: 78,
+    document: '/marketplace/create/vehicle',
+    documentId: 'document-validation-78',
+    report: {
+      published: false,
+      publishAttempted: false,
+      draftValidation: {
+        validationCompleted: true,
+        tabCloseReason: '',
+        audienceStage: { state: 'audience_loading', transitionPending: true },
+      },
+    },
+  })
+  assert.equal(incomplete.ok, true)
+  assert.deepEqual(result.removedTabs, [])
+  assert(result.stored.lastValidationTabClosure === undefined)
+  const complete = await send({
+    type: 'AUTOFLOW_FILL_RESULT',
+    jobId: 78,
+    document: '/marketplace/create/vehicle',
+    documentId: 'document-validation-78',
+    report: {
+      published: false,
+      publishAttempted: false,
+      draftValidation: {
+        validationCompleted: true,
+        tabCloseReason: 'audience_ready_groups_validated',
+        audienceStage: { state: 'audience_ready', transitionPending: false },
+      },
+    },
+  })
+  assert.equal(complete.ok, true)
+  assert.deepEqual(result.removedTabs, [78])
+  assert.equal(result.stored.lastValidationTabClosure.reason, 'audience_ready_groups_validated')
+  assert.equal(result.stored.lastValidationTabClosure.resultReceived, true)
+  console.log(
+    '✓ Fechamento de validação registra motivo e nunca ocorre durante transição pendente.',
+  )
+}
 
 {
   const result = await runConsumer(

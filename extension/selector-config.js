@@ -308,7 +308,7 @@
   ])
 
   globalThis.AUTOFLOW_SELECTOR_CONFIG = Object.freeze({
-    version: '2026.12.5',
+    version: '2026.12.6',
     fallbackLocale: 'pt-BR',
     supportedLocales: ['pt-BR', 'en-US', 'es-ES'],
     aliases: {
