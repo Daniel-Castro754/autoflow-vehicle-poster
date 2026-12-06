@@ -50,6 +50,9 @@ import {
   releaseCampaignReservationsForJobInTx,
   reserveCampaignGroupsForJobInTx,
 } from './campaign-distribution.ts'
+import { sanitizeBuildIdentity } from './build-identity.ts'
+import { classifyUnresolvedJobBlocking, markJobIsolatedExhaustedInTx } from './job-lifecycle.ts'
+import { recordOperationalSignal } from './operational-incidents.ts'
 
 export const CENTRAL_PROTOCOL_VERSION = 3
 export const COMMAND_TTL_MS = 120_000
@@ -866,7 +869,7 @@ export function expireStaleExecutionCommandsInTx(
             cmd.organizationId,
             cmd.accountId,
             cmd.commandUid,
-            'command_expired',
+            'pre_start_command_expired',
           )
         }
         recordOrchestratorDecision(db, {
@@ -1117,8 +1120,19 @@ export function pollExecutionCommand(
     : null
   const hasPendingWork = body.hasPendingWork === true
   const hasUnresolvedResults = body.hasUnresolvedResults === true
+  const loadedBuild = sanitizeBuildIdentity(body)
   const loadedExtensionVersion = sanitizeVersionToken(body.extensionVersion)
   const loadedSelectorVersion = sanitizeVersionToken(body.selectorConfigVersion)
+  const hasCommandBuildCols = (() => {
+    try {
+      const cols = db.prepare('PRAGMA table_info(central_execution_commands)').all() as Array<{
+        name: string
+      }>
+      return cols.some((c) => c.name === 'build_fingerprint')
+    } catch {
+      return false
+    }
+  })()
 
   const currentPolicy = autonomyProfilePolicy(db, auth.organizationId, accountId)
   if (receivedRevision !== null && receivedRevision > currentPolicy.revision) {
@@ -1186,6 +1200,15 @@ export function pollExecutionCommand(
       facebookReason,
       ...(loadedExtensionVersion ? { extensionVersion: loadedExtensionVersion } : {}),
       ...(loadedSelectorVersion ? { selectorConfigVersion: loadedSelectorVersion } : {}),
+      ...(loadedBuild.executionEngineVersion
+        ? { executionEngineVersion: loadedBuild.executionEngineVersion }
+        : {}),
+      ...(loadedBuild.evidenceContractVersion
+        ? { evidenceContractVersion: loadedBuild.evidenceContractVersion }
+        : {}),
+      ...(loadedBuild.buildCommit ? { buildCommit: loadedBuild.buildCommit } : {}),
+      ...(loadedBuild.buildFingerprint ? { buildFingerprint: loadedBuild.buildFingerprint } : {}),
+      ...(loadedBuild.componentHashes ? { componentHashes: loadedBuild.componentHashes } : {}),
     },
   )
   if (recorded && body.autonomyApplication !== undefined) {
@@ -1355,36 +1378,71 @@ export function pollExecutionCommand(
       previousSelectorVersion: string
       loadedSelectorVersion: string
       reason: string
+      allowRelevantBuildUpgrade?: boolean
+      budgetKey?: string
+      failureDomain?: string
+      loadedBuildFingerprint?: string
     }) => {
       const activeMode: ActiveAutonomyMode = account.mode === 'full' ? 'full' : 'supervised'
       const commandUid = randomUUID().replace(/-/g, '')
       const reservationToken = randomBytes(24).toString('hex')
       const expiresAt = new Date(now + COMMAND_TTL_MS).toISOString()
-      const inserted = db
-        .prepare(
-          `INSERT INTO central_execution_commands
-            (command_uid,organization_id,social_account_id,publication_job_id,
-             authorized_instance_id,authorized_session_id,authorized_user_id,
-             policy_revision,autonomy_mode,auto_publish,command_purpose,selector_config_version,
-             trigger_source,reservation_token,delivery_state,ack_state,delivery_attempts,
-             expires_at,delivered_at,decision_reason)
-           VALUES (?,?,?,?,?,?,?,?,?,0,'draft_validation',?,'orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
-        )
-        .run(
-          commandUid,
-          auth.organizationId,
-          accountId,
-          recovery.jobId,
-          instanceId,
-          auth.sessionId!,
-          auth.userId,
-          policy.revision,
-          activeMode,
-          recovery.loadedSelectorVersion,
-          reservationToken,
-          expiresAt,
-          `selector_recovery_${recovery.trigger}`,
-        )
+      const inserted = hasCommandBuildCols
+        ? db
+            .prepare(
+              `INSERT INTO central_execution_commands
+                (command_uid,organization_id,social_account_id,publication_job_id,
+                 authorized_instance_id,authorized_session_id,authorized_user_id,
+                 policy_revision,autonomy_mode,auto_publish,command_purpose,selector_config_version,
+                 execution_engine_version,evidence_contract_version,build_commit,build_fingerprint,
+                 trigger_source,reservation_token,delivery_state,ack_state,delivery_attempts,
+                 expires_at,delivered_at,decision_reason)
+               VALUES (?,?,?,?,?,?,?,?,?,0,'draft_validation',?,?,?,?,?,'orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
+            )
+            .run(
+              commandUid,
+              auth.organizationId,
+              accountId,
+              recovery.jobId,
+              instanceId,
+              auth.sessionId!,
+              auth.userId,
+              policy.revision,
+              activeMode,
+              recovery.loadedSelectorVersion,
+              loadedBuild.executionEngineVersion || '',
+              loadedBuild.evidenceContractVersion || '',
+              loadedBuild.buildCommit || '',
+              loadedBuild.buildFingerprint || '',
+              reservationToken,
+              expiresAt,
+              `selector_recovery_${recovery.trigger}`,
+            )
+        : db
+            .prepare(
+              `INSERT INTO central_execution_commands
+                (command_uid,organization_id,social_account_id,publication_job_id,
+                 authorized_instance_id,authorized_session_id,authorized_user_id,
+                 policy_revision,autonomy_mode,auto_publish,command_purpose,selector_config_version,
+                 trigger_source,reservation_token,delivery_state,ack_state,delivery_attempts,
+                 expires_at,delivered_at,decision_reason)
+               VALUES (?,?,?,?,?,?,?,?,?,0,'draft_validation',?,'orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
+            )
+            .run(
+              commandUid,
+              auth.organizationId,
+              accountId,
+              recovery.jobId,
+              instanceId,
+              auth.sessionId!,
+              auth.userId,
+              policy.revision,
+              activeMode,
+              recovery.loadedSelectorVersion,
+              reservationToken,
+              expiresAt,
+              `selector_recovery_${recovery.trigger}`,
+            )
       const createdRow = db
         .prepare(`SELECT ${commandSelectColumns} FROM central_execution_commands WHERE id=?`)
         .get(Number(inserted.lastInsertRowid)) as CommandRow
@@ -1396,6 +1454,12 @@ export function pollExecutionCommand(
         previousSelectorVersion: recovery.previousSelectorVersion,
         loadedSelectorVersion: recovery.loadedSelectorVersion,
         extensionVersion: loadedExtensionVersion,
+        executionEngineVersion: loadedBuild.executionEngineVersion || '',
+        evidenceContractVersion: loadedBuild.evidenceContractVersion || '',
+        buildFingerprint: recovery.loadedBuildFingerprint || loadedBuild.buildFingerprint || '',
+        budgetKey: recovery.budgetKey || '',
+        failureDomain: recovery.failureDomain || '',
+        allowRelevantBuildUpgrade: Boolean(recovery.allowRelevantBuildUpgrade),
       })
       recordOrchestratorDecision(db, {
         organizationId: auth.organizationId,
@@ -1497,6 +1561,7 @@ export function pollExecutionCommand(
               quarantinedJobIds,
               publicationDuplicateRisk: deps.publicationDuplicateRisk,
               now,
+              loadedBuild,
             },
           )
           if (recovery.eligible) {
@@ -1836,18 +1901,49 @@ export function pollExecutionCommand(
       )
     }
 
-    // Check unresolved work on the profile.
-    const unresolved = db
+    // Check unresolved work on the profile. Distinguish:
+    // - Active filling / uncertain publication / open conflict / account restriction -> block ENTIRE profile.
+    // - Proven pre-publish recoverable job -> dispatch controlled draft validation when a relevant build fix is loaded.
+    // - Definitively exhausted pre-publish job (e.g. 3/3 retries or validation_exhausted, zero publish evidence) ->
+    //   isolate that specific job/vehicle without blocking other independent eligible vehicles on the profile.
+    const unresolvedRows = db
       .prepare(
-        `SELECT id,status FROM publication_jobs
-         WHERE organization_id=? AND social_account_id=?
-           AND (status IN ('filling','awaiting_confirmation') OR (lease_expires_at IS NOT NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP))
-         LIMIT 1`,
+        `SELECT j.id, j.vehicle_id vehicleId, j.status, j.retry_count retryCount,
+           COALESCE(j.max_retries, s.max_retries, 3) maxRetries,
+           COALESCE(j.recovery_state, '') recoveryState,
+           CASE WHEN j.lease_expires_at IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP THEN 1 ELSE 0 END hasActiveLease
+         FROM publication_jobs j
+         LEFT JOIN organization_settings s ON s.organization_id=j.organization_id
+         WHERE j.organization_id=? AND j.social_account_id=?
+           AND (j.status IN ('filling','awaiting_confirmation') OR (j.lease_expires_at IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP))
+         ORDER BY CASE j.status WHEN 'filling' THEN 0 ELSE 1 END, j.id ASC`,
       )
-      .get(auth.organizationId, accountId) as { id: number; status: string } | undefined
-    if (unresolved) {
-      if (unresolved.status === 'awaiting_confirmation' && facebookReady !== false) {
-        const recovery = evaluateSelectorRecoveryCandidate(
+      .all(auth.organizationId, accountId) as Array<{
+      id: number
+      vehicleId: number
+      status: string
+      retryCount: number
+      maxRetries: number
+      recoveryState: string
+      hasActiveLease: number
+    }>
+    const isolatedVehicleIds = new Set<number>()
+    if (unresolvedRows.length > 0) {
+      const activeOrLeased = unresolvedRows.find(
+        (row) => row.status === 'filling' || row.hasActiveLease === 1,
+      )
+      if (activeOrLeased) {
+        return finishNoCommand(
+          'blocked_unresolved_work',
+          `Trabalho #${activeOrLeased.id} (${activeOrLeased.status}) impede novo despacho neste perfil.`,
+          account.mode,
+          { blockingJobId: activeOrLeased.id, blockingStatus: activeOrLeased.status },
+        )
+      }
+
+      let recoveryResult: ReturnType<typeof evaluateSelectorRecoveryCandidate> | null = null
+      if (facebookReady !== false) {
+        recoveryResult = evaluateSelectorRecoveryCandidate(
           db,
           auth.organizationId,
           {
@@ -1863,37 +1959,99 @@ export function pollExecutionCommand(
             quarantinedJobIds,
             publicationDuplicateRisk: deps.publicationDuplicateRisk,
             now,
+            loadedBuild,
           },
         )
-        if (recovery.eligible) {
-          return issueDraftValidationCommand(recovery)
+        if (recoveryResult.eligible) {
+          return issueDraftValidationCommand(recoveryResult)
         }
+      }
+
+      const decisions = unresolvedRows.map((row) =>
+        classifyUnresolvedJobBlocking(
+          db,
+          auth.organizationId,
+          {
+            id: row.id,
+            vehicleId: row.vehicleId,
+            status: row.status,
+            retryCount: row.retryCount,
+            maxRetries: row.maxRetries,
+            recoveryState: row.recoveryState,
+            hasActiveLease: row.hasActiveLease === 1,
+          },
+          {
+            selectorRecoveryEligible: false,
+            validationExhaustedOnCurrentBuild: recoveryResult?.state === 'validation_exhausted',
+          },
+        ),
+      )
+
+      const blockingDecision = decisions.find((item) => item.blocksOtherVehicles)
+      if (blockingDecision) {
+        const useRecoveryReason =
+          recoveryResult &&
+          (recoveryResult.state === 'outdated_extension' ||
+            recoveryResult.state === 'validation_backoff' ||
+            recoveryResult.state === 'validation_exhausted' ||
+            recoveryResult.state === 'fenced_uncertain')
         return finishNoCommand(
           'blocked_unresolved_work',
-          recovery.state === 'outdated_extension' ||
-            recovery.state === 'validation_backoff' ||
-            recovery.state === 'validation_exhausted' ||
-            recovery.state === 'fenced_uncertain'
-            ? recovery.reason
-            : `Trabalho #${unresolved.id} (${unresolved.status}) impede novo despacho neste perfil.`,
+          useRecoveryReason
+            ? recoveryResult!.reason
+            : `Trabalho #${blockingDecision.jobId} (${blockingDecision.status}) impede novo despacho neste perfil.`,
           account.mode,
           {
-            blockingJobId: unresolved.id,
-            blockingStatus: unresolved.status,
-            recoveryState: recovery.state,
-            classification: recovery.classification,
-            previousSelectorVersion: recovery.previousSelectorVersion,
-            loadedSelectorVersion: recovery.loadedSelectorVersion,
-            nextEligibleAt: recovery.nextEligibleAt,
+            blockingJobId: blockingDecision.jobId,
+            blockingStatus: blockingDecision.status,
+            blockingKind: blockingDecision.blocking,
+            recoveryState: recoveryResult?.state ?? null,
+            classification:
+              recoveryResult?.classification ?? blockingDecision.assessment?.classification ?? null,
+            previousSelectorVersion: recoveryResult?.previousSelectorVersion ?? null,
+            loadedSelectorVersion: recoveryResult?.loadedSelectorVersion ?? null,
+            nextEligibleAt: recoveryResult?.nextEligibleAt ?? null,
           },
         )
       }
-      return finishNoCommand(
-        'blocked_unresolved_work',
-        `Trabalho #${unresolved.id} (${unresolved.status}) impede novo despacho neste perfil.`,
-        account.mode,
-        { blockingJobId: unresolved.id, blockingStatus: unresolved.status },
-      )
+
+      // Every unresolved awaiting_confirmation job on this profile is a definitively exhausted
+      // pre-publish failure (zero publish evidence, zero conflict, zero account restriction).
+      // Mark them isolated_exhausted so their specific vehicles stay fenced while other
+      // independent pending vehicles on the profile can continue operating autonomously.
+      for (const item of decisions) {
+        isolatedVehicleIds.add(item.vehicleId)
+        const marked = markJobIsolatedExhaustedInTx(
+          db,
+          auth.organizationId,
+          item.jobId,
+          item.reason,
+          (orgId, jId, evtType, createdBy, details) => {
+            recordJobEventInline(db, orgId, jId, evtType, createdBy ?? null, details ?? {})
+            recordOperationalSignal(db, orgId, jId, evtType, {
+              ...(details ?? {}),
+              buildFingerprint: loadedBuild.buildFingerprint || '',
+            })
+          },
+        )
+        if (marked) {
+          recordOrchestratorDecision(db, {
+            organizationId: auth.organizationId,
+            accountId,
+            jobId: item.jobId,
+            decision: 'isolated_exhausted_job',
+            reason: item.reason,
+            policyRevision: policy.revision,
+            autonomyMode: account.mode,
+            details: {
+              isolatedJobId: item.jobId,
+              vehicleId: item.vehicleId,
+              retryCount: item.retryCount,
+              maxRetries: item.maxRetries,
+            },
+          })
+        }
+      }
     }
 
     if (capacity.blockedByDailyLimit) {
@@ -1945,6 +2103,10 @@ export function pollExecutionCommand(
     let selected: (typeof candidates)[number] | null = null
     let lastSkipReason = ''
     for (const candidate of candidates) {
+      if (isolatedVehicleIds.has(candidate.vehicleId)) {
+        lastSkipReason = `Veículo do trabalho #${candidate.id} possui falha pré-publicação isolada aguardando revisão ou correção de build.`
+        continue
+      }
       if (candidate.vehicleStatus === 'Vendido' || candidate.soldAt !== null) {
         lastSkipReason = `Veículo do trabalho #${candidate.id} está marcado como vendido.`
         continue
@@ -2010,31 +2172,63 @@ export function pollExecutionCommand(
     const reservationToken = randomBytes(24).toString('hex')
     const expiresAt = new Date(now + COMMAND_TTL_MS).toISOString()
 
-    const inserted = db
-      .prepare(
-        `INSERT INTO central_execution_commands
-          (command_uid,organization_id,social_account_id,publication_job_id,
-           authorized_instance_id,authorized_session_id,authorized_user_id,
-           policy_revision,autonomy_mode,auto_publish,trigger_source,
-           reservation_token,delivery_state,ack_state,delivery_attempts,
-           expires_at,delivered_at,decision_reason)
-         VALUES (?,?,?,?,?,?,?,?,?,?,'orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
-      )
-      .run(
-        commandUid,
-        auth.organizationId,
-        accountId,
-        selected.id,
-        instanceId,
-        auth.sessionId,
-        auth.userId,
-        policy.revision,
-        activeMode,
-        Number(autoPublish),
-        reservationToken,
-        expiresAt,
-        `orchestrator_selected_priority_${selected.queuePriority}`,
-      )
+    const inserted = hasCommandBuildCols
+      ? db
+          .prepare(
+            `INSERT INTO central_execution_commands
+              (command_uid,organization_id,social_account_id,publication_job_id,
+               authorized_instance_id,authorized_session_id,authorized_user_id,
+               policy_revision,autonomy_mode,auto_publish,selector_config_version,
+               execution_engine_version,evidence_contract_version,build_commit,build_fingerprint,
+               trigger_source,reservation_token,delivery_state,ack_state,delivery_attempts,
+               expires_at,delivered_at,decision_reason)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
+          )
+          .run(
+            commandUid,
+            auth.organizationId,
+            accountId,
+            selected.id,
+            instanceId,
+            auth.sessionId,
+            auth.userId,
+            policy.revision,
+            activeMode,
+            Number(autoPublish),
+            loadedSelectorVersion,
+            loadedBuild.executionEngineVersion || '',
+            loadedBuild.evidenceContractVersion || '',
+            loadedBuild.buildCommit || '',
+            loadedBuild.buildFingerprint || '',
+            reservationToken,
+            expiresAt,
+            `orchestrator_selected_priority_${selected.queuePriority}`,
+          )
+      : db
+          .prepare(
+            `INSERT INTO central_execution_commands
+              (command_uid,organization_id,social_account_id,publication_job_id,
+               authorized_instance_id,authorized_session_id,authorized_user_id,
+               policy_revision,autonomy_mode,auto_publish,trigger_source,
+               reservation_token,delivery_state,ack_state,delivery_attempts,
+               expires_at,delivered_at,decision_reason)
+             VALUES (?,?,?,?,?,?,?,?,?,?,'orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
+          )
+          .run(
+            commandUid,
+            auth.organizationId,
+            accountId,
+            selected.id,
+            instanceId,
+            auth.sessionId,
+            auth.userId,
+            policy.revision,
+            activeMode,
+            Number(autoPublish),
+            reservationToken,
+            expiresAt,
+            `orchestrator_selected_priority_${selected.queuePriority}`,
+          )
 
     const createdRow = db
       .prepare(`SELECT ${commandSelectColumns} FROM central_execution_commands WHERE id=?`)
@@ -3783,4 +3977,47 @@ export function listCentralOrchestratorHistory(db: DatabaseSync, org: number, li
 export function isCommandExpired(expiresAt: string, now = Date.now()): boolean {
   const ts = parseSqliteTimestamp(expiresAt)
   return ts === null || ts <= now
+}
+
+export function recordPresenceSupervisionDecision(
+  db: DatabaseSync,
+  input: {
+    organizationId: number
+    accountId: number
+    policyRevision: number | null
+    autonomyMode: string
+    localPause: string
+    serverPaused: boolean
+    pauseReason?: string | null
+    now?: number
+  },
+) {
+  const now = input.now ?? Date.now()
+  if (!input.serverPaused && (!input.localPause || input.localPause === 'none')) return
+  const decision = input.serverPaused ? 'blocked_pause' : 'blocked_local_pause'
+  const reason = input.serverPaused
+    ? input.pauseReason || 'Automação deste perfil pausada no servidor.'
+    : `Executor com pausa local ativa (${input.localPause}).`
+  try {
+    const latest = latestDecisionForAccount(db, input.organizationId, input.accountId)
+    if (latest && latest.decision === decision && latest.reason === reason) {
+      const ts = parseSqliteTimestamp(latest.createdAt)
+      if (ts !== null && now - ts < 15 * 60_000) return
+    }
+    recordOrchestratorDecision(db, {
+      organizationId: input.organizationId,
+      accountId: input.accountId,
+      decision,
+      reason,
+      policyRevision: input.policyRevision,
+      autonomyMode: input.autonomyMode,
+      details: {
+        source: 'presence_supervision',
+        localPause: input.localPause,
+        serverPaused: input.serverPaused,
+      },
+    })
+  } catch {
+    // Supervision decision is advisory observability only.
+  }
 }

@@ -1118,6 +1118,38 @@ const migrations: Migration[] = [
     CREATE INDEX IF NOT EXISTS idx_selector_recovery_val_command
       ON selector_recovery_validations(command_uid);`,
   },
+  {
+    version: 45,
+    columns: [
+      ['central_executor_presence', 'execution_engine_version', "TEXT NOT NULL DEFAULT ''"],
+      ['central_executor_presence', 'evidence_contract_version', "TEXT NOT NULL DEFAULT ''"],
+      ['central_executor_presence', 'build_commit', "TEXT NOT NULL DEFAULT ''"],
+      ['central_executor_presence', 'build_fingerprint', "TEXT NOT NULL DEFAULT ''"],
+      ['central_executor_presence', 'component_hashes_json', "TEXT NOT NULL DEFAULT '{}'"],
+      ['central_execution_commands', 'execution_engine_version', "TEXT NOT NULL DEFAULT ''"],
+      ['central_execution_commands', 'evidence_contract_version', "TEXT NOT NULL DEFAULT ''"],
+      ['central_execution_commands', 'build_commit', "TEXT NOT NULL DEFAULT ''"],
+      ['central_execution_commands', 'build_fingerprint', "TEXT NOT NULL DEFAULT ''"],
+      ['selector_recovery_validations', 'execution_engine_version', "TEXT NOT NULL DEFAULT ''"],
+      ['selector_recovery_validations', 'evidence_contract_version', "TEXT NOT NULL DEFAULT ''"],
+      ['selector_recovery_validations', 'build_fingerprint', "TEXT NOT NULL DEFAULT ''"],
+      ['selector_recovery_validations', 'budget_key', "TEXT NOT NULL DEFAULT ''"],
+      ['selector_recovery_validations', 'failure_domain', "TEXT NOT NULL DEFAULT ''"],
+      ['publication_jobs', 'execution_engine_version', "TEXT NOT NULL DEFAULT ''"],
+      ['publication_jobs', 'evidence_contract_version', "TEXT NOT NULL DEFAULT ''"],
+      ['publication_jobs', 'build_fingerprint', "TEXT NOT NULL DEFAULT ''"],
+      ['operational_incidents', 'category', "TEXT NOT NULL DEFAULT ''"],
+      ['operational_incidents', 'component', "TEXT NOT NULL DEFAULT ''"],
+      ['operational_incidents', 'build_fingerprint', "TEXT NOT NULL DEFAULT ''"],
+      ['operational_incidents', 'recoverable', 'INTEGER NOT NULL DEFAULT 1'],
+      ['operational_incidents', 'correlation_key', "TEXT NOT NULL DEFAULT ''"],
+      ['operational_incidents', 'resolution_reason', "TEXT NOT NULL DEFAULT ''"],
+    ],
+    sql: `CREATE INDEX IF NOT EXISTS idx_selector_recovery_val_budget
+      ON selector_recovery_validations(organization_id, social_account_id, budget_key, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_operational_incidents_correlation
+      ON operational_incidents(organization_id, correlation_key);`,
+  },
 ]
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {

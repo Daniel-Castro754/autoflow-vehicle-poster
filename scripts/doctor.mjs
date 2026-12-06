@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 
 const port = Number(process.env.PORT || 3333)
@@ -6,8 +6,9 @@ const dataDir = resolve(process.env.DATA_DIR || './data')
 const secretOk = (process.env.AUTH_SECRET?.trim().length || 0) >= 32
 const isValidPort = Number.isInteger(port) && port > 0 && port < 65536
 const errors = []
+const warnings = []
 
-console.log('AutoFlow — diagnóstico local (nenhum segredo será exibido)')
+console.log('AutoFlow — diagnóstico local consolidado (somente leitura, sem segredos)')
 if (!existsSync(resolve('.env'))) {
   errors.push('Arquivo .env não encontrado. Crie com: Copy-Item .env.example .env')
 } else console.log('✓ Arquivo .env encontrado.')
@@ -25,6 +26,25 @@ if (!existsSync(join(dataDir, 'autoflow.db'))) {
     errors.push('Banco inicial inexistente e administrador inicial não configurado corretamente.')
   else console.log('✓ Dados do administrador inicial presentes (banco ainda não criado).')
 } else console.log('✓ Banco SQLite encontrado.')
+
+const distBuildManifest = resolve('dist/extension/build-manifest.json')
+if (!existsSync(distBuildManifest)) {
+  warnings.push(
+    'Pacote dist/extension não compilado ou desatualizado. Execute: npm.cmd run build:extension',
+  )
+} else {
+  try {
+    const manifest = JSON.parse(readFileSync(distBuildManifest, 'utf8'))
+    console.log(
+      `✓ Extensão compilada: v${manifest.extensionVersion || '?'} | seletores=${manifest.selectorConfigVersion || '?'} | motor=${manifest.executionEngineVersion || '?'} | contrato=${manifest.evidenceContractVersion || '?'} | fingerprint=${manifest.buildFingerprint || '?'}`,
+    )
+  } catch {
+    warnings.push(
+      'dist/extension/build-manifest.json ilegível. Execute: npm.cmd run build:extension',
+    )
+  }
+}
+
 if (isValidPort) {
   try {
     const base = `http://127.0.0.1:${port}`
@@ -56,15 +76,16 @@ if (isValidPort) {
     }
   } catch {
     errors.push(
-      `API local sem resposta na porta ${port}. Inicie npm run dev e confira erros no terminal [API].`,
+      `API local sem resposta na porta ${port}. Inicie npm.cmd run dev e confira erros no terminal [API].`,
     )
   }
 }
+for (const warn of warnings) console.warn('⚠ ' + warn)
 for (const err of errors) console.error('✗ ' + err)
 if (errors.length) {
-  console.log('Corrija os itens acima, salve .env e reinicie npm run dev.')
+  console.log('Corrija os itens acima, salve .env e reinicie o servidor.')
   process.exitCode = 1
 } else
   console.log(
-    'Diagnóstico local concluído. Se o login falhar, confira usuário/senha e o console [API].',
+    'Diagnóstico local concluído. Para diagnóstico operacional completo por perfil (somente leitura), consulte GET /api/operations/diagnostics autenticado como admin.',
   )

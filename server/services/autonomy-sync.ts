@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { sanitizeVersionToken } from './selector-health.ts'
+import { sanitizeBuildIdentity, type ExtensionComponentHashes } from './build-identity.ts'
 
 // Advisory negotiation and persisted executor presence telemetry. Never treat
 // presence or receipt alone as authorization to dispatch or publish; every
@@ -41,6 +42,11 @@ type PresenceMeta = {
   lastError?: string
   extensionVersion?: string
   selectorConfigVersion?: string
+  executionEngineVersion?: string
+  evidenceContractVersion?: string
+  buildCommit?: string
+  buildFingerprint?: string
+  componentHashes?: Partial<ExtensionComponentHashes> | null
 }
 export type LiveExecutorPresence = {
   instanceId: string
@@ -56,6 +62,11 @@ export type LiveExecutorPresence = {
   lastError: string
   extensionVersion: string
   selectorConfigVersion: string
+  executionEngineVersion: string
+  evidenceContractVersion: string
+  buildCommit: string
+  buildFingerprint: string
+  componentHashes: ExtensionComponentHashes
   lastValidationStatus: string
   lastValidationAt: string | null
   lastValidationSelectorVersion: string
@@ -68,7 +79,48 @@ const applicationTtl = 90000
 const observations = new WeakMap<DatabaseSync, Map<string, Observation>>()
 const presenceTableCache = new WeakMap<DatabaseSync, boolean>()
 const presenceVersionColumnsCache = new WeakMap<DatabaseSync, boolean>()
+const presenceBuildColumnsCache = new WeakMap<DatabaseSync, boolean>()
 const ttl = 300000
+
+function hasPresenceBuildColumns(db: DatabaseSync): boolean {
+  const cached = presenceBuildColumnsCache.get(db)
+  if (cached !== undefined) return cached
+  if (!hasPresenceTable(db)) return false
+  try {
+    const cols = db.prepare('PRAGMA table_info(central_executor_presence)').all() as Array<{
+      name: string
+    }>
+    const ok =
+      cols.some((c) => c.name === 'execution_engine_version') &&
+      cols.some((c) => c.name === 'evidence_contract_version') &&
+      cols.some((c) => c.name === 'build_fingerprint')
+    if (ok) presenceBuildColumnsCache.set(db, true)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+function parseComponentHashesJson(raw: string | undefined | null): ExtensionComponentHashes {
+  if (!raw) {
+    return { selectorsHash: '', engineHash: '', backgroundHash: '', manifestHash: '', uiHash: '' }
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const clean = sanitizeBuildIdentity({ componentHashes: parsed })
+    return (
+      clean.componentHashes || {
+        selectorsHash: '',
+        engineHash: '',
+        backgroundHash: '',
+        manifestHash: '',
+        uiHash: '',
+      }
+    )
+  } catch {
+    return { selectorsHash: '', engineHash: '', backgroundHash: '', manifestHash: '', uiHash: '' }
+  }
+}
 
 function hasPresenceTable(db: DatabaseSync): boolean {
   const cached = presenceTableCache.get(db)
@@ -167,7 +219,69 @@ export function recordStagedObservation(
       const lastError = String(meta?.lastError || '').slice(0, 200)
       const extVersion = sanitizeVersionToken(meta?.extensionVersion)
       const selectorVersion = sanitizeVersionToken(meta?.selectorConfigVersion)
-      if (hasPresenceVersionColumns(db)) {
+      const buildClean = sanitizeBuildIdentity(meta)
+      const engineVersion = buildClean.executionEngineVersion || ''
+      const contractVersion = buildClean.evidenceContractVersion || ''
+      const buildCommit = buildClean.buildCommit || ''
+      const buildFingerprint = buildClean.buildFingerprint || ''
+      const hasComponentHashes = Boolean(
+        buildClean.componentHashes &&
+        Object.values(buildClean.componentHashes).some((v) => Boolean(v)),
+      )
+      const componentHashesJson = hasComponentHashes
+        ? JSON.stringify(buildClean.componentHashes)
+        : ''
+      if (hasPresenceBuildColumns(db)) {
+        db.prepare(
+          `INSERT INTO central_executor_presence
+            (organization_id,account_id,instance_id,session_id,user_id,protocol,received_revision,
+             applied_revision,applied_running,local_pause,facebook_ready,facebook_reason,last_error,
+             extension_version,selector_config_version,execution_engine_version,evidence_contract_version,
+             build_commit,build_fingerprint,component_hashes_json,observed_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+           ON CONFLICT(organization_id,account_id) DO UPDATE SET
+            instance_id=excluded.instance_id,
+            session_id=CASE WHEN excluded.session_id!='' THEN excluded.session_id ELSE central_executor_presence.session_id END,
+            user_id=COALESCE(excluded.user_id,central_executor_presence.user_id),
+            protocol=excluded.protocol,
+            received_revision=excluded.received_revision,
+            applied_revision=NULL,
+            applied_running=NULL,
+            local_pause=excluded.local_pause,
+            facebook_ready=CASE WHEN excluded.facebook_ready IS NOT NULL THEN excluded.facebook_ready ELSE central_executor_presence.facebook_ready END,
+            facebook_reason=CASE WHEN excluded.facebook_ready IS NOT NULL THEN excluded.facebook_reason ELSE central_executor_presence.facebook_reason END,
+            last_error=CASE WHEN excluded.last_error!='' THEN excluded.last_error ELSE central_executor_presence.last_error END,
+            extension_version=CASE WHEN excluded.extension_version!='' THEN excluded.extension_version ELSE central_executor_presence.extension_version END,
+            selector_config_version=CASE WHEN excluded.selector_config_version!='' THEN excluded.selector_config_version ELSE central_executor_presence.selector_config_version END,
+            execution_engine_version=CASE WHEN excluded.execution_engine_version!='' THEN excluded.execution_engine_version ELSE central_executor_presence.execution_engine_version END,
+            evidence_contract_version=CASE WHEN excluded.evidence_contract_version!='' THEN excluded.evidence_contract_version ELSE central_executor_presence.evidence_contract_version END,
+            build_commit=CASE WHEN excluded.build_commit!='' THEN excluded.build_commit ELSE central_executor_presence.build_commit END,
+            build_fingerprint=CASE WHEN excluded.build_fingerprint!='' THEN excluded.build_fingerprint ELSE central_executor_presence.build_fingerprint END,
+            component_hashes_json=CASE WHEN excluded.component_hashes_json!='' AND excluded.component_hashes_json!='{}' THEN excluded.component_hashes_json ELSE central_executor_presence.component_hashes_json END,
+            observed_at=excluded.observed_at,
+            updated_at=CURRENT_TIMESTAMP`,
+        ).run(
+          org,
+          account,
+          value.instanceId,
+          String(meta?.sessionId || '').slice(0, 120),
+          typeof meta?.userId === 'number' ? meta.userId : null,
+          value.protocol,
+          value.receivedRevision,
+          value.localPause,
+          fbReady,
+          fbReason,
+          lastError,
+          extVersion,
+          selectorVersion,
+          engineVersion,
+          contractVersion,
+          buildCommit,
+          buildFingerprint,
+          componentHashesJson || '{}',
+          now,
+        )
+      } else if (hasPresenceVersionColumns(db)) {
         db.prepare(
           `INSERT INTO central_executor_presence
             (organization_id,account_id,instance_id,session_id,user_id,protocol,received_revision,
@@ -258,6 +372,11 @@ export function updateExecutorFeedback(
     lastError?: string
     extensionVersion?: string
     selectorConfigVersion?: string
+    executionEngineVersion?: string
+    evidenceContractVersion?: string
+    buildCommit?: string
+    buildFingerprint?: string
+    componentHashes?: Partial<ExtensionComponentHashes> | null
   },
 ) {
   if (!hasPresenceTable(db)) return
@@ -286,6 +405,29 @@ export function updateExecutorFeedback(
       if (selectorVersion) {
         sets.push('selector_config_version=?')
         params.push(selectorVersion)
+      }
+    }
+    if (hasPresenceBuildColumns(db)) {
+      const clean = sanitizeBuildIdentity(feedback)
+      if (clean.executionEngineVersion) {
+        sets.push('execution_engine_version=?')
+        params.push(clean.executionEngineVersion)
+      }
+      if (clean.evidenceContractVersion) {
+        sets.push('evidence_contract_version=?')
+        params.push(clean.evidenceContractVersion)
+      }
+      if (clean.buildCommit) {
+        sets.push('build_commit=?')
+        params.push(clean.buildCommit)
+      }
+      if (clean.buildFingerprint) {
+        sets.push('build_fingerprint=?')
+        params.push(clean.buildFingerprint)
+      }
+      if (clean.componentHashes && Object.values(clean.componentHashes).some((v) => Boolean(v))) {
+        sets.push('component_hashes_json=?')
+        params.push(JSON.stringify(clean.componentHashes))
       }
     }
     if (sets.length === 1) return
@@ -334,72 +476,9 @@ export function readLiveExecutorPresence(
   account: number,
   now = Date.now(),
 ): LiveExecutorPresence | null {
-  if (!hasPresenceTable(db)) return null
-  try {
-    const withVersions = hasPresenceVersionColumns(db)
-    const row = db
-      .prepare(
-        withVersions
-          ? `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
-             received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
-             local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
-             last_error lastError,extension_version extensionVersion,selector_config_version selectorConfigVersion,
-             last_validation_status lastValidationStatus,last_validation_at lastValidationAt,
-             last_validation_selector_version lastValidationSelectorVersion,last_validation_summary lastValidationSummary,
-             observed_at observedAt
-             FROM central_executor_presence WHERE organization_id=? AND account_id=?`
-          : `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
-             received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
-             local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
-             last_error lastError,observed_at observedAt
-             FROM central_executor_presence WHERE organization_id=? AND account_id=?`,
-      )
-      .get(org, account) as
-      | {
-          instanceId: string
-          sessionId: string
-          userId: number | null
-          protocol: AutonomyProtocol
-          receivedRevision: number | null
-          appliedRevision: number | null
-          appliedRunning: number | null
-          localPause: PauseReason
-          facebookReady: number | null
-          facebookReason: string
-          lastError: string
-          extensionVersion?: string
-          selectorConfigVersion?: string
-          lastValidationStatus?: string
-          lastValidationAt?: string | null
-          lastValidationSelectorVersion?: string
-          lastValidationSummary?: string
-          observedAt: number
-        }
-      | undefined
-    if (!row || row.observedAt > now || now - row.observedAt > ttl) return null
-    return {
-      instanceId: row.instanceId,
-      sessionId: row.sessionId,
-      userId: row.userId,
-      protocol: row.protocol,
-      receivedRevision: row.receivedRevision,
-      appliedRevision: row.appliedRevision,
-      appliedRunning: row.appliedRunning === null ? null : Boolean(row.appliedRunning),
-      localPause: reasons.includes(row.localPause) ? row.localPause : 'legacy_unknown',
-      facebookReady: row.facebookReady === null ? null : Boolean(row.facebookReady),
-      facebookReason: row.facebookReason || '',
-      lastError: row.lastError || '',
-      extensionVersion: row.extensionVersion || '',
-      selectorConfigVersion: row.selectorConfigVersion || '',
-      lastValidationStatus: row.lastValidationStatus || '',
-      lastValidationAt: row.lastValidationAt || null,
-      lastValidationSelectorVersion: row.lastValidationSelectorVersion || '',
-      lastValidationSummary: row.lastValidationSummary || '',
-      observedAt: row.observedAt,
-    }
-  } catch {
-    return null
-  }
+  const row = readLastKnownExecutorPresence(db, org, account)
+  if (!row || row.observedAt > now || now - row.observedAt > ttl) return null
+  return row
 }
 
 export function readLastKnownExecutorPresence(
@@ -409,23 +488,35 @@ export function readLastKnownExecutorPresence(
 ): LiveExecutorPresence | null {
   if (!hasPresenceTable(db)) return null
   try {
+    const withBuild = hasPresenceBuildColumns(db)
     const withVersions = hasPresenceVersionColumns(db)
     const row = db
       .prepare(
-        withVersions
+        withBuild
           ? `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
              received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
              local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
              last_error lastError,extension_version extensionVersion,selector_config_version selectorConfigVersion,
+             execution_engine_version executionEngineVersion,evidence_contract_version evidenceContractVersion,
+             build_commit buildCommit,build_fingerprint buildFingerprint,component_hashes_json componentHashesJson,
              last_validation_status lastValidationStatus,last_validation_at lastValidationAt,
              last_validation_selector_version lastValidationSelectorVersion,last_validation_summary lastValidationSummary,
              observed_at observedAt
              FROM central_executor_presence WHERE organization_id=? AND account_id=?`
-          : `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
-             received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
-             local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
-             last_error lastError,observed_at observedAt
-             FROM central_executor_presence WHERE organization_id=? AND account_id=?`,
+          : withVersions
+            ? `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
+               received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
+               local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
+               last_error lastError,extension_version extensionVersion,selector_config_version selectorConfigVersion,
+               last_validation_status lastValidationStatus,last_validation_at lastValidationAt,
+               last_validation_selector_version lastValidationSelectorVersion,last_validation_summary lastValidationSummary,
+               observed_at observedAt
+               FROM central_executor_presence WHERE organization_id=? AND account_id=?`
+            : `SELECT instance_id instanceId,session_id sessionId,user_id userId,protocol,
+               received_revision receivedRevision,applied_revision appliedRevision,applied_running appliedRunning,
+               local_pause localPause,facebook_ready facebookReady,facebook_reason facebookReason,
+               last_error lastError,observed_at observedAt
+               FROM central_executor_presence WHERE organization_id=? AND account_id=?`,
       )
       .get(org, account) as
       | {
@@ -442,6 +533,11 @@ export function readLastKnownExecutorPresence(
           lastError: string
           extensionVersion?: string
           selectorConfigVersion?: string
+          executionEngineVersion?: string
+          evidenceContractVersion?: string
+          buildCommit?: string
+          buildFingerprint?: string
+          componentHashesJson?: string
           lastValidationStatus?: string
           lastValidationAt?: string | null
           lastValidationSelectorVersion?: string
@@ -464,6 +560,11 @@ export function readLastKnownExecutorPresence(
       lastError: row.lastError || '',
       extensionVersion: row.extensionVersion || '',
       selectorConfigVersion: row.selectorConfigVersion || '',
+      executionEngineVersion: row.executionEngineVersion || '',
+      evidenceContractVersion: row.evidenceContractVersion || '',
+      buildCommit: row.buildCommit || '',
+      buildFingerprint: row.buildFingerprint || '',
+      componentHashes: parseComponentHashesJson(row.componentHashesJson),
       lastValidationStatus: row.lastValidationStatus || '',
       lastValidationAt: row.lastValidationAt || null,
       lastValidationSelectorVersion: row.lastValidationSelectorVersion || '',
