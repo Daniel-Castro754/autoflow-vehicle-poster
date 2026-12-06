@@ -1,0 +1,58 @@
+# Extension Core — pesquisa e primeira etapa
+
+Base examinada: af95b6d, seletores 2026.12.6, Manifest V3. PR #259 mantido independente.
+
+## Decisão
+
+Começar por diagnóstico offline e testes de evidência. Não mudar comportamento operacional, permissões, publicações, filas, leases, fencing, recuperação ou o Design System. Nenhum pacote externo é incorporado nesta etapa.
+
+A extensão usa scripts clássicos locais e o build copia a pasta extension. O content script tem aproximadamente 6,5 mil linhas, e o service worker 2,6 mil. Playwright 1.65.1 já é dependência de desenvolvimento. Um bundler dedicado não está presente no build da extensão.
+
+## Referências auditadas
+
+| Projeto | Licença | Dependências e arquitetura relevantes | Uso e risco |
+| --- | --- | --- | --- |
+| [DOM Accessibility API](https://github.com/eps1lon/dom-accessibility-api) | MIT | Algoritmo AccName em JS/TS; testes WPT | Laboratório de acessibilidade; não prova valor selecionado ou autorização |
+| [DOM Testing Library](https://github.com/testing-library/dom-testing-library) | MIT | Consultas por papel/nome, utiliza API de acessibilidade | Testes; DOM simulado não reproduz toda a renderização |
+| [Playwright](https://github.com/microsoft/playwright) | Apache-2.0 | Runner e drivers de navegador | Já instalado; fixtures locais, não incluir no bundle MV3 |
+| [OpenPicker](https://github.com/usertour/openpicker) | MIT | Extensão, protocolo, SDK, Finder e WXT | Referência de inspeção manual; revisar permissões e mensagens |
+| [Finder](https://github.com/antonmedv/finder) | MIT | Gerador CSS | Diagnóstico; unicidade não prova estabilidade nem identidade |
+| [SelectorGadget](https://github.com/cantino/selectorgadget) | MIT | Inspetor CSS e bookmarklet | Referência histórica; não reutilizar código legado sem revisão |
+| [Puppeteer Replay](https://github.com/puppeteer/replay) | Apache-2.0 | Parser e reprodução de gravações | Testes de páginas locais; redundância possível com Playwright |
+| [Web Vitals](https://github.com/GoogleChrome/web-vitals) | Apache-2.0 | Métricas de experiência, PerformanceObserver | Referência de observabilidade; não mede isoladamente custo da extensão |
+| [Web Vitals Extension](https://github.com/GoogleChrome/web-vitals-extension) | Apache-2.0 | Extensão de métricas | Arquivada em 2025; não adotar como dependência |
+| [Playwright Injected](https://github.com/kolodny/playwright-injected) | Não confirmada | Empacotamento de código injetado | Não incorporar; risco de licença e APIs internas |
+| [WXT](https://github.com/wxt-dev/wxt) | MIT | Entrypoints, build e manifesto gerado | Referência arquitetural; migração não justificada nesta fase |
+
+Licenças verificadas nos metadados dos repositórios; não equivale a uma auditoria completa de dependências transitivas. MIT requer preservação do aviso de copyright e licença. Apache-2.0 exige licença, avisos aplicáveis, NOTICE quando existente e indicação de arquivos modificados. Nenhum código externo foi copiado.
+
+Compatibilidade efetiva Chromium/Brave, tamanho do bundle, CPU e memória permanecem não medidos. O README do Web Vitals informa aproximadamente 3 KB comprimidos com Brotli para a biblioteca, não para um bundle do AutoFlow. A presença de suporte MV3 no WXT não valida uma migração. Código remoto executável não é permitido pelo MV3: https://developer.chrome.com/docs/extensions/develop/migrate/remote-hosted-code.
+
+## Arquitetura proposta
+
+- dom-inspector: inspeção manual e somente leitura, exportação sanitizada; sem credenciais ou conteúdo pessoal.
+- semantic-engine: laboratório de nomes acessíveis, papéis e estados em fixtures locais; separar identificação de autorização.
+- validation-engine: contratos conservadores, rejeição de provas ausentes, contraditórias ou obsoletas; preservar regras existentes.
+- performance-monitor: coleta experimental em ambiente local com relógio monotônico, contadores e limites de memória; sem telemetria remota.
+- execution-lifecycle: manter a máquina de estados central atual; auditar eventos de lease, fencing e reconciliação sem mudar despacho.
+- diagnostics: esquema versionado, vocabulário fechado e limites; nunca registrar tokens, HTML bruto, URLs pessoais ou fotos.
+- regression-fixtures: páginas locais e dados inventados, sem conexão com redes sociais.
+
+## Protocolo de benchmark
+
+Executar baseline e candidato em mesma máquina, navegador, versão, conjunto de fixtures e configuração. Registrar commit, versão do runtime, sistema operacional, hardware, modo de execução e aquecimento. Alternar ordem A/B e usar no mínimo 30 pares distintos por cenário. Oráculo de correção independente do algoritmo. Medir tempo monotônico, CPU quando disponível, consultas DOM, long tasks e variação de heap quando mensurável; valores ausentes são desconhecidos, não zero. Separar espera externa, processamento local, comunicação e reconciliação. Para memória, uma diferença de heap não equivale a pico nem prova vazamento. Long tasks não identificam automaticamente o responsável. Não comparar relógios de contextos diferentes sem alinhamento.
+
+Cenários locais propostos: nomes repetidos, ocultos, rótulo sem valor, desabilitados, DOM recriado, referências desconectadas, identidade contraditória, seleção perdida e transição incompleta. Incluir resultados corretos e incorretos deliberadamente para testar o oráculo. Nenhuma interação real com plataformas externas.
+
+Aceitação proposta: zero falso positivo e zero erro no candidato para promoção; nenhuma regressão por amostra. Avaliar mediana e p95 somente depois da correção. Repetir resultados instáveis. Uma melhoria temporal isolada não aprova a alteração. Bundle e permissões só podem mudar em PR posterior com justificativa e revisão. Não aumentar limites operacionais.
+
+## Entrega inicial
+
+O utilitário offline de resumo de benchmark valida os pares, agrega mediana e p95 por métrica e rejeita promoção de candidatos com resultados incorretos. Os testes usam entradas sintéticas, não medições reais. Não altera a extensão nem executa ações em páginas. O benchmark comparativo de implementações, fixtures Chromium/Brave, auditoria de dependências e instrumentação experimental ainda são próximos estágios.
+
+Comandos:
+
+- npm run test:extension-benchmark-summary
+- node scripts/extension-benchmark-summary.mjs arquivo-de-medicoes.json
+
+Formato: objeto com arrays baseline e candidate. Cada linha tem scenario, sampleId, result (correct, false_positive, false_negative ou error), durationMs obrigatório, e cpuMs, heapDeltaBytes, domQueries, longTasks opcionais. Use valores numéricos finitos, métricas não disponíveis omitidas, IDs sintéticos. O resultado de segurança é apenas uma verificação sobre o oráculo fornecido, não prova autorização ou homologação.
