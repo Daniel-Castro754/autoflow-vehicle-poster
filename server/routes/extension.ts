@@ -2582,61 +2582,101 @@ export async function handleExtensionRoute(
         requiresIntervention: failure.disposition === 'intervention',
       })
     }
-    const incomingNotFoundFields = Array.isArray(b.notFoundFields)
-      ? b.notFoundFields.map(String).slice(0, 20)
+    const nestedReport =
+      b.report && typeof b.report === 'object' && !Array.isArray(b.report)
+        ? (b.report as Record<string, unknown>)
+        : {}
+    const reportInput = Object.keys(nestedReport).length ? { ...nestedReport, ...b } : b
+    const reportArray = (key: string, fallback: unknown[] = []) =>
+      Array.isArray(reportInput[key])
+        ? reportInput[key]
+        : Array.isArray(previousReport[key])
+          ? previousReport[key]
+          : fallback
+    const incomingNotFoundFields = Array.isArray(reportInput.notFoundFields)
+      ? reportInput.notFoundFields.map(String).slice(0, 20)
       : []
-    const selectorHealth = sanitizeSelectorHealth(b.selectorHealth, incomingNotFoundFields)
+    const selectorHealth = sanitizeSelectorHealth(
+      reportInput.selectorHealth,
+      incomingNotFoundFields,
+    )
+    const incomingGroupOutcomes = reportArray('groupOutcomes')
+    const incomingSelectedGroups = reportArray('selectedGroups')
+    const incomingMissingGroups = reportArray('missingGroups')
+    const incomingFlowIssues = reportArray('flowIssues')
+    const groupsExpected = Math.max(
+      0,
+      Math.min(
+        20,
+        Math.trunc(Number(reportInput.groupsExpected ?? previousReport.groupsExpected) || 0),
+      ),
+    )
+    const groupsConfirmed = Math.max(
+      0,
+      Math.min(
+        20,
+        Math.trunc(Number(reportInput.groupsConfirmed ?? previousReport.groupsConfirmed) || 0),
+      ),
+    )
     const report = {
       ...(soldInterrupted ? { saleInterrupted: true } : {}),
-      filledCount: Math.max(0, Number(b.filledCount) || 0),
-      totalCount: Math.max(0, Number(b.totalCount) || 0),
-      imageCount: Math.max(0, Number(b.imageCount) || 0),
-      missing: Array.isArray(b.missing) ? b.missing.map(String).slice(0, 30) : [],
-      fields: Array.isArray(b.fields) ? b.fields.slice(0, 30) : [],
-      advanced: Boolean(b.advanced),
-      selectedGroups: Array.isArray(b.selectedGroups)
-        ? b.selectedGroups.map(String).slice(0, 20)
+      filledCount: Math.max(0, Number(reportInput.filledCount) || 0),
+      totalCount: Math.max(0, Number(reportInput.totalCount) || 0),
+      imageCount: Math.max(0, Number(reportInput.imageCount) || 0),
+      missing: Array.isArray(reportInput.missing)
+        ? reportInput.missing.map(String).slice(0, 30)
         : [],
-      groupOutcomes: Array.isArray(b.groupOutcomes)
-        ? b.groupOutcomes.slice(0, 20).map((item) => {
-            const value = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
-            return {
-              expected: String(value.expected || '').slice(0, 240),
-              expectedGroupId: String(value.expectedGroupId || '').slice(0, 140),
-              observedGroupId: String(value.observedGroupId || '').slice(0, 140),
-              status: String(value.status || '').slice(0, 30),
-              identityMatched: value.identityMatched === true,
-              availability: String(value.availability || '').slice(0, 30),
-              observedName: String(value.observedName || '').slice(0, 240),
-              durationMs:
-                typeof value.durationMs === 'number' && Number.isSafeInteger(value.durationMs)
-                  ? Math.max(0, Math.min(600000, value.durationMs))
-                  : null,
-              scrollOperations:
-                typeof value.scrollOperations === 'number' &&
-                Number.isSafeInteger(value.scrollOperations)
-                  ? Math.max(0, Math.min(90, value.scrollOperations))
-                  : null,
-            }
-          })
-        : [],
-      missingGroups: Array.isArray(b.missingGroups) ? b.missingGroups.map(String).slice(0, 20) : [],
-      flowIssues: Array.isArray(b.flowIssues)
-        ? b.flowIssues.map((value) => String(value).slice(0, 240)).slice(0, 10)
-        : [],
-      published: Boolean(b.published),
-      publishAttempted: Boolean(b.publishAttempted) || publicationMayExist(job),
-      layoutDriftSuspected: Boolean(b.layoutDriftSuspected),
+      fields: Array.isArray(reportInput.fields) ? reportInput.fields.slice(0, 30) : [],
+      advanced: Boolean(reportInput.advanced),
+      selectedGroups: incomingSelectedGroups.map(String).slice(0, 20),
+      groupOutcomes: incomingGroupOutcomes.slice(0, 20).map((item) => {
+        const value = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
+        return {
+          expected: String(value.expected || '').slice(0, 240),
+          expectedGroupId: String(value.expectedGroupId || '').slice(0, 140),
+          observedGroupId: String(value.observedGroupId || '').slice(0, 140),
+          status: String(value.status || '').slice(0, 30),
+          identityMatched: value.identityMatched === true,
+          availability: String(value.availability || '').slice(0, 30),
+          observedName: String(value.observedName || '').slice(0, 240),
+          durationMs:
+            typeof value.durationMs === 'number' && Number.isSafeInteger(value.durationMs)
+              ? Math.max(0, Math.min(600000, value.durationMs))
+              : null,
+          scrollOperations:
+            typeof value.scrollOperations === 'number' &&
+            Number.isSafeInteger(value.scrollOperations)
+              ? Math.max(0, Math.min(90, value.scrollOperations))
+              : null,
+        }
+      }),
+      missingGroups: incomingMissingGroups.map(String).slice(0, 20),
+      groupsExpected,
+      groupsConfirmed,
+      groupsUnavailable: (Array.isArray(reportInput.groupsUnavailable)
+        ? reportInput.groupsUnavailable
+        : incomingMissingGroups
+      )
+        .map(String)
+        .slice(0, 20),
+      flowIssues: incomingFlowIssues.map((value) => String(value).slice(0, 240)).slice(0, 10),
+      published: Boolean(reportInput.published),
+      publishAttempted: Boolean(reportInput.publishAttempted) || publicationMayExist(job),
+      layoutDriftSuspected: Boolean(reportInput.layoutDriftSuspected),
       notFoundFields: incomingNotFoundFields,
       selectorConfigVersion: String(
-        b.selectorConfigVersion || selectorHealth.configVersion || '',
+        reportInput.selectorConfigVersion || selectorHealth.configVersion || '',
       ).slice(0, 50),
-      pageLocale: String(b.pageLocale || selectorHealth.pageLocale || '').slice(0, 20),
+      pageLocale: String(reportInput.pageLocale || selectorHealth.pageLocale || '').slice(0, 20),
       selectorHealth,
       diagnostics,
-      fieldDiagnostics: sanitizeFieldDiagnostics(b.fieldDiagnostics),
-      fillQuality: sanitizeFillQuality(b.fillQuality),
-      fieldTimings: sanitizeFieldTimings(b.fieldTimings),
+      fieldDiagnostics: sanitizeFieldDiagnostics(reportInput.fieldDiagnostics),
+      fillQuality: sanitizeFillQuality(reportInput.fillQuality),
+      fieldTimings: sanitizeFieldTimings(reportInput.fieldTimings),
+      ...(incomingGroupOutcomes.length === 0 &&
+      (groupsExpected > 0 || incomingSelectedGroups.length > 0 || incomingMissingGroups.length > 0)
+        ? { groupOutcomesMissing: true }
+        : {}),
       accountAutomationPaused: false,
       ...(latePublished ? { lateConfirmation: true } : {}),
     }

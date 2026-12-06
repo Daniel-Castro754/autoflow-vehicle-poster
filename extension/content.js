@@ -5984,7 +5984,13 @@
           fields: currentResults.map((item) => ({ name: item[0], ok: Boolean(item[1]) })),
           advanced,
           selectedGroups,
-          missingGroups: [],
+          missingGroups,
+          groupsExpected: Array.isArray(automation.targetGroups)
+            ? Math.min(automation.targetGroups.length, MAX_MARKETPLACE_GROUPS)
+            : 0,
+          groupsConfirmed: selectedGroups.length,
+          groupsUnavailable: [...missingGroups],
+          groupOutcomes,
           flowIssues: [],
           publishAttempted: true,
           diagnostics: [...diagnostics],
@@ -6348,6 +6354,11 @@
         advanced,
         selectedGroups,
         missingGroups,
+        groupsExpected: Array.isArray(automation.targetGroups)
+          ? Math.min(automation.targetGroups.length, MAX_MARKETPLACE_GROUPS)
+          : 0,
+        groupsConfirmed: selectedGroups.length,
+        groupsUnavailable: [...missingGroups],
         groupOutcomes,
         // Never mask unexpected publication signals in draft_validation: preserve true observed
         // values so the server fences and reconciles instead of hiding real external side effects.

@@ -9,6 +9,7 @@ import { selectedPublicationPhotoIds } from './photo-curation.ts'
 import { openResultConflict } from './result-conflicts.ts'
 import {
   closeSelectorCircuitBreaker,
+  backfillLegacySelectorPauseMetadata,
   getCompiledSelectorConfigVersion,
   isNewerSelectorVersion,
   isSelectorCircuitBreakerPause,
@@ -481,6 +482,16 @@ export function evaluateSelectorRecoveryCandidate(
   const now = options.now ?? Date.now()
   const loadedSelectorVersion = sanitizeVersionToken(loadedSelectorVersionRaw)
   const hasValidLoadedVersion = parseSelectorVersion(loadedSelectorVersion) !== null
+
+  // Older pauses may predate the source/version columns. Record the source only when
+  // the legacy reason has selector-specific evidence. Leave the version empty when
+  // history cannot establish it, so recovery never invents a baseline.
+  if (account.paused !== 0 && isSelectorCircuitBreakerPause(account)) {
+    const legacyBaseline =
+      account.pauseSelectorVersion ||
+      latestSelectorFailureVersionForAccount(db, organizationId, account.id)
+    backfillLegacySelectorPauseMetadata(db, organizationId, account.id, legacyBaseline)
+  }
 
   const unresolvedJobs = db
     .prepare(

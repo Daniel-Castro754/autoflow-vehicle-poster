@@ -1,5 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { publicationMayExist, readPublicationReport } from './publication-evidence.ts'
+import {
+  groupSelectionReview,
+  publicationMayExist,
+  readPublicationReport,
+} from './publication-evidence.ts'
 import { canonicalMarketplaceListing } from './publication-ledger.ts'
 import { openResultConflict } from './result-conflicts.ts'
 import { parseSelectorVersion, sanitizeVersionToken } from './selector-health.ts'
@@ -710,8 +714,21 @@ export function classifyJobReconciliation(
   const notFoundFields = Array.isArray(report.notFoundFields)
     ? report.notFoundFields.map(String)
     : []
+  const missingGroups = Array.isArray(report.missingGroups) ? report.missingGroups.map(String) : []
+  const groupOutcomes = Array.isArray(report.groupOutcomes)
+    ? report.groupOutcomes.filter((item): item is Record<string, unknown> =>
+        Boolean(item && typeof item === 'object' && !Array.isArray(item)),
+      )
+    : []
+  const groupStatuses = groupOutcomes.map((item) => String(item.status || '')).filter(Boolean)
   const flowIssues = Array.isArray(report.flowIssues) ? report.flowIssues.map(String) : []
   if (flowIssues.some(hasRestrictionSignal)) platformRestrictionObserved = true
+  if (
+    groupStatuses.some((status) =>
+      ['limit_reached', 'permission_denied', 'restricted', 'unavailable'].includes(status),
+    )
+  )
+    platformRestrictionObserved = true
 
   const filledCount = Math.max(0, Number(report.filledCount) || 0)
   const totalCount = Math.max(0, Number(report.totalCount) || 0)
@@ -872,10 +889,44 @@ export function classifyJobReconciliation(
   const hasSelectorOrFieldFailure =
     notFoundFields.length > 0 ||
     missingFields.length > 0 ||
+    missingGroups.length > 0 ||
     flowIssues.length > 0 ||
     selectorFailureEventObserved ||
     report.layoutDriftSuspected === true ||
     (totalCount > 0 && filledCount < totalCount)
+
+  const groupReview = groupSelectionReview(report)
+  const explicitPrePublishGroupProof =
+    groupReview === 'recoverable' &&
+    hasStructuredReport &&
+    report.published === false &&
+    report.publishAttempted === false &&
+    !job.publishAttemptAt &&
+    !publishAttempted &&
+    !resultUrlObserved &&
+    !openConflict &&
+    !contradictoryEvidence &&
+    !mayExist
+
+  if (explicitPrePublishGroupProof) {
+    return {
+      jobId: job.id,
+      status: job.status,
+      classification: 'selector_or_form_failure',
+      publicationMayExist: false,
+      safeForSelectorRecovery: true,
+      failedSelectorVersion,
+      missingFields,
+      notFoundFields,
+      filledCount,
+      totalCount,
+      advanced,
+      published: false,
+      publishAttempted: false,
+      reason: `Seleção de grupos incompleta antes da publicação (${Number(report.groupsConfirmed) || 0}/${Number(report.groupsExpected) || groupOutcomes.length || '?'} grupos confirmados; pendentes: ${missingGroups.join(', ') || 'evidência de seleção incompleta'}).`,
+      evidence,
+    }
+  }
 
   if (
     (selectorFailureEventObserved ||
