@@ -10,19 +10,19 @@ A extensão usa scripts clássicos locais e o build copia a pasta extension. O c
 
 ## Referências auditadas
 
-| Projeto | Licença | Dependências e arquitetura relevantes | Uso e risco |
-| --- | --- | --- | --- |
-| [DOM Accessibility API](https://github.com/eps1lon/dom-accessibility-api) | MIT | Algoritmo AccName em JS/TS; testes WPT | Laboratório de acessibilidade; não prova valor selecionado ou autorização |
-| [DOM Testing Library](https://github.com/testing-library/dom-testing-library) | MIT | Consultas por papel/nome, utiliza API de acessibilidade | Testes; DOM simulado não reproduz toda a renderização |
-| [Playwright](https://github.com/microsoft/playwright) | Apache-2.0 | Runner e drivers de navegador | Já instalado; fixtures locais, não incluir no bundle MV3 |
-| [OpenPicker](https://github.com/usertour/openpicker) | MIT | Extensão, protocolo, SDK, Finder e WXT | Referência de inspeção manual; revisar permissões e mensagens |
-| [Finder](https://github.com/antonmedv/finder) | MIT | Gerador CSS | Diagnóstico; unicidade não prova estabilidade nem identidade |
-| [SelectorGadget](https://github.com/cantino/selectorgadget) | MIT | Inspetor CSS e bookmarklet | Referência histórica; não reutilizar código legado sem revisão |
-| [Puppeteer Replay](https://github.com/puppeteer/replay) | Apache-2.0 | Parser e reprodução de gravações | Testes de páginas locais; redundância possível com Playwright |
-| [Web Vitals](https://github.com/GoogleChrome/web-vitals) | Apache-2.0 | Métricas de experiência, PerformanceObserver | Referência de observabilidade; não mede isoladamente custo da extensão |
-| [Web Vitals Extension](https://github.com/GoogleChrome/web-vitals-extension) | Apache-2.0 | Extensão de métricas | Arquivada em 2025; não adotar como dependência |
-| [Playwright Injected](https://github.com/kolodny/playwright-injected) | Não confirmada | Empacotamento de código injetado | Não incorporar; risco de licença e APIs internas |
-| [WXT](https://github.com/wxt-dev/wxt) | MIT | Entrypoints, build e manifesto gerado | Referência arquitetural; migração não justificada nesta fase |
+| Projeto                                                                       | Licença        | Dependências e arquitetura relevantes                   | Uso e risco                                                               |
+| ----------------------------------------------------------------------------- | -------------- | ------------------------------------------------------- | ------------------------------------------------------------------------- |
+| [DOM Accessibility API](https://github.com/eps1lon/dom-accessibility-api)     | MIT            | Algoritmo AccName em JS/TS; testes WPT                  | Laboratório de acessibilidade; não prova valor selecionado ou autorização |
+| [DOM Testing Library](https://github.com/testing-library/dom-testing-library) | MIT            | Consultas por papel/nome, utiliza API de acessibilidade | Testes; DOM simulado não reproduz toda a renderização                     |
+| [Playwright](https://github.com/microsoft/playwright)                         | Apache-2.0     | Runner e drivers de navegador                           | Já instalado; fixtures locais, não incluir no bundle MV3                  |
+| [OpenPicker](https://github.com/usertour/openpicker)                          | MIT            | Extensão, protocolo, SDK, Finder e WXT                  | Referência de inspeção manual; revisar permissões e mensagens             |
+| [Finder](https://github.com/antonmedv/finder)                                 | MIT            | Gerador CSS                                             | Diagnóstico; unicidade não prova estabilidade nem identidade              |
+| [SelectorGadget](https://github.com/cantino/selectorgadget)                   | MIT            | Inspetor CSS e bookmarklet                              | Referência histórica; não reutilizar código legado sem revisão            |
+| [Puppeteer Replay](https://github.com/puppeteer/replay)                       | Apache-2.0     | Parser e reprodução de gravações                        | Testes de páginas locais; redundância possível com Playwright             |
+| [Web Vitals](https://github.com/GoogleChrome/web-vitals)                      | Apache-2.0     | Métricas de experiência, PerformanceObserver            | Referência de observabilidade; não mede isoladamente custo da extensão    |
+| [Web Vitals Extension](https://github.com/GoogleChrome/web-vitals-extension)  | Apache-2.0     | Extensão de métricas                                    | Arquivada em 2025; não adotar como dependência                            |
+| [Playwright Injected](https://github.com/kolodny/playwright-injected)         | Não confirmada | Empacotamento de código injetado                        | Não incorporar; risco de licença e APIs internas                          |
+| [WXT](https://github.com/wxt-dev/wxt)                                         | MIT            | Entrypoints, build e manifesto gerado                   | Referência arquitetural; migração não justificada nesta fase              |
 
 Licenças verificadas nos metadados dos repositórios; não equivale a uma auditoria completa de dependências transitivas. MIT requer preservação do aviso de copyright e licença. Apache-2.0 exige licença, avisos aplicáveis, NOTICE quando existente e indicação de arquivos modificados. Nenhum código externo foi copiado.
 
@@ -56,3 +56,18 @@ Comandos:
 - node scripts/extension-benchmark-summary.mjs arquivo-de-medicoes.json
 
 Formato: objeto com arrays baseline e candidate. Cada linha tem scenario, sampleId, result (correct, false_positive, false_negative ou error), durationMs obrigatório, e cpuMs, heapDeltaBytes, domQueries, longTasks opcionais. Use valores numéricos finitos, métricas não disponíveis omitidas, IDs sintéticos. O resultado de segurança é apenas uma verificação sobre o oráculo fornecido, não prova autorização ou homologação.
+
+## Laboratório local — segunda etapa
+
+O arquivo tests/visual/extension-core-lab.spec.ts acrescenta duas verificações ao E2E existente:
+
+- Nomes ambíguos, elementos ocultos, controles desabilitados, rótulo sem valor, identidade contraditória, referência desconectada, seleção perdida e etapa ocupada sem controles.
+- Coleta de 30 medições por cenário de 1, 20 e 100 elementos sintéticos (90 no total), com relógio monotônico, contagem de consultas, janela de observação de long tasks e variação de heap quando a API estiver disponível.
+
+A duração medida no processo de teste inclui comunicação do driver; não representa latência do servidor AutoFlow. A janela de long tasks pode incluir processamento alheio à consulta. As medições são anexadas ao resultado do teste em JSON. Não há comparação A/B com código operacional nesta etapa: este é um teste de instrumentação, não um benchmark de melhoria. As fixtures usam somente HTML inventado, sem navegação externa; a rede da página é bloqueada. Nenhuma função de seleção ou publicação do AutoFlow é chamada.
+
+Executar isoladamente:
+
+`npm run test:e2e -- extension-core-lab.spec.ts`
+
+O arquivo de medições contém valores nulos quando não disponíveis. Antes de utilizar o resumo comparativo, omitir essas métricas opcionais e gerar os pares baseline/candidate com oráculo independente. Não promover a instrumentação ao runtime da extensão sem uma revisão separada de privacidade, custo e segurança.

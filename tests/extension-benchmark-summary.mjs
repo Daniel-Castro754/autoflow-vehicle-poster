@@ -14,8 +14,10 @@ const candidate = baseline.map((row) => ({ ...row, durationMs: row.durationMs / 
 
 const comparison = compareBenchmarkSamples({ baseline, candidate })
 assert.equal(comparison.correctnessGatePassed, true)
-assert.deepEqual(comparison.scenarios[0].before.measurements.durationMs, { median: 15.5, p95: 29 })
-assert.deepEqual(comparison.scenarios[0].after.measurements.durationMs, { median: 7.75, p95: 14.5 })
+const before = comparison.scenarios[0].before.measurements
+const after = comparison.scenarios[0].after.measurements
+assert.deepEqual(before.durationMs, { median: 15.5, p95: 29 })
+assert.deepEqual(after.durationMs, { median: 7.75, p95: 14.5 })
 assert.equal(comparison.scenarios[0].after.measurements.cpuMs, null)
 
 for (const result of ['false_positive', 'false_negative', 'error']) {
@@ -29,14 +31,8 @@ assert.throws(() => compareBenchmarkSamples({ baseline, candidate: candidate.sli
 assert.throws(() =>
   compareBenchmarkSamples({ baseline, candidate: [...candidate.slice(1), candidate[1]] }),
 )
-assert.throws(() =>
-  compareBenchmarkSamples({
-    baseline,
-    candidate: candidate.map((row, index) =>
-      index === 0 ? { ...row, durationMs: -1 } : row,
-    ),
-  }),
-)
+const negative = candidate.map((row, index) => (index === 0 ? { ...row, durationMs: -1 } : row))
+assert.throws(() => compareBenchmarkSamples({ baseline, candidate: negative }))
 assert.throws(() =>
   compareBenchmarkSamples({ baseline: baseline.slice(1), candidate: candidate.slice(1) }),
 )

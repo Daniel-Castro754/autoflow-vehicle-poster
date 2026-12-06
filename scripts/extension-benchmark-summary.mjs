@@ -50,14 +50,11 @@ function describe(values) {
 function summarize(rows) {
   const counts = Object.fromEntries([...outcomes].map((result) => [result, 0]))
   for (const row of rows) counts[row.result]++
-  const measurements = Object.fromEntries(
-    metrics.map((key) => [
-      key,
-      rows.every((row) => Number.isFinite(row[key]))
-        ? describe(rows.map((row) => row[key]))
-        : null,
-    ]),
-  )
+  const measurements = {}
+  for (const key of metrics) {
+    const values = rows.map((row) => row[key])
+    measurements[key] = values.every(Number.isFinite) ? describe(values) : null
+  }
   return { samples: rows.length, counts, measurements }
 }
 
