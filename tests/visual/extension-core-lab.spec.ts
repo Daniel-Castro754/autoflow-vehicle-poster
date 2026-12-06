@@ -17,7 +17,7 @@ const fixture = `
 `
 
 test.describe('Extension Core: laboratório local de evidências', () => {
-  test('nomes, estados e evidências contraditórias não equivalem a autorização', async ({ page }) => {
+  test('nomes e estados não equivalem a autorização', async ({ page }) => {
     await page.route('**/*', (route) => route.abort())
     await page.setContent(fixture)
 
@@ -73,8 +73,8 @@ test.describe('Extension Core: laboratório local de evidências', () => {
             ? new PerformanceObserver((list) => entries.push(...list.getEntries()))
             : null
           observer?.observe({ entryTypes: ['longtask'] })
-          let observedCount = 0
-          let durationMs = 0
+          let observedCount: number
+          let durationMs: number
           try {
             const start = performance.now()
             observedCount = document.querySelectorAll('[data-sample]').length

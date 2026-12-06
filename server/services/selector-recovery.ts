@@ -1361,8 +1361,9 @@ export function evaluateDraftValidationReport(
           outcome.status !== 'confirmed' ||
           outcome.identityMatched !== true ||
           outcome.availability !== 'selected'
-        )
+        ) {
           return false
+        }
         const expected = canonicalGroupTarget(outcome.expected)
         if (!authorizedGroups.has(expected)) return false
         if (expected.startsWith('id:')) {

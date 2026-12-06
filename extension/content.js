@@ -4442,8 +4442,9 @@
         !target.groupId && observedName && observedName === target.normalizedName,
       )
       if (distinctIds.length > 1) {
-        if (idMatch || nameMatch || observedName === target.normalizedName)
+        if (idMatch || nameMatch || observedName === target.normalizedName) {
           sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
+        }
         continue
       }
       if (idMatch || nameMatch) matches.push({ checkbox, row, observedGroupId, observedName })
@@ -4453,8 +4454,9 @@
         observedName === target.normalizedName &&
         observedGroupId &&
         observedGroupId !== target.groupId
-      )
+      ) {
         sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
+      }
     }
     if (sameNameDifferentIdentity.length) {
       return { identityMismatch: true, candidates: sameNameDifferentIdentity }

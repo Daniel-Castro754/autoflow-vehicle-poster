@@ -16,16 +16,19 @@ function indexSamples(samples) {
       !row.sampleId.trim() ||
       !outcomes.has(row.result) ||
       !Number.isFinite(row.durationMs)
-    )
+    ) {
       throw new TypeError('Invalid benchmark sample')
+    }
 
     for (const key of metrics) {
       const value = row[key]
       if (value === undefined && key !== 'durationMs') continue
-      if (!Number.isFinite(value) || (key !== 'heapDeltaBytes' && value < 0))
+      if (!Number.isFinite(value) || (key !== 'heapDeltaBytes' && value < 0)) {
         throw new TypeError('Invalid numeric metric')
-      if (['domQueries', 'longTasks'].includes(key) && !Number.isSafeInteger(value))
+      }
+      if (['domQueries', 'longTasks'].includes(key) && !Number.isSafeInteger(value)) {
         throw new TypeError('Invalid count')
+      }
     }
 
     if (!scenarios.has(row.scenario)) scenarios.set(row.scenario, new Map())
@@ -71,8 +74,9 @@ export function compareBenchmarkSamples({ baseline, candidate }) {
       oldRows.size < 30 ||
       oldRows.size !== newRows.size ||
       [...oldRows.keys()].some((id) => !newRows.has(id))
-    )
+    ) {
       throw new Error('Expected at least 30 matching pairs per scenario')
+    }
 
     const before = summarize([...oldRows.values()])
     const after = summarize([...newRows.values()])
