@@ -81,7 +81,7 @@ export function lastProfileActivityAt(
       'SELECT MAX(e.created_at) lastClaim FROM publication_job_events e ' +
         'JOIN publication_jobs j ON j.id=e.publication_job_id AND j.organization_id=e.organization_id ' +
         "WHERE e.organization_id=? AND e.event_type='filling_started' " +
-        "AND COALESCE(CAST(json_extract(e.details,'$.accountId') AS INTEGER),j.social_account_id)=?",
+        "AND COALESCE(CASE WHEN json_valid(e.details)=1 THEN CAST(json_extract(e.details,'$.accountId') AS INTEGER) ELSE NULL END,j.social_account_id)=?",
     )
     .get(organizationId, accountId) as { lastClaim?: string | null }
   const finished = db
@@ -104,7 +104,7 @@ function failedClaimForInterval(db: DatabaseSync, organizationId: number, accoun
       `SELECT e.id eventId,e.created_at claimedAt,j.id jobId,j.status,j.publish_attempt_at publishAttemptAt,j.fill_report fillReport,j.social_account_id currentAccountId
        FROM publication_job_events e JOIN publication_jobs j ON j.id=e.publication_job_id AND j.organization_id=e.organization_id
        WHERE e.organization_id=? AND e.event_type='filling_started'
-       AND COALESCE(CAST(json_extract(e.details,'$.accountId') AS INTEGER),j.social_account_id)=?
+       AND COALESCE(CASE WHEN json_valid(e.details)=1 THEN CAST(json_extract(e.details,'$.accountId') AS INTEGER) ELSE NULL END,j.social_account_id)=?
        ORDER BY e.created_at DESC,e.id DESC LIMIT 1`,
     )
     .get(organizationId, accountId) as
@@ -139,7 +139,8 @@ function failedClaimForInterval(db: DatabaseSync, organizationId: number, accoun
   const release = db
     .prepare(
       `SELECT 1 FROM publication_job_events WHERE organization_id=? AND publication_job_id=?
-       AND event_type='failed_interval_released' AND CAST(json_extract(details,'$.claimEventId') AS INTEGER)=?
+       AND event_type='failed_interval_released' AND json_valid(details)=1
+       AND CAST(json_extract(details,'$.claimEventId') AS INTEGER)=?
        AND CAST(json_extract(details,'$.accountId') AS INTEGER)=? LIMIT 1`,
     )
     .get(organizationId, claim.jobId, claim.eventId, accountId)

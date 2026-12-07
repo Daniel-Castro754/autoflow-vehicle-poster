@@ -96,6 +96,31 @@ const incidentTypes: Record<
   },
 }
 
+export function inferIncidentTaxonomy(kind: string): {
+  category: string
+  component: string
+  recoverable: boolean
+} {
+  switch (kind) {
+    case 'selector_drift':
+      return { category: 'selector_drift', component: 'marketplace_selectors', recoverable: true }
+    case 'publication_uncertain':
+      return {
+        category: 'publication_uncertainty',
+        component: 'marketplace_publish',
+        recoverable: false,
+      }
+    case 'duplicate_risk':
+      return { category: 'duplicate_guard', component: 'deduplication', recoverable: false }
+    case 'slow_execution':
+      return { category: 'slow_execution', component: 'extension_worker', recoverable: true }
+    case 'execution_error':
+      return { category: 'stalled_execution', component: 'orchestrator', recoverable: false }
+    default:
+      return { category: 'operational_issue', component: 'orchestrator', recoverable: false }
+  }
+}
+
 const completionEvents = new Set([
   'auto_published',
   'late_publish_confirmed',

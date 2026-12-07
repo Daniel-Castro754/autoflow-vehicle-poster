@@ -255,7 +255,7 @@ export function recordStagedObservation(
             selector_config_version=CASE WHEN excluded.selector_config_version!='' THEN excluded.selector_config_version ELSE central_executor_presence.selector_config_version END,
             execution_engine_version=CASE WHEN excluded.execution_engine_version!='' THEN excluded.execution_engine_version ELSE central_executor_presence.execution_engine_version END,
             evidence_contract_version=CASE WHEN excluded.evidence_contract_version!='' THEN excluded.evidence_contract_version ELSE central_executor_presence.evidence_contract_version END,
-            build_commit=CASE WHEN excluded.build_commit!='' THEN excluded.build_commit ELSE central_executor_presence.build_commit END,
+            build_commit=CASE WHEN excluded.build_commit!='' THEN excluded.build_commit WHEN excluded.build_fingerprint!='' AND excluded.build_fingerprint!=central_executor_presence.build_fingerprint THEN '' ELSE central_executor_presence.build_commit END,
             build_fingerprint=CASE WHEN excluded.build_fingerprint!='' THEN excluded.build_fingerprint ELSE central_executor_presence.build_fingerprint END,
             component_hashes_json=CASE WHEN excluded.component_hashes_json!='' AND excluded.component_hashes_json!='{}' THEN excluded.component_hashes_json ELSE central_executor_presence.component_hashes_json END,
             observed_at=excluded.observed_at,

@@ -1,6 +1,7 @@
 import { createHash, randomInt, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { logger } from '../lib/logger.ts'
+import { serializeBoundedJsonString } from '../lib/bounded-json.ts'
 import { GROSS_MEMBERS_DISCLAIMER, type AvailabilityStatus } from './group-intelligence.ts'
 import { profileCapacity, parseSqliteTimestamp } from './profile-capacity.ts'
 import { publicationReadinessIssues } from './publication-policy.ts'
@@ -2707,16 +2708,19 @@ export function launchImmediateCampaign(
       ).run(
         auth.organizationId,
         `Campanha #${createdCampaignId} (${campaignName}) iniciada: ${jobsCreated} criados, ${jobsExpedited} antecipados, ${jobsSkipped} bloqueados.`,
-        JSON.stringify({
-          campaignId: createdCampaignId,
-          roundNumber: nextRound,
-          strategy,
-          jobsCreated,
-          jobsExpedited,
-          jobsSkipped,
-          totalAssignedGroups,
-          grossPotentialMembers,
-        }).slice(0, 4000),
+        serializeBoundedJsonString(
+          {
+            campaignId: createdCampaignId,
+            roundNumber: nextRound,
+            strategy,
+            jobsCreated,
+            jobsExpedited,
+            jobsSkipped,
+            totalAssignedGroups,
+            grossPotentialMembers,
+          },
+          8_000,
+        ),
       )
     } catch {
       /* orchestrator decision audit is best-effort */

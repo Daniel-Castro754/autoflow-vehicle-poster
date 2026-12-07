@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { truncateUtf8String, utf8ByteLength } from '../lib/bounded-json.ts'
 import {
   classifyJobReconciliation,
   fullHistoryPublicationMayExist,
@@ -284,6 +285,16 @@ export type SelectorRecoveryDecision =
       buildRelevance?: string
     }
 
+export type AudienceOutcomesSummary = {
+  expected: number
+  confirmed: number
+  countsByStatus: Record<string, number>
+  countsByAvailability: Record<string, number>
+  countsByPermission: Record<string, number>
+  countsByFailureReason: Record<string, number>
+  observedDomSummary: Record<string, unknown> | null
+}
+
 export type DraftValidationVerdict = {
   passed: boolean
   fieldsConfirmed: number
@@ -305,6 +316,8 @@ export type DraftValidationVerdict = {
     urlMatched: number
     stabilityObservations?: number
   } | null
+  audienceSummary?: AudienceOutcomesSummary
+  failureDomain?: FailureDomain
   missingFields: string[]
   failureReason: string
 }
@@ -385,29 +398,50 @@ function hasValidationTable(db: DatabaseSync): boolean {
   }
 }
 
+export const VALIDATION_EVIDENCE_MAX_BYTES = 16_384
+
 const VALIDATION_EVIDENCE_KEYS = [
   'fields',
   'missing',
   'notFoundFields',
+  'filledCount',
+  'totalCount',
+  'imageCount',
   'fieldDiagnostics',
   'fillQuality',
   'fieldTimings',
   'selectorHealth',
+  'photoEvidence',
   'diagnostics',
   'draftValidation',
+  'rawDraftValidation',
   'groupOutcomes',
+  'groupOutcomesMissing',
+  'groupsExpected',
+  'groupsConfirmed',
+  'groupsUnavailable',
   'selectedGroups',
   'missingGroups',
+  'audienceObservationSummary',
   'flowIssues',
   'advanced',
   'published',
   'publishAttempted',
+  'unexpectedPublishSignal',
+  'resultUrl',
   'layoutDriftSuspected',
   'selectorConfigVersion',
+  'executionEngineVersion',
+  'evidenceContractVersion',
+  'buildFingerprint',
+  'buildCommit',
+  'extensionVersion',
   'pageLocale',
+  'executionIdentity',
+  'reservationState',
 ] as const
 
-function parseEvidenceRecord(value: unknown): Record<string, unknown> {
+export function parseEvidenceRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== 'string' || !value) return {}
   try {
     const parsed = JSON.parse(value)
@@ -419,16 +453,189 @@ function parseEvidenceRecord(value: unknown): Record<string, unknown> {
   }
 }
 
-// Keep evidence valid JSON and bounded without throwing away the execution identity or the
-// field/group/photo proof that is needed to explain a recovery decision.
-function validationEvidenceJson(
+export function summarizeAudienceOutcomes(
+  outcomes: unknown[],
+  expectedCount: number,
+  confirmedCount: number,
+  observedDomSummary: Record<string, unknown> | null = null,
+): AudienceOutcomesSummary {
+  const countsByStatus: Record<string, number> = {}
+  const countsByAvailability: Record<string, number> = {}
+  const countsByPermission: Record<string, number> = {}
+  const countsByFailureReason: Record<string, number> = {}
+  for (const raw of outcomes) {
+    const item = asRecord(raw)
+    if (!item) continue
+    const status = String(item.status || 'unknown').slice(0, 40)
+    const availability = String(item.availability || 'unknown').slice(0, 40)
+    const permission = String(item.permission || 'unknown').slice(0, 40)
+    const failureReason = String(item.failureReason || '').slice(0, 60)
+    countsByStatus[status] = (countsByStatus[status] || 0) + 1
+    countsByAvailability[availability] = (countsByAvailability[availability] || 0) + 1
+    countsByPermission[permission] = (countsByPermission[permission] || 0) + 1
+    if (failureReason) {
+      countsByFailureReason[failureReason] = (countsByFailureReason[failureReason] || 0) + 1
+    }
+  }
+  return {
+    expected: Math.max(0, expectedCount),
+    confirmed: Math.max(0, confirmedCount),
+    countsByStatus,
+    countsByAvailability,
+    countsByPermission,
+    countsByFailureReason,
+    observedDomSummary,
+  }
+}
+
+function compactPhotoEvidenceForEnvelope(raw: unknown): Record<string, unknown> | null {
+  const rec = asRecord(raw)
+  if (!rec) return null
+  const binding = asRecord(rec.executionBinding)
+  return {
+    ...(Number.isFinite(Number(rec.expectedCount))
+      ? { expectedCount: Number(rec.expectedCount) }
+      : {}),
+    ...(Number.isFinite(Number(rec.selectedCount))
+      ? { selectedCount: Number(rec.selectedCount) }
+      : {}),
+    ...(Number.isFinite(Number(rec.acceptedCount))
+      ? { acceptedCount: Number(rec.acceptedCount) }
+      : {}),
+    ...(Number.isFinite(Number(rec.cumulativeSelectedCount))
+      ? { cumulativeSelectedCount: Number(rec.cumulativeSelectedCount) }
+      : {}),
+    ...(Number.isFinite(Number(rec.cumulativeAcceptedCount))
+      ? { cumulativeAcceptedCount: Number(rec.cumulativeAcceptedCount) }
+      : {}),
+    ...(Number.isFinite(Number(rec.completedImageCount))
+      ? { completedImageCount: Number(rec.completedImageCount) }
+      : {}),
+    ...(Number.isFinite(Number(rec.pendingImageCount))
+      ? { pendingImageCount: Number(rec.pendingImageCount) }
+      : {}),
+    ...(Number.isFinite(Number(rec.currentInputFileCount))
+      ? { currentInputFileCount: Number(rec.currentInputFileCount) }
+      : {}),
+    ...(typeof rec.inputFound === 'boolean' ? { inputFound: rec.inputFound } : {}),
+    ...(typeof rec.verified === 'boolean' ? { verified: rec.verified } : {}),
+    ...(typeof rec.uploadCompleted === 'boolean' ? { uploadCompleted: rec.uploadCompleted } : {}),
+    ...(binding
+      ? {
+          executionBinding: {
+            ...(Number.isSafeInteger(Number(binding.jobId))
+              ? { jobId: Number(binding.jobId) }
+              : {}),
+            ...(typeof binding.commandUid === 'string'
+              ? { commandUid: truncateUtf8String(binding.commandUid, 120) }
+              : {}),
+            ...(typeof binding.documentId === 'string'
+              ? { documentId: truncateUtf8String(binding.documentId, 120) }
+              : {}),
+          },
+        }
+      : {}),
+  }
+}
+
+function summarizeTimingFromEvidence(
+  diagnostics: unknown[],
+  fieldTimings: unknown,
+): Record<string, unknown> {
+  const stageTransitions: Array<{ code: string; stage?: string; at?: number }> = []
+  let firstAt: number | null = null
+  let lastAt: number | null = null
+  for (const raw of diagnostics) {
+    const entry = asRecord(raw)
+    if (!entry) continue
+    const at = Number(entry.at)
+    if (Number.isFinite(at) && at > 0) {
+      if (firstAt === null || at < firstAt) firstAt = at
+      if (lastAt === null || at > lastAt) lastAt = at
+    }
+    const code = String(entry.code || '')
+    if (
+      [
+        'stage_transition',
+        'advance_clicked',
+        'audience_stage_ready',
+        'location_checked',
+        'photo_upload_completed',
+        'groups_evaluated',
+      ].includes(code) ||
+      code.includes('timeout') ||
+      code.includes('failed') ||
+      code.includes('blocked')
+    ) {
+      stageTransitions.push({
+        code: truncateUtf8String(code, 48),
+        ...(typeof entry.stage === 'string' && entry.stage
+          ? { stage: truncateUtf8String(entry.stage, 40) }
+          : {}),
+        ...(Number.isFinite(at) && at > 0 ? { at } : {}),
+      })
+    }
+  }
+  const timingsRec = asRecord(fieldTimings)
+  const timingsCount = timingsRec ? Object.keys(timingsRec).length : 0
+  return {
+    diagnosticCount: diagnostics.length,
+    ...(firstAt !== null && lastAt !== null ? { elapsedMs: Math.max(0, lastAt - firstAt) } : {}),
+    stageEvents: stageTransitions.slice(-12),
+    ...(timingsCount > 0 ? { fieldTimingsCount: timingsCount } : {}),
+  }
+}
+
+function compactGroupOutcomeItem(item: unknown, ultraCompact = false): Record<string, unknown> {
+  const rec = asRecord(item)
+  if (!rec) return {}
+  if (ultraCompact) {
+    return {
+      eId: truncateUtf8String(String(rec.expectedGroupId || ''), 48),
+      eNm: truncateUtf8String(
+        String(rec.expected || '')
+          .split('|')[0]
+          .trim(),
+        48,
+      ),
+      oId: truncateUtf8String(String(rec.observedGroupId || ''), 48),
+      oNm: truncateUtf8String(String(rec.observedName || ''), 48),
+      st: truncateUtf8String(String(rec.status || ''), 32),
+      idM: rec.identityMatched === true,
+      av: truncateUtf8String(String(rec.availability || ''), 32),
+      pm: truncateUtf8String(String(rec.permission || ''), 24),
+      ...(rec.failureReason ? { fr: truncateUtf8String(String(rec.failureReason), 48) } : {}),
+    }
+  }
+  return {
+    expected: truncateUtf8String(String(rec.expected || ''), 120),
+    expectedGroupId: truncateUtf8String(String(rec.expectedGroupId || ''), 64),
+    observedGroupId: truncateUtf8String(String(rec.observedGroupId || ''), 64),
+    observedName: truncateUtf8String(String(rec.observedName || ''), 90),
+    status: truncateUtf8String(String(rec.status || ''), 32),
+    identityMatched: rec.identityMatched === true,
+    availability: truncateUtf8String(String(rec.availability || ''), 32),
+    permission: truncateUtf8String(String(rec.permission || ''), 24),
+    ...(rec.failureReason
+      ? { failureReason: truncateUtf8String(String(rec.failureReason), 80) }
+      : {}),
+  }
+}
+
+// Keep evidence guaranteed valid UTF-8 JSON and strictly bounded without EVER discarding
+// execution identity, build identity, field/photo/native-validity proofs, audience category
+// counts, timing summary, reservation state or compaction metadata.
+export function validationEvidenceJson(
   report: Record<string, unknown>,
   existing: Record<string, unknown> = {},
   extra: Record<string, unknown> = {},
+  maxBytes = VALIDATION_EVIDENCE_MAX_BYTES,
 ): string {
+  const budget = Math.max(2048, Math.floor(maxBytes))
   const evidence: Record<string, unknown> = {
     ...existing,
     evidenceVersion: 1,
+    evidenceSchemaVersion: 2,
   }
   for (const key of VALIDATION_EVIDENCE_KEYS) {
     if (report[key] !== undefined) evidence[key] = report[key]
@@ -436,41 +643,652 @@ function validationEvidenceJson(
   for (const [key, value] of Object.entries(extra)) {
     if (value !== undefined) evidence[key] = value
   }
-  const serialized = JSON.stringify(evidence)
-  if (serialized.length <= 8000) return serialized
 
-  const compact: Record<string, unknown> = {
-    evidenceVersion: 1,
-    selectorConfigVersion: evidence.selectorConfigVersion || '',
-    fields: Array.isArray(evidence.fields)
-      ? evidence.fields.slice(0, 30).map((field) => {
-          const item = asRecord(field)
-          return item
-            ? { key: String(item.key || item.name || '').slice(0, 40), ok: item.ok === true }
-            : {}
-        })
-      : [],
-    missing: Array.isArray(evidence.missing) ? evidence.missing.map(String).slice(0, 30) : [],
-    notFoundFields: Array.isArray(evidence.notFoundFields)
-      ? evidence.notFoundFields.map(String).slice(0, 20)
-      : [],
-    fieldDiagnostics: evidence.fieldDiagnostics || null,
-    fillQuality: evidence.fillQuality || null,
-    draftValidation: evidence.draftValidation || null,
-    groupOutcomes: Array.isArray(evidence.groupOutcomes) ? evidence.groupOutcomes.slice(0, 20) : [],
-    diagnostics: Array.isArray(evidence.diagnostics) ? evidence.diagnostics.slice(0, 40) : [],
-    ...extra,
+  const rawDraft = asRecord(evidence.rawDraftValidation) ?? asRecord(report.rawDraftValidation)
+  const draftVal = asRecord(evidence.draftValidation)
+  const photoRaw =
+    evidence.photoEvidence ??
+    rawDraft?.photoEvidence ??
+    draftVal?.photoEvidence ??
+    report.photoEvidence ??
+    null
+  const outcomesArr = Array.isArray(evidence.groupOutcomes)
+    ? evidence.groupOutcomes
+    : Array.isArray(rawDraft?.groupOutcomes)
+      ? rawDraft.groupOutcomes
+      : []
+  const diagnosticsArr = Array.isArray(evidence.diagnostics) ? evidence.diagnostics : []
+  const fieldsArr = Array.isArray(evidence.fields) ? evidence.fields : []
+  const missingArr = Array.isArray(evidence.missing) ? evidence.missing.map(String) : []
+  const notFoundArr = Array.isArray(evidence.notFoundFields)
+    ? evidence.notFoundFields.map(String)
+    : []
+  const flowIssuesArr = Array.isArray(evidence.flowIssues) ? evidence.flowIssues.map(String) : []
+
+  const observedDomSummary =
+    asRecord(evidence.audienceObservationSummary) ??
+    asRecord(rawDraft?.audienceObservationSummary) ??
+    null
+
+  const expectedGroupsCount = Number.isSafeInteger(Number(draftVal?.groupsExpected))
+    ? Number(draftVal?.groupsExpected)
+    : Number.isSafeInteger(Number(evidence.groupsExpected))
+      ? Number(evidence.groupsExpected)
+      : outcomesArr.length
+  const confirmedGroupsCount = Number.isSafeInteger(Number(draftVal?.groupsConfirmed))
+    ? Number(draftVal?.groupsConfirmed)
+    : Number.isSafeInteger(Number(evidence.groupsConfirmed))
+      ? Number(evidence.groupsConfirmed)
+      : outcomesArr.filter((o) => asRecord(o)?.status === 'confirmed').length
+
+  const audienceSummary =
+    asRecord(draftVal?.audienceSummary) ??
+    summarizeAudienceOutcomes(
+      outcomesArr,
+      expectedGroupsCount,
+      confirmedGroupsCount,
+      observedDomSummary,
+    )
+
+  const executionIdentity =
+    asRecord(evidence.executionIdentity) ??
+    asRecord(extra.executionIdentity) ??
+    asRecord(existing.executionIdentity) ??
+    null
+  const buildIdentity = {
+    extensionVersion: truncateUtf8String(
+      String(evidence.extensionVersion || existing.extensionVersion || ''),
+      40,
+    ),
+    selectorConfigVersion: truncateUtf8String(
+      String(evidence.selectorConfigVersion || existing.selectorConfigVersion || ''),
+      50,
+    ),
+    executionEngineVersion: truncateUtf8String(
+      String(evidence.executionEngineVersion || existing.executionEngineVersion || ''),
+      50,
+    ),
+    evidenceContractVersion: truncateUtf8String(
+      String(evidence.evidenceContractVersion || existing.evidenceContractVersion || ''),
+      50,
+    ),
+    buildFingerprint: truncateUtf8String(
+      String(
+        evidence.buildFingerprint ||
+          existing.expectedBuildFingerprint ||
+          existing.buildFingerprint ||
+          '',
+      ),
+      64,
+    ),
+    ...(evidence.buildCommit
+      ? { buildCommit: truncateUtf8String(String(evidence.buildCommit), 40) }
+      : {}),
   }
-  const compactJson = JSON.stringify(compact)
-  if (compactJson.length <= 8000) return compactJson
-  return JSON.stringify({
+  const reservationState = {
+    ...(asRecord(existing.reservationState) || {}),
+    ...(asRecord(evidence.reservationState) || {}),
+    ...(asRecord(extra.reservationState) || {}),
+    ...(typeof existing.priorRecoveryState === 'string' && existing.priorRecoveryState
+      ? { priorRecoveryState: existing.priorRecoveryState }
+      : {}),
+    ...(Number.isSafeInteger(Number(existing.expectedPhotoCount))
+      ? { expectedPhotoCount: Number(existing.expectedPhotoCount) }
+      : {}),
+    ...(existing.allowRelevantBuildUpgrade === true ? { allowRelevantBuildUpgrade: true } : {}),
+  }
+  const timingSummary = summarizeTimingFromEvidence(diagnosticsArr, evidence.fieldTimings)
+  const photoCompact = compactPhotoEvidenceForEnvelope(photoRaw)
+
+  // Always attach structured summaries onto the full object too so readers have a single contract.
+  evidence.buildIdentity = buildIdentity
+  if (executionIdentity) evidence.executionIdentity = executionIdentity
+  if (Object.keys(reservationState).length) evidence.reservationState = reservationState
+  if (photoCompact && !evidence.photoEvidence) evidence.photoEvidence = photoCompact
+  evidence.audienceSummary = audienceSummary
+  evidence.timingSummary = timingSummary
+  evidence.compaction = {
+    compacted: false,
+    level: 0,
+    omittedFields: [],
+    omittedCounts: {},
+  }
+
+  const tier1 = JSON.stringify(evidence)
+  const originalBytes = utf8ByteLength(tier1)
+  if (originalBytes <= budget) {
+    return tier1
+  }
+
+  const mandatoryEnvelope = (
+    level: number,
+    omittedFields: string[],
+    omittedCounts: Record<string, number>,
+  ): Record<string, unknown> => ({
     evidenceVersion: 1,
-    selectorConfigVersion: String(report.selectorConfigVersion || '').slice(0, 50),
-    expectedPhotoCount: Number.isSafeInteger(Number(existing.expectedPhotoCount))
-      ? Number(existing.expectedPhotoCount)
-      : undefined,
-    failureReason: String(extra.failureReason || '').slice(0, 500),
+    evidenceSchemaVersion: 2,
+    ...(existing.expectedPhotoCount !== undefined
+      ? { expectedPhotoCount: Number(existing.expectedPhotoCount) }
+      : {}),
+    ...(existing.allowRelevantBuildUpgrade === true ? { allowRelevantBuildUpgrade: true } : {}),
+    ...(typeof existing.expectedBuildFingerprint === 'string' && existing.expectedBuildFingerprint
+      ? { expectedBuildFingerprint: existing.expectedBuildFingerprint }
+      : {}),
+    ...(typeof existing.priorRecoveryState === 'string' && existing.priorRecoveryState
+      ? { priorRecoveryState: existing.priorRecoveryState }
+      : {}),
+    status: truncateUtf8String(String(extra.status || evidence.status || ''), 32),
+    selectorConfigVersion: buildIdentity.selectorConfigVersion,
+    buildIdentity,
+    ...(executionIdentity ? { executionIdentity } : {}),
+    reservationState,
+    fieldsSummary: {
+      confirmed: Number.isSafeInteger(Number(extra.fieldsConfirmed))
+        ? Number(extra.fieldsConfirmed)
+        : Number(evidence.filledCount) || 0,
+      total: Number.isSafeInteger(Number(extra.fieldsTotal))
+        ? Number(extra.fieldsTotal)
+        : Number(evidence.totalCount) || fieldsArr.length,
+      locationOk: extra.locationOk === true || draftVal?.locationOk === true,
+      optionsOk: extra.optionsOk === true || draftVal?.optionsOk === true,
+      dependenciesOk: extra.dependenciesOk === true || draftVal?.dependenciesOk === true,
+      photosOk: extra.photosOk === true || draftVal?.photosOk === true,
+      missing: missingArr.slice(0, 20).map((s) => truncateUtf8String(s, 48)),
+      notFoundFields: notFoundArr.slice(0, 20).map((s) => truncateUtf8String(s, 48)),
+    },
+    nativeFormValid: extra.nativeFormValid === true || draftVal?.nativeFormValid === true,
+    photoEvidence: photoCompact,
+    stageRecognition: {
+      advanced: evidence.advanced === true,
+      groupsStageRecognized:
+        extra.groupsStageRecognized === true || draftVal?.groupsStageRecognized === true,
+      groupsSelectionConfirmed:
+        extra.groupsSelectionConfirmed === true || draftVal?.groupsSelectionConfirmed === true,
+      audienceStage: draftVal?.audienceStage ?? rawDraft?.audienceStage ?? null,
+    },
+    audienceSummary,
+    technicalFailures: {
+      failureDomain: truncateUtf8String(
+        String(extra.failureDomain || draftVal?.failureDomain || evidence.failureDomain || ''),
+        40,
+      ),
+      failureReason: truncateUtf8String(
+        String(extra.failureReason || draftVal?.failureReason || ''),
+        420,
+      ),
+      flowIssues: flowIssuesArr.slice(0, 10).map((s) => truncateUtf8String(s, 140)),
+      layoutDriftSuspected: evidence.layoutDriftSuspected === true,
+    },
+    timingSummary,
+    failureReason: truncateUtf8String(
+      String(extra.failureReason || draftVal?.failureReason || ''),
+      420,
+    ),
+    fieldsConfirmed: Number.isSafeInteger(Number(extra.fieldsConfirmed))
+      ? Number(extra.fieldsConfirmed)
+      : Number(evidence.filledCount) || 0,
+    fieldsTotal: Number.isSafeInteger(Number(extra.fieldsTotal))
+      ? Number(extra.fieldsTotal)
+      : Number(evidence.totalCount) || fieldsArr.length,
+    locationOk: extra.locationOk === true || draftVal?.locationOk === true,
+    optionsOk: extra.optionsOk === true || draftVal?.optionsOk === true,
+    dependenciesOk: extra.dependenciesOk === true || draftVal?.dependenciesOk === true,
+    photosOk: extra.photosOk === true || draftVal?.photosOk === true,
+    groupsStageRecognized:
+      extra.groupsStageRecognized === true || draftVal?.groupsStageRecognized === true,
+    groupsSelectionConfirmed:
+      extra.groupsSelectionConfirmed === true || draftVal?.groupsSelectionConfirmed === true,
+    compaction: {
+      compacted: true,
+      level,
+      originalBytes,
+      storedBytes: 0,
+      maxBytes: budget,
+      omittedFields,
+      omittedCounts,
+    },
   })
+
+  const finalizeIfFits = (candidate: Record<string, unknown>): string | null => {
+    const comp = asRecord(candidate.compaction)
+    const str = JSON.stringify(candidate)
+    const bytes = utf8ByteLength(str)
+    if (bytes <= budget) {
+      if (comp) {
+        comp.storedBytes = bytes
+        const withSize = JSON.stringify(candidate)
+        const finalBytes = utf8ByteLength(withSize)
+        if (finalBytes <= budget) {
+          comp.storedBytes = finalBytes
+          return JSON.stringify(candidate)
+        }
+      }
+      return str
+    }
+    return null
+  }
+
+  // Tier 2: Mandatory envelope + compact fields + all 20 compact groupOutcomes + last 25 diagnostics + fillQuality
+  {
+    const omittedFields = ['fieldTimings', 'rawDraftValidation', 'selectedGroups']
+    const omittedCounts: Record<string, number> = {}
+    const keptDiags = diagnosticsArr.slice(-25)
+    if (diagnosticsArr.length > keptDiags.length) {
+      omittedCounts.diagnostics = diagnosticsArr.length - keptDiags.length
+    }
+    const keptOutcomes = outcomesArr
+      .slice(0, 20)
+      .map((item) => compactGroupOutcomeItem(item, false))
+    if (outcomesArr.length > keptOutcomes.length) {
+      omittedCounts.groupOutcomes = outcomesArr.length - keptOutcomes.length
+    }
+    const tier2Obj = {
+      ...mandatoryEnvelope(1, omittedFields, omittedCounts),
+      fields: fieldsArr.slice(0, 25).map((field) => {
+        const item = asRecord(field)
+        return item
+          ? {
+              key: truncateUtf8String(String(item.key || item.name || ''), 36),
+              ok: item.ok === true,
+            }
+          : {}
+      }),
+      fieldDiagnostics: evidence.fieldDiagnostics || null,
+      fillQuality: evidence.fillQuality || null,
+      groupOutcomes: keptOutcomes,
+      diagnostics: keptDiags,
+    }
+    const fit = finalizeIfFits(tier2Obj)
+    if (fit) return fit
+  }
+
+  // Tier 3: Mandatory envelope + all 20 ultra-compact groupOutcomes + up to 12 key diagnostics
+  {
+    const omittedFields = [
+      'fields',
+      'fieldDiagnostics',
+      'fieldTimings',
+      'rawDraftValidation',
+      'selectedGroups',
+      'selectorHealth',
+    ]
+    const omittedCounts: Record<string, number> = {
+      fields: fieldsArr.length,
+    }
+    const keyDiags = diagnosticsArr
+      .filter((entry) => {
+        const code = String(asRecord(entry)?.code || '')
+        return (
+          code.includes('stage') ||
+          code.includes('group') ||
+          code.includes('photo') ||
+          code.includes('location') ||
+          code.includes('fail') ||
+          code.includes('block') ||
+          code.includes('timeout') ||
+          code.includes('error')
+        )
+      })
+      .slice(-12)
+    if (diagnosticsArr.length > keyDiags.length) {
+      omittedCounts.diagnostics = diagnosticsArr.length - keyDiags.length
+    }
+    const ultraOutcomes = outcomesArr
+      .slice(0, 20)
+      .map((item) => compactGroupOutcomeItem(item, true))
+    if (outcomesArr.length > ultraOutcomes.length) {
+      omittedCounts.groupOutcomes = outcomesArr.length - ultraOutcomes.length
+    }
+    const tier3Obj = {
+      ...mandatoryEnvelope(2, omittedFields, omittedCounts),
+      fillQuality: evidence.fillQuality || null,
+      groupOutcomes: ultraOutcomes,
+      diagnostics: keyDiags,
+    }
+    const fit = finalizeIfFits(tier3Obj)
+    if (fit) return fit
+  }
+
+  // Tier 4: Guaranteed-fit mandatory envelope with sample unconfirmed reasons (NEVER a 4-key stub!)
+  {
+    const omittedFields = [
+      'fields',
+      'fieldDiagnostics',
+      'fillQuality',
+      'fieldTimings',
+      'selectorHealth',
+      'diagnostics',
+      'groupOutcomes',
+      'rawDraftValidation',
+      'selectedGroups',
+    ]
+    const omittedCounts: Record<string, number> = {
+      fields: fieldsArr.length,
+      diagnostics: diagnosticsArr.length,
+      groupOutcomes: outcomesArr.length,
+    }
+    const sampleUnconfirmed = outcomesArr
+      .map((item) => asRecord(item))
+      .filter((item): item is Record<string, unknown> =>
+        Boolean(item && item.status !== 'confirmed'),
+      )
+      .slice(0, 8)
+      .map((item) => ({
+        eId: truncateUtf8String(String(item.expectedGroupId || ''), 32),
+        oNm: truncateUtf8String(String(item.observedName || ''), 36),
+        st: truncateUtf8String(String(item.status || ''), 28),
+        fr: truncateUtf8String(String(item.failureReason || ''), 36),
+      }))
+    const tier4Obj = {
+      ...mandatoryEnvelope(3, omittedFields, omittedCounts),
+      sampleUnconfirmedGroups: sampleUnconfirmed,
+    }
+    const fit = finalizeIfFits(tier4Obj)
+    if (fit) return fit
+
+    // Final safety valve if budget is unusually small: drop sampleUnconfirmedGroups & stageEvents
+    const minimalEnvelope = mandatoryEnvelope(
+      4,
+      [...omittedFields, 'sampleUnconfirmedGroups'],
+      omittedCounts,
+    )
+    const timing = asRecord(minimalEnvelope.timingSummary)
+    if (timing) delete timing.stageEvents
+    const minimalFit = finalizeIfFits(minimalEnvelope)
+    if (minimalFit) return minimalFit
+
+    // Tighten verbose string fields inside the mandatory envelope so budget is ALWAYS respected.
+    minimalEnvelope.failureReason = truncateUtf8String(
+      String(minimalEnvelope.failureReason || ''),
+      160,
+    )
+    const tech = asRecord(minimalEnvelope.technicalFailures)
+    if (tech) {
+      tech.failureReason = truncateUtf8String(String(tech.failureReason || ''), 160)
+      tech.flowIssues = []
+    }
+    const aud = asRecord(minimalEnvelope.audienceSummary)
+    if (aud) aud.observedDomSummary = null
+    const tightenedFit = finalizeIfFits(minimalEnvelope)
+    if (tightenedFit) return tightenedFit
+    return JSON.stringify(minimalEnvelope)
+  }
+}
+
+export type ValidationEvidenceIntegrityReport = {
+  validationId: number
+  commandUid: string
+  jobId: number
+  accountId: number
+  evidenceValid: boolean
+  evidenceBytes: number
+  evidenceLength: number
+  compacted: boolean
+  compactionLevel: number
+  omittedFields: string[]
+  omittedCounts: Record<string, number>
+  missingEssentialKeys: string[]
+  reconciledFromEvents: {
+    commandFound: boolean
+    commandRecord: Record<string, unknown> | null
+    correlatedEvents: Array<{
+      eventId: number
+      eventType: string
+      createdAt: string
+      detailsValid: boolean
+      extractedSummary: Record<string, unknown>
+    }>
+    selectorHealthEventsCount: number
+    openIncidentsCount: number
+  }
+  unrecoverableFields: string[]
+}
+
+const ESSENTIAL_DIAGNOSTIC_KEYS = [
+  'executionIdentity',
+  'buildIdentity',
+  'photoEvidence',
+  'audienceSummary',
+  'timingSummary',
+  'fieldsSummary',
+] as const
+
+/**
+ * Strictly read-only forensic inspection of a selector_recovery_validations row.
+ * Never mutates historical records and never fabricates discarded fields — only correlates
+ * facts actually recorded in central_execution_commands, publication_job_events,
+ * operational_incidents, and selector_health_events.
+ */
+export function inspectValidationEvidenceIntegrity(
+  db: DatabaseSync,
+  organizationId: number,
+  validationRow: {
+    id: number
+    socialAccountId: number
+    publicationJobId: number
+    commandUid: string
+    evidenceJson: string
+    startedAt?: string | null
+    completedAt?: string | null
+    createdAt?: string | null
+  },
+): ValidationEvidenceIntegrityReport {
+  const raw = String(validationRow.evidenceJson || '')
+  let parsed: Record<string, unknown> | null = null
+  let evidenceValid = false
+  try {
+    const obj = JSON.parse(raw)
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      parsed = obj as Record<string, unknown>
+      evidenceValid = true
+    }
+  } catch {
+    evidenceValid = false
+  }
+
+  const compaction = parsed ? asRecord(parsed.compaction) : null
+  const compacted = compaction?.compacted === true
+  const compactionLevel = Number.isSafeInteger(Number(compaction?.level))
+    ? Number(compaction?.level)
+    : 0
+  const omittedFields = Array.isArray(compaction?.omittedFields)
+    ? compaction.omittedFields.map(String)
+    : []
+  const omittedCounts: Record<string, number> = {}
+  const rawOmittedCounts = asRecord(compaction?.omittedCounts)
+  if (rawOmittedCounts) {
+    for (const [k, v] of Object.entries(rawOmittedCounts)) {
+      if (Number.isFinite(Number(v))) omittedCounts[k] = Number(v)
+    }
+  }
+
+  const missingEssentialKeys: string[] = []
+  if (!parsed) {
+    missingEssentialKeys.push(...ESSENTIAL_DIAGNOSTIC_KEYS, 'groupOutcomes', 'diagnostics')
+  } else {
+    for (const key of ESSENTIAL_DIAGNOSTIC_KEYS) {
+      if (parsed[key] === undefined || parsed[key] === null) {
+        missingEssentialKeys.push(key)
+      }
+    }
+  }
+
+  let commandRecord: Record<string, unknown> | null = null
+  try {
+    const cmd = db
+      .prepare(
+        `SELECT command_uid commandUid, command_purpose commandPurpose,
+                authorized_instance_id instanceId, policy_revision policyRevision,
+                autonomy_mode autonomyMode, delivery_state deliveryState,
+                stage, stage_updated_at stageUpdatedAt, last_heartbeat_at lastHeartbeatAt,
+                max_execution_deadline_at maxExecutionDeadlineAt,
+                execution_tab_id tabId, execution_document document, execution_document_id documentId,
+                selector_config_version selectorConfigVersion, execution_engine_version executionEngineVersion,
+                evidence_contract_version evidenceContractVersion, build_commit buildCommit,
+                build_fingerprint buildFingerprint, decision_reason decisionReason,
+                started_at startedAt, completed_at completedAt
+         FROM central_execution_commands
+         WHERE organization_id=? AND command_uid=?
+         LIMIT 1`,
+      )
+      .get(organizationId, validationRow.commandUid) as Record<string, unknown> | undefined
+    if (cmd) commandRecord = cmd
+  } catch {
+    commandRecord = null
+  }
+
+  const correlatedEvents: ValidationEvidenceIntegrityReport['reconciledFromEvents']['correlatedEvents'] =
+    []
+  try {
+    const windowStart = validationRow.startedAt || validationRow.createdAt || null
+    const windowEnd = validationRow.completedAt || null
+    const eventRows = db
+      .prepare(
+        `SELECT id, event_type eventType, details, created_at createdAt,
+                json_valid(details) detailsValid
+         FROM publication_job_events
+         WHERE organization_id=? AND publication_job_id=?
+           AND (
+             (json_valid(details)=1 AND json_extract(details,'$.commandUid')=?)
+             OR (
+               event_type IN ('execution_diagnostics','draft_validation_started','selector_recovery_started','selector_recovery_failed','selector_recovery_validated','selector_recovery_aborted')
+               AND (? IS NULL OR datetime(created_at) >= datetime(?, '-10 seconds'))
+               AND (? IS NULL OR datetime(created_at) <= datetime(?, '+30 seconds'))
+             )
+           )
+         ORDER BY id ASC LIMIT 25`,
+      )
+      .all(
+        organizationId,
+        validationRow.publicationJobId,
+        validationRow.commandUid,
+        windowStart,
+        windowStart,
+        windowEnd,
+        windowEnd,
+      ) as Array<{
+      id: number
+      eventType: string
+      details: string
+      createdAt: string
+      detailsValid: number
+    }>
+    for (const ev of eventRows) {
+      const evParsed = ev.detailsValid === 1 ? parseEvidenceRecord(ev.details) : {}
+      const summary: Record<string, unknown> = {}
+      if (typeof evParsed.commandUid === 'string') summary.commandUid = evParsed.commandUid
+      if (Number.isSafeInteger(Number(evParsed.expectedPhotoCount))) {
+        summary.expectedPhotoCount = Number(evParsed.expectedPhotoCount)
+      }
+      if (Array.isArray(evParsed.authorizedGroupTargets)) {
+        summary.authorizedGroupTargetsCount = evParsed.authorizedGroupTargets.length
+      }
+      if (Array.isArray(evParsed.diagnostics)) {
+        summary.diagnosticsCount = evParsed.diagnostics.length
+      }
+      if (typeof evParsed.failureReason === 'string' && evParsed.failureReason) {
+        summary.failureReason = truncateUtf8String(evParsed.failureReason, 200)
+      }
+      correlatedEvents.push({
+        eventId: ev.id,
+        eventType: ev.eventType,
+        createdAt: ev.createdAt,
+        detailsValid: ev.detailsValid === 1,
+        extractedSummary: summary,
+      })
+    }
+  } catch {
+    // Best-effort read-only correlation.
+  }
+
+  let selectorHealthEventsCount = 0
+  let openIncidentsCount = 0
+  try {
+    const sh = db
+      .prepare(
+        `SELECT COUNT(*) c FROM selector_health_events
+         WHERE organization_id=? AND publication_job_id=?`,
+      )
+      .get(organizationId, validationRow.publicationJobId) as { c?: number } | undefined
+    selectorHealthEventsCount = Number(sh?.c) || 0
+    const inc = db
+      .prepare(
+        `SELECT COUNT(*) c FROM operational_incidents
+         WHERE organization_id=? AND publication_job_id=? AND status IN ('open','acknowledged')`,
+      )
+      .get(organizationId, validationRow.publicationJobId) as { c?: number } | undefined
+    openIncidentsCount = Number(inc?.c) || 0
+  } catch {
+    // Best-effort counts.
+  }
+
+  const unrecoverableFields: string[] = []
+  if (!evidenceValid) {
+    unrecoverableFields.push('evidence_json_corrupted_truncated')
+  }
+  const hasDiagnosticsInEvents = correlatedEvents.some(
+    (e) => e.eventType === 'execution_diagnostics' && e.detailsValid,
+  )
+  if (
+    (!parsed || (!parsed.groupOutcomes && !parsed.audienceSummary)) &&
+    !omittedFields.includes('groupOutcomes')
+  ) {
+    unrecoverableFields.push('groupOutcomes')
+  }
+  if ((!parsed || !parsed.photoEvidence) && !evidenceValid) {
+    unrecoverableFields.push('photoEvidence')
+  }
+  if ((!parsed || (!parsed.diagnostics && !parsed.timingSummary)) && !hasDiagnosticsInEvents) {
+    unrecoverableFields.push('diagnostics')
+  }
+
+  return {
+    validationId: validationRow.id,
+    commandUid: validationRow.commandUid,
+    jobId: validationRow.publicationJobId,
+    accountId: validationRow.socialAccountId,
+    evidenceValid,
+    evidenceBytes: utf8ByteLength(raw),
+    evidenceLength: raw.length,
+    compacted,
+    compactionLevel,
+    omittedFields,
+    omittedCounts,
+    missingEssentialKeys,
+    reconciledFromEvents: {
+      commandFound: Boolean(commandRecord),
+      commandRecord,
+      correlatedEvents,
+      selectorHealthEventsCount,
+      openIncidentsCount,
+    },
+    unrecoverableFields,
+  }
+}
+
+export function readPriorRecoveryStateForCommand(
+  db: DatabaseSync,
+  organizationId: number,
+  commandUid: string,
+): string {
+  if (!hasValidationTable(db) || !commandUid) return ''
+  try {
+    const row = db
+      .prepare(
+        `SELECT evidence_json evidenceJson FROM selector_recovery_validations
+         WHERE organization_id=? AND command_uid=?
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(organizationId, commandUid) as { evidenceJson?: string } | undefined
+    if (!row?.evidenceJson) return ''
+    const parsed = parseEvidenceRecord(row.evidenceJson)
+    const direct = typeof parsed.priorRecoveryState === 'string' ? parsed.priorRecoveryState : ''
+    if (direct) return direct
+    const resState = asRecord(parsed.reservationState)
+    return typeof resState?.priorRecoveryState === 'string' ? resState.priorRecoveryState : ''
+  } catch {
+    return ''
+  }
 }
 
 function hasRecoveryColumns(db: DatabaseSync): boolean {
@@ -768,9 +1586,11 @@ export function evaluateSelectorRecoveryCandidate(
     backfillLegacySelectorPauseMetadata(db, organizationId, account.id, legacyBaseline)
   }
 
+  const withRecoveryCols = hasRecoveryColumns(db)
   const unresolvedJobs = db
     .prepare(
       `SELECT j.id, j.vehicle_id vehicleId, j.status, j.paused, j.extension_visible visible,
+        ${withRecoveryCols ? "COALESCE(j.recovery_state,'') recoveryState," : "'' recoveryState,"}
         v.status vehicleStatus, v.sold_at soldAt
        FROM publication_jobs j
        JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
@@ -785,6 +1605,7 @@ export function evaluateSelectorRecoveryCandidate(
     status: string
     paused: number
     visible: number
+    recoveryState: string
     vehicleStatus: string
     soldAt: string | null
   }>
@@ -1095,8 +1916,12 @@ export function evaluateSelectorRecoveryCandidate(
     }
   }
 
-  // Case 2: Profile active (not paused), blocked by awaiting_confirmation job(s) (e.g. Daniel Job #7).
-  if (reviewAssessments.length === 0) {
+  // Case 2: Profile active (not paused), blocked by non-isolated awaiting_confirmation job(s) (e.g. Daniel Job #7).
+  // Already isolated_exhausted jobs do not block other vehicles and must not hijack an active profile.
+  const activeBlockingReviews = reviewAssessments.filter(
+    (entry) => entry.job.recoveryState !== 'isolated_exhausted',
+  )
+  if (activeBlockingReviews.length === 0) {
     return {
       eligible: false,
       state: 'idle',
@@ -1110,9 +1935,11 @@ export function evaluateSelectorRecoveryCandidate(
     }
   }
 
-  const recoverable = reviewAssessments.find((entry) => entry.assessment.safeForSelectorRecovery)
+  const recoverable = activeBlockingReviews.find(
+    (entry) => entry.assessment.safeForSelectorRecovery,
+  )
   if (!recoverable) {
-    const first = reviewAssessments[0]
+    const first = activeBlockingReviews[0]
     return {
       eligible: false,
       state: 'not_recoverable',
@@ -1793,6 +2620,17 @@ export function evaluateDraftValidationReport(
       groupsConfirmed === authorizedGroups.size &&
       groupsUnavailable.length === 0)
 
+  const observedDomSummary =
+    asRecord(raw.audienceObservationSummary) ??
+    asRecord(reportRecord.audienceObservationSummary) ??
+    null
+  const audienceSummary = summarizeAudienceOutcomes(
+    groupOutcomes,
+    authorizedGroups.size || (Number.isSafeInteger(groupsExpected) ? groupsExpected : 0),
+    confirmedGroupOutcomes.size,
+    observedDomSummary,
+  )
+
   if (groupsStageContradiction) {
     reasons.push(
       'Contradição entre avanço de etapa (advanced) e reconhecimento da etapa de grupos.',
@@ -1809,9 +2647,35 @@ export function evaluateDraftValidationReport(
         'Etapa de grupos reconhecida, mas nenhum grupo autorizado foi configurado para validação.',
       )
     } else {
-      const unavailNote = groupsUnavailable.length
-        ? `; indisponíveis: ${groupsUnavailable.map(String).slice(0, 5).join(', ')}`
-        : ''
+      const breakdown: string[] = []
+      const st = audienceSummary.countsByStatus
+      if (st.identity_unobservable) {
+        breakdown.push(`identidade não observável no DOM: ${st.identity_unobservable}`)
+      }
+      if (st.ambiguous_identity) {
+        breakdown.push(`identidade ambígua: ${st.ambiguous_identity}`)
+      }
+      if (st.identity_mismatch) {
+        breakdown.push(`identidade divergente: ${st.identity_mismatch}`)
+      }
+      if (st.platform_restricted) {
+        breakdown.push(`restrição da plataforma: ${st.platform_restricted}`)
+      }
+      if (st.permission_denied) {
+        breakdown.push(`sem permissão comprovada: ${st.permission_denied}`)
+      }
+      if (st.confirmation_unknown) {
+        breakdown.push(`confirmação do controle incerta: ${st.confirmation_unknown}`)
+      }
+      if (st.not_found) {
+        breakdown.push(`ausentes na lista visível: ${st.not_found}`)
+      }
+      const unavailNote =
+        breakdown.length > 0
+          ? `; diagnóstico: ${breakdown.join(', ')}`
+          : groupsUnavailable.length
+            ? `; indisponíveis: ${groupsUnavailable.map(String).slice(0, 5).join(', ')}`
+            : ''
       reasons.push(
         `Etapa de grupos reconhecida, mas seleção de grupos incompleta (${confirmedGroupOutcomes.size}/${authorizedGroups.size} confirmados${unavailNote}).`,
       )
@@ -1896,6 +2760,34 @@ export function evaluateDraftValidationReport(
     if (makeReason) reasons.unshift(`Fabricante: ${makeReason}.`)
   }
 
+  const computedFailureDomain: FailureDomain | undefined =
+    reasons.length === 0
+      ? undefined
+      : inferFailureDomain({
+          missingFields,
+          notFoundFields: report.notFoundFields,
+          groupOutcomesMissing:
+            ctx.commandPurpose === 'draft_validation' &&
+            authorizedGroups.size > 0 &&
+            groupOutcomes.length === 0,
+          groupOutcomes: groupOutcomes
+            .map((item) => asRecord(item))
+            .filter((item): item is Record<string, unknown> => Boolean(item))
+            .map((item) => ({
+              status: typeof item.status === 'string' ? item.status : undefined,
+              identityMatched: item.identityMatched === true,
+              availability: typeof item.availability === 'string' ? item.availability : undefined,
+              permission: typeof item.permission === 'string' ? item.permission : undefined,
+              failureReason:
+                typeof item.failureReason === 'string' ? item.failureReason : undefined,
+            })),
+          groupsStageRecognized,
+          missingGroups: groupsUnavailable.map(String),
+          flowIssues: report.flowIssues,
+          classification:
+            fieldsConfirmed < fieldsTotal ? 'selector_or_form_failure' : 'pre_publish_fill_failure',
+        })
+
   return {
     passed: reasons.length === 0,
     fieldsConfirmed,
@@ -1918,6 +2810,8 @@ export function evaluateDraftValidationReport(
           urlMatched: truthyFlag(audienceStage.urlMatched) ? 1 : 0,
         }
       : null,
+    audienceSummary,
+    ...(computedFailureDomain ? { failureDomain: computedFailureDomain } : {}),
     missingFields,
     failureReason: reasons.join(' ').slice(0, 500),
   }
@@ -1940,10 +2834,26 @@ export function recordDraftValidationStartedInTx(
     failureDomain?: string
     allowRelevantBuildUpgrade?: boolean
     expectedPhotoCount?: number
+    priorRecoveryState?: string
+    instanceId?: string
+    policyRevision?: number
   },
 ) {
   if (!hasValidationTable(db)) return
-  const initialEvidenceObj: Record<string, unknown> = {}
+  const initialEvidenceObj: Record<string, unknown> = {
+    evidenceVersion: 1,
+    evidenceSchemaVersion: 2,
+    executionIdentity: {
+      commandUid: input.commandUid,
+      jobId: input.jobId,
+      accountId: input.accountId,
+      ...(input.instanceId ? { instanceId: input.instanceId } : {}),
+      ...(Number.isSafeInteger(input.policyRevision)
+        ? { policyRevision: input.policyRevision }
+        : {}),
+      commandPurpose: 'draft_validation',
+    },
+  }
   if (Number.isSafeInteger(input.expectedPhotoCount) && (input.expectedPhotoCount ?? 0) > 0) {
     initialEvidenceObj.expectedPhotoCount = input.expectedPhotoCount
   }
@@ -1953,7 +2863,17 @@ export function recordDraftValidationStartedInTx(
   if (input.buildFingerprint) {
     initialEvidenceObj.expectedBuildFingerprint = input.buildFingerprint
   }
-  const initialEvidence = JSON.stringify(initialEvidenceObj)
+  if (input.priorRecoveryState) {
+    initialEvidenceObj.priorRecoveryState = String(input.priorRecoveryState).slice(0, 40)
+  }
+  const initialEvidence = validationEvidenceJson({}, initialEvidenceObj, {
+    status: 'pending',
+    selectorConfigVersion: sanitizeVersionToken(input.loadedSelectorVersion),
+    executionEngineVersion: sanitizeVersionToken(input.executionEngineVersion),
+    evidenceContractVersion: sanitizeVersionToken(input.evidenceContractVersion),
+    buildFingerprint: String(input.buildFingerprint || '').slice(0, 64),
+    extensionVersion: sanitizeVersionToken(input.extensionVersion),
+  })
   const cleanBuild = sanitizeBuildIdentity({
     selectorConfigVersion: input.loadedSelectorVersion,
     executionEngineVersion: input.executionEngineVersion,
@@ -2026,18 +2946,11 @@ export function updateDraftValidationExpectedPhotosInTx(
     )
     .get(organizationId, commandUid) as { id: number; evidenceJson: string } | undefined
   if (!row) return
-  let existing: Record<string, unknown> = {}
-  try {
-    const parsed = JSON.parse(row.evidenceJson || '{}')
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      existing = parsed as Record<string, unknown>
-    }
-  } catch {
-    existing = {}
-  }
+  const existing = parseEvidenceRecord(row.evidenceJson)
   existing.expectedPhotoCount = expectedPhotoCount
+  const updatedJson = validationEvidenceJson({}, existing, { expectedPhotoCount })
   db.prepare(`UPDATE selector_recovery_validations SET evidence_json=? WHERE id=?`).run(
-    JSON.stringify(existing).slice(0, 8000),
+    updatedJson,
     row.id,
   )
 }
@@ -2307,45 +3220,110 @@ export function completeDraftValidationInTx(
       .get(input.organizationId, input.commandUid) as
       { id: number; evidenceJson: string } | undefined
     if (existing) {
-      db.prepare(
-        `UPDATE selector_recovery_validations
-         SET status=?,loaded_selector_version=CASE WHEN ?!=0 AND ?!='' THEN ? ELSE loaded_selector_version END,
-             extension_version=CASE WHEN ?!='' THEN ? ELSE extension_version END,
-             fields_confirmed=?,fields_total=?,location_ok=?,options_ok=?,dependencies_ok=?,
-             photos_ok=?,native_form_valid=?,groups_stage_recognized=?,missing_fields=?,
-             failure_reason=?,evidence_json=?,completed_at=CURRENT_TIMESTAMP
-         WHERE id=?`,
-      ).run(
-        input.verdict.passed ? 'passed' : 'failed',
-        input.verdict.passed ? 1 : 0,
-        cleanSelectorVersion,
-        cleanSelectorVersion,
-        cleanExtVersion,
-        cleanExtVersion,
-        input.verdict.fieldsConfirmed,
-        input.verdict.fieldsTotal,
-        input.verdict.locationOk ? 1 : 0,
-        input.verdict.optionsOk ? 1 : 0,
-        input.verdict.dependenciesOk ? 1 : 0,
-        input.verdict.photosOk ? 1 : 0,
-        input.verdict.nativeFormValid ? 1 : 0,
-        input.verdict.groupsStageRecognized ? 1 : 0,
-        JSON.stringify(input.verdict.missingFields),
-        input.verdict.failureReason,
-        validationEvidenceJson(input.report, parseEvidenceRecord(existing.evidenceJson), {
-          status: input.verdict.passed ? 'passed' : 'failed',
-          failureReason: input.verdict.failureReason,
-          fieldsConfirmed: input.verdict.fieldsConfirmed,
-          fieldsTotal: input.verdict.fieldsTotal,
-          locationOk: input.verdict.locationOk,
-          optionsOk: input.verdict.optionsOk,
-          dependenciesOk: input.verdict.dependenciesOk,
-          photosOk: input.verdict.photosOk,
-          nativeFormValid: input.verdict.nativeFormValid,
-          groupsStageRecognized: input.verdict.groupsStageRecognized,
-        }),
-        existing.id,
-      )
+      const parsedExisting = parseEvidenceRecord(existing.evidenceJson)
+      const reportedBuild = sanitizeBuildIdentity({
+        selectorConfigVersion: cleanSelectorVersion,
+        executionEngineVersion: input.report.executionEngineVersion,
+        evidenceContractVersion: input.report.evidenceContractVersion,
+        buildFingerprint: input.report.buildFingerprint,
+        buildCommit: input.report.buildCommit,
+      })
+      const existingExecId = asRecord(parsedExisting.executionIdentity) || {}
+      const reportExecId = asRecord(input.report.executionIdentity) || {}
+      const mergedExecutionIdentity = {
+        ...existingExecId,
+        ...reportExecId,
+        commandUid: input.commandUid,
+        jobId: input.jobId,
+        accountId: input.accountId,
+        commandPurpose: 'draft_validation',
+      }
+      const persistedEvidenceJson = validationEvidenceJson(input.report, parsedExisting, {
+        status: input.verdict.passed ? 'passed' : 'failed',
+        failureReason: input.verdict.failureReason,
+        failureDomain: input.verdict.failureDomain || '',
+        fieldsConfirmed: input.verdict.fieldsConfirmed,
+        fieldsTotal: input.verdict.fieldsTotal,
+        locationOk: input.verdict.locationOk,
+        optionsOk: input.verdict.optionsOk,
+        dependenciesOk: input.verdict.dependenciesOk,
+        photosOk: input.verdict.photosOk,
+        nativeFormValid: input.verdict.nativeFormValid,
+        groupsStageRecognized: input.verdict.groupsStageRecognized,
+        groupsSelectionConfirmed: input.verdict.groupsSelectionConfirmed,
+        executionIdentity: mergedExecutionIdentity,
+      })
+      if (hasValidationBuildColumns(db)) {
+        db.prepare(
+          `UPDATE selector_recovery_validations
+           SET status=?,loaded_selector_version=CASE WHEN ?!=0 AND ?!='' THEN ? ELSE loaded_selector_version END,
+               extension_version=CASE WHEN ?!='' THEN ? ELSE extension_version END,
+               execution_engine_version=CASE WHEN ?!='' THEN ? ELSE execution_engine_version END,
+               evidence_contract_version=CASE WHEN ?!='' THEN ? ELSE evidence_contract_version END,
+               build_fingerprint=CASE WHEN ?!='' THEN ? ELSE build_fingerprint END,
+               failure_domain=CASE WHEN ?!='' THEN ? ELSE failure_domain END,
+               fields_confirmed=?,fields_total=?,location_ok=?,options_ok=?,dependencies_ok=?,
+               photos_ok=?,native_form_valid=?,groups_stage_recognized=?,missing_fields=?,
+               failure_reason=?,evidence_json=?,completed_at=CURRENT_TIMESTAMP
+           WHERE id=?`,
+        ).run(
+          input.verdict.passed ? 'passed' : 'failed',
+          input.verdict.passed ? 1 : 0,
+          cleanSelectorVersion,
+          cleanSelectorVersion,
+          cleanExtVersion,
+          cleanExtVersion,
+          reportedBuild.executionEngineVersion || '',
+          reportedBuild.executionEngineVersion || '',
+          reportedBuild.evidenceContractVersion || '',
+          reportedBuild.evidenceContractVersion || '',
+          reportedBuild.buildFingerprint || '',
+          reportedBuild.buildFingerprint || '',
+          input.verdict.failureDomain || '',
+          input.verdict.failureDomain || '',
+          input.verdict.fieldsConfirmed,
+          input.verdict.fieldsTotal,
+          input.verdict.locationOk ? 1 : 0,
+          input.verdict.optionsOk ? 1 : 0,
+          input.verdict.dependenciesOk ? 1 : 0,
+          input.verdict.photosOk ? 1 : 0,
+          input.verdict.nativeFormValid ? 1 : 0,
+          input.verdict.groupsStageRecognized ? 1 : 0,
+          JSON.stringify(input.verdict.missingFields),
+          input.verdict.failureReason,
+          persistedEvidenceJson,
+          existing.id,
+        )
+      } else {
+        db.prepare(
+          `UPDATE selector_recovery_validations
+           SET status=?,loaded_selector_version=CASE WHEN ?!=0 AND ?!='' THEN ? ELSE loaded_selector_version END,
+               extension_version=CASE WHEN ?!='' THEN ? ELSE extension_version END,
+               fields_confirmed=?,fields_total=?,location_ok=?,options_ok=?,dependencies_ok=?,
+               photos_ok=?,native_form_valid=?,groups_stage_recognized=?,missing_fields=?,
+               failure_reason=?,evidence_json=?,completed_at=CURRENT_TIMESTAMP
+           WHERE id=?`,
+        ).run(
+          input.verdict.passed ? 'passed' : 'failed',
+          input.verdict.passed ? 1 : 0,
+          cleanSelectorVersion,
+          cleanSelectorVersion,
+          cleanExtVersion,
+          cleanExtVersion,
+          input.verdict.fieldsConfirmed,
+          input.verdict.fieldsTotal,
+          input.verdict.locationOk ? 1 : 0,
+          input.verdict.optionsOk ? 1 : 0,
+          input.verdict.dependenciesOk ? 1 : 0,
+          input.verdict.photosOk ? 1 : 0,
+          input.verdict.nativeFormValid ? 1 : 0,
+          input.verdict.groupsStageRecognized ? 1 : 0,
+          JSON.stringify(input.verdict.missingFields),
+          input.verdict.failureReason,
+          persistedEvidenceJson,
+          existing.id,
+        )
+      }
     }
   }
 
@@ -2499,10 +3477,19 @@ export function completeDraftValidationInTx(
     }
   }
 
-  // Validation failed: preserve protective pause/block and original failed selector baseline
-  // while tracking bounded recovery attempts per candidate selector version.
+  // Validation failed: preserve protective pause/block, original failed selector baseline,
+  // AND any prior isolated_exhausted state (so a failed validation never clobbers isolation!).
   const nextJobStatus: 'pending' | 'awaiting_confirmation' =
     input.preValidationStatus === 'pending' ? 'pending' : 'awaiting_confirmation'
+  const priorRecoveryState = readPriorRecoveryStateForCommand(
+    db,
+    input.organizationId,
+    input.commandUid,
+  )
+  const restoredRecoveryState =
+    priorRecoveryState === 'isolated_exhausted' && nextJobStatus === 'awaiting_confirmation'
+      ? 'isolated_exhausted'
+      : 'validation_failed'
 
   if (hasRecoveryColumns(db)) {
     db.prepare(
@@ -2511,13 +3498,14 @@ export function completeDraftValidationInTx(
            last_lease_token=COALESCE(lease_token,last_lease_token),
            lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
            execution_stage='',execution_stage_updated_at=NULL,
-           recovery_state='validation_failed',recovery_attempts=COALESCE(recovery_attempts,0)+1,
+           recovery_state=?,recovery_attempts=COALESCE(recovery_attempts,0)+1,
            last_recovery_at=CURRENT_TIMESTAMP,last_recovery_selector_version=?,
            updated_at=CURRENT_TIMESTAMP
        WHERE id=? AND organization_id=?`,
     ).run(
       nextJobStatus,
       cleanExtVersion.slice(0, 30),
+      restoredRecoveryState,
       cleanSelectorVersion,
       input.jobId,
       input.organizationId,

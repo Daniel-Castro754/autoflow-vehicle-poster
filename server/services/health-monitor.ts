@@ -19,7 +19,7 @@ import {
   STAGE_TIMEOUT_MAX_SECONDS,
 } from './central-orchestrator.ts'
 import { fullHistoryPublicationMayExist } from './execution-reconciliation.ts'
-import { abortDraftValidationInTx } from './selector-recovery.ts'
+import { abortDraftValidationInTx, readPriorRecoveryStateForCommand } from './selector-recovery.ts'
 import { centralManagedIfConfigured } from './autonomy-guard.ts'
 import { calculateBackoff } from '../lib/retry.ts'
 import {
@@ -477,8 +477,16 @@ export async function runHealthCheck(
           if (isDraftValidationJob) {
             const restoreStatus =
               job.recoveryState === 'validating_pending' ? 'pending' : 'awaiting_confirmation'
+            const priorRecoveryState = activeDraftCmd?.commandUid
+              ? readPriorRecoveryStateForCommand(db, job.organizationId, activeDraftCmd.commandUid)
+              : ''
+            const restoredRecoveryState =
+              priorRecoveryState === 'isolated_exhausted' &&
+              restoreStatus === 'awaiting_confirmation'
+                ? 'isolated_exhausted'
+                : 'validation_failed'
             const recoverySql = recoveryStateTracking
-              ? ", recovery_state = 'validation_failed', recovery_attempts = COALESCE(recovery_attempts, 0) + 1, last_recovery_at = CURRENT_TIMESTAMP"
+              ? `, recovery_state = '${restoredRecoveryState}', recovery_attempts = COALESCE(recovery_attempts, 0) + 1, last_recovery_at = CURRENT_TIMESTAMP`
               : ''
             const draftUpdated = db
               .prepare(

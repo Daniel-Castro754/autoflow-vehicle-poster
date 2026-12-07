@@ -155,6 +155,87 @@ export function operationalHealth(db: DatabaseSync, organizationId: number) {
     WHERE s.organization_id=?`,
     )
     .get(organizationId)
+  const openIncidentsCount = (() => {
+    try {
+      const row = db
+        .prepare(
+          `SELECT COUNT(*) c, COALESCE(SUM(severity='critical'),0) critical
+           FROM operational_incidents
+           WHERE organization_id=? AND status IN ('open','acknowledged')`,
+        )
+        .get(organizationId) as { c?: number; critical?: number } | undefined
+      return { open: Number(row?.c) || 0, critical: Number(row?.critical) || 0 }
+    } catch {
+      return { open: 0, critical: 0 }
+    }
+  })()
+  const validationHealth = (() => {
+    try {
+      const row = db
+        .prepare(
+          `SELECT COUNT(*) total,
+            COALESCE(SUM(status='passed'),0) passed,
+            COALESCE(SUM(status='failed'),0) failed,
+            COALESCE(SUM(status='aborted'),0) aborted,
+            COALESCE(SUM(status IN ('passed','failed','aborted') AND json_valid(evidence_json)=0),0) invalidEvidence
+           FROM selector_recovery_validations
+           WHERE organization_id=?`,
+        )
+        .get(organizationId) as
+        | {
+            total?: number
+            passed?: number
+            failed?: number
+            aborted?: number
+            invalidEvidence?: number
+          }
+        | undefined
+      return {
+        total: Number(row?.total) || 0,
+        passed: Number(row?.passed) || 0,
+        failed: Number(row?.failed) || 0,
+        aborted: Number(row?.aborted) || 0,
+        invalidEvidence: Number(row?.invalidEvidence) || 0,
+      }
+    } catch {
+      return { total: 0, passed: 0, failed: 0, aborted: 0, invalidEvidence: 0 }
+    }
+  })()
+  const healthDomains = {
+    infrastructure: { ok: true, component: 'api_and_sqlite' },
+    executors: {
+      ok: accounts.every((account) => !account.automationPaused),
+      totalAccounts: accounts.length,
+      pausedAccounts: accounts.filter((account) => Boolean(account.automationPaused)).length,
+    },
+    selectors: {
+      ok: selectorSummary.severe === 0,
+      checks24h: selectorSummary.checks,
+      severe24h: selectorSummary.severe,
+      averageSuccessRate: selectorSummary.averageSuccessRate,
+      note: 'Indicador isolado de detecção de controles no DOM; não equivale à saúde operacional integral.',
+    },
+    executions: {
+      ok:
+        health.stuckJobsCount === 0 &&
+        health.slowJobsCount === 0 &&
+        health.expiredLeasesCount === 0 &&
+        health.recentErrorsCount < 5,
+      stuckJobsCount: health.stuckJobsCount,
+      slowJobsCount: health.slowJobsCount,
+      expiredLeasesCount: health.expiredLeasesCount,
+      recentErrorsCount: health.recentErrorsCount,
+    },
+    validations: {
+      ok: validationHealth.failed === 0 && validationHealth.invalidEvidence === 0,
+      ...validationHealth,
+    },
+    incidents: {
+      ok: openIncidentsCount.critical === 0,
+      open: openIncidentsCount.open,
+      critical: openIncidentsCount.critical,
+    },
+  }
   return {
     timestamp: new Date().toISOString(),
     healthy:
@@ -163,6 +244,12 @@ export function operationalHealth(db: DatabaseSync, organizationId: number) {
       health.expiredLeasesCount === 0 &&
       health.recentErrorsCount < 5 &&
       accounts.every((account) => !account.automationPaused),
+    overallOperationalHealthy:
+      healthDomains.executors.ok &&
+      healthDomains.selectors.ok &&
+      healthDomains.executions.ok &&
+      healthDomains.incidents.ok,
+    healthDomains,
     ...health,
     ...events,
     jobs,
