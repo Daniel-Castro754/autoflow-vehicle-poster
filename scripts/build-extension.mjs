@@ -331,18 +331,22 @@ function crc32(buffer) {
   for (const byte of buffer) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8)
   return (crc ^ 0xffffffff) >>> 0
 }
-function dosDateTime(date = new Date()) {
-  const year = Math.max(1980, date.getFullYear())
+const DETERMINISTIC_ZIP_DATE = new Date('2026-01-01T00:00:00Z')
+function dosDateTime(date = DETERMINISTIC_ZIP_DATE) {
+  const year = Math.max(1980, date.getUTCFullYear())
   return {
-    time: (date.getHours() << 11) | (date.getMinutes() << 5) | Math.floor(date.getSeconds() / 2),
-    date: ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate(),
+    time:
+      (date.getUTCHours() << 11) |
+      (date.getUTCMinutes() << 5) |
+      Math.floor(date.getUTCSeconds() / 2),
+    date: ((year - 1980) << 9) | ((date.getUTCMonth() + 1) << 5) | date.getUTCDate(),
   }
 }
 
 const localParts = []
 const centralParts = []
 let offset = 0
-const stamp = dosDateTime()
+const stamp = dosDateTime(DETERMINISTIC_ZIP_DATE)
 // Package directly from stageDir so build-info.js and build-manifest.json are inside the ZIP.
 for (const path of await walkSorted(stageDir)) {
   const data = await readFile(path)

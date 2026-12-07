@@ -7,15 +7,23 @@ import {
 } from './build-identity.ts'
 import { classifyJobReconciliation } from './execution-reconciliation.ts'
 import { classifyUnresolvedJobBlocking } from './job-lifecycle.ts'
+import { inferIncidentTaxonomy } from './operational-incidents.ts'
+import { operationalHealth } from './operational-health.ts'
+import { parseSqliteTimestamp } from './profile-capacity.ts'
+import { inspectValidationEvidenceIntegrity } from './selector-recovery.ts'
 
 // Consolidated, strictly read-only operational diagnostics.
 // Never mutates database state, leases, policies, pauses, or incidents.
+// Strictly sanitized: never exposes cookies, tokens, credentials, API keys,
+// auth headers, or secret reservation/lease tokens.
 export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizationId: number) {
-  const generatedAt = new Date().toISOString()
+  const nowMs = Date.now()
+  const generatedAt = new Date(nowMs).toISOString()
   const serverCommit = getServerBuildCommit()
   const expectedExtensionBuild = getExpectedExtensionBuildIdentity()
   const extensionDistributionSync = verifyExtensionDistributionSync()
   const autonomy = autonomyPolicyReport(db, organizationId)
+  const opHealth = operationalHealth(db, organizationId)
 
   const schemaVersion = (() => {
     try {
@@ -45,6 +53,36 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
     }
   })()
 
+  const effectiveConfig = (() => {
+    try {
+      const row = db
+        .prepare(
+          `SELECT autopilot_enabled autopilotEnabled, auto_publish autoPublish,
+                  auto_retry autoRetry, max_retries maxRetries,
+                  stuck_timeout_minutes stuckTimeoutMinutes,
+                  execution_interval_minutes executionIntervalMinutes,
+                  daily_limit dailyLimit
+           FROM organization_settings WHERE organization_id=?`,
+        )
+        .get(organizationId) as Record<string, unknown> | undefined
+      return {
+        autopilotEnabled: Boolean(row?.autopilotEnabled),
+        autoPublish: Boolean(row?.autoPublish),
+        autoRetry: Boolean(row?.autoRetry),
+        maxRetries: Number(row?.maxRetries ?? 3),
+        stuckTimeoutMinutes: Number(row?.stuckTimeoutMinutes ?? 15),
+        executionIntervalMinutes: Number(row?.executionIntervalMinutes ?? 25),
+        dailyLimit: Number(row?.dailyLimit ?? 10),
+        centralManaged: autonomy.orchestrationMode === 'server_dispatched',
+        policyEnabled: autonomy.enabled,
+        policyRevision: autonomy.revision,
+        draftValidationCanPublish: false,
+      }
+    } catch {
+      return null
+    }
+  })()
+
   const jobCountsRaw = db
     .prepare(
       `SELECT status, COUNT(*) count FROM publication_jobs WHERE organization_id=? GROUP BY status`,
@@ -52,12 +90,30 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
     .all(organizationId) as Array<{ status: string; count: number }>
   const jobCounts = Object.fromEntries(jobCountsRaw.map((row) => [row.status, row.count]))
 
+  const jobCols = (() => {
+    try {
+      return new Set(
+        (db.prepare('PRAGMA table_info(publication_jobs)').all() as Array<{ name: string }>).map(
+          (c) => c.name,
+        ),
+      )
+    } catch {
+      return new Set<string>()
+    }
+  })()
+  const hasJobBuildCols = jobCols.has('build_fingerprint')
+  const hasJobStageCols = jobCols.has('execution_stage')
+
   const unresolvedJobs = db
     .prepare(
       `SELECT j.id, j.social_account_id accountId, a.label accountLabel, j.vehicle_id vehicleId,
-        j.status, j.retry_count retryCount, COALESCE(j.max_retries, s.max_retries, 3) maxRetries,
-        COALESCE(j.recovery_state,'') recoveryState, j.error_code errorCode,
-        j.selector_config_version selectorConfigVersion, j.updated_at updatedAt,
+        j.status, j.attempt_count attemptCount, j.retry_count retryCount,
+        COALESCE(j.max_retries, s.max_retries, 3) maxRetries,
+        COALESCE(j.recovery_state,'') recoveryState, COALESCE(j.recovery_attempts,0) recoveryAttempts,
+        j.error_code errorCode, j.selector_config_version selectorConfigVersion,
+        ${hasJobBuildCols ? "COALESCE(j.execution_engine_version,'') executionEngineVersion, COALESCE(j.evidence_contract_version,'') evidenceContractVersion, COALESCE(j.build_fingerprint,'') buildFingerprint," : "'' executionEngineVersion, '' evidenceContractVersion, '' buildFingerprint,"}
+        ${hasJobStageCols ? "COALESCE(j.execution_stage,'') executionStage, j.execution_stage_updated_at executionStageUpdatedAt, j.last_heartbeat_at lastHeartbeatAt," : "'' executionStage, NULL executionStageUpdatedAt, NULL lastHeartbeatAt,"}
+        j.started_at startedAt, j.updated_at updatedAt,
         CASE WHEN j.lease_expires_at IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP THEN 1 ELSE 0 END hasActiveLease
        FROM publication_jobs j
        LEFT JOIN social_accounts a ON a.id=j.social_account_id AND a.organization_id=j.organization_id
@@ -74,11 +130,20 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
     accountLabel: string | null
     vehicleId: number
     status: string
+    attemptCount: number
     retryCount: number
     maxRetries: number
     recoveryState: string
+    recoveryAttempts: number
     errorCode: string | null
     selectorConfigVersion: string | null
+    executionEngineVersion: string
+    evidenceContractVersion: string
+    buildFingerprint: string
+    executionStage: string
+    executionStageUpdatedAt: string | null
+    lastHeartbeatAt: string | null
+    startedAt: string | null
     updatedAt: string
     hasActiveLease: number
   }>
@@ -90,6 +155,17 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
   const definitiveFailures: Array<Record<string, unknown>> = []
 
   for (const job of unresolvedJobs) {
+    const stageUpdatedMs = parseSqliteTimestamp(job.executionStageUpdatedAt)
+    const timeWithoutProgressSeconds =
+      job.status === 'filling' && stageUpdatedMs !== null
+        ? Math.max(0, Math.floor((nowMs - stageUpdatedMs) / 1000))
+        : null
+    const buildMeta = {
+      selectorConfigVersion: job.selectorConfigVersion || null,
+      executionEngineVersion: job.executionEngineVersion || null,
+      evidenceContractVersion: job.evidenceContractVersion || null,
+      buildFingerprint: job.buildFingerprint || null,
+    }
     if (job.status === 'error') {
       const exhausted = job.retryCount >= Math.max(1, job.maxRetries)
       const entry = {
@@ -98,9 +174,12 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
         accountLabel: job.accountLabel,
         vehicleId: job.vehicleId,
         status: job.status,
+        attemptCount: job.attemptCount,
         retryCount: job.retryCount,
         maxRetries: job.maxRetries,
+        recoveryAttempts: job.recoveryAttempts,
         errorCode: job.errorCode,
+        ...buildMeta,
         updatedAt: job.updatedAt,
       }
       if (exhausted) definitiveFailures.push(entry)
@@ -124,14 +203,20 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
       accountLabel: job.accountLabel,
       vehicleId: job.vehicleId,
       status: job.status,
+      attemptCount: job.attemptCount,
       retryCount: job.retryCount,
       maxRetries: job.maxRetries,
       recoveryState: job.recoveryState || null,
+      recoveryAttempts: job.recoveryAttempts,
+      executionStage: job.executionStage || null,
+      lastHeartbeatAt: job.lastHeartbeatAt || null,
+      timeWithoutProgressSeconds,
+      hasActiveLease: job.hasActiveLease === 1,
       blockingKind: decision.blocking,
       blocksOtherVehicles: decision.blocksOtherVehicles,
       classification: reconciliation?.classification ?? null,
       publicationMayExist: reconciliation?.publicationMayExist ?? false,
-      selectorConfigVersion: job.selectorConfigVersion || null,
+      ...buildMeta,
       reason: decision.reason,
       updatedAt: job.updatedAt,
     }
@@ -160,7 +245,10 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
             ? `SELECT c.command_uid commandUid, c.social_account_id accountId, a.label accountLabel,
                 c.publication_job_id jobId, c.command_purpose commandPurpose, c.autonomy_mode autonomyMode,
                 c.auto_publish autoPublish, c.delivery_state deliveryState, c.ack_state ackState,
+                c.stage, c.stage_updated_at stageUpdatedAt, c.last_heartbeat_at lastHeartbeatAt,
+                c.max_execution_deadline_at maxExecutionDeadlineAt,
                 c.selector_config_version selectorConfigVersion, c.execution_engine_version executionEngineVersion,
+                c.evidence_contract_version evidenceContractVersion, c.build_commit buildCommit,
                 c.build_fingerprint buildFingerprint, c.decision_reason decisionReason,
                 c.created_at createdAt, c.started_at startedAt, c.completed_at completedAt
                FROM central_execution_commands c
@@ -170,6 +258,8 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
             : `SELECT c.command_uid commandUid, c.social_account_id accountId, a.label accountLabel,
                 c.publication_job_id jobId, c.command_purpose commandPurpose, c.autonomy_mode autonomyMode,
                 c.auto_publish autoPublish, c.delivery_state deliveryState, c.ack_state ackState,
+                c.stage, c.stage_updated_at stageUpdatedAt, c.last_heartbeat_at lastHeartbeatAt,
+                c.max_execution_deadline_at maxExecutionDeadlineAt,
                 c.selector_config_version selectorConfigVersion, c.decision_reason decisionReason,
                 c.created_at createdAt, c.started_at startedAt, c.completed_at completedAt
                FROM central_execution_commands c
@@ -177,9 +267,51 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
                WHERE c.organization_id=?
                ORDER BY c.id DESC LIMIT 20`,
         )
-        .all(organizationId)
+        .all(organizationId) as Array<Record<string, unknown>>
     } catch {
       return []
+    }
+  })()
+
+  const lastRejectedCommand =
+    recentCommands.find((cmd) =>
+      ['rejected', 'revoked', 'expired', 'error', 'fenced'].includes(
+        String(cmd.deliveryState || ''),
+      ),
+    ) || null
+
+  const evidenceIntegritySummary = (() => {
+    try {
+      const row = db
+        .prepare(
+          `SELECT COUNT(*) totalClosed,
+            COALESCE(SUM(json_valid(evidence_json)=1),0) validJsonCount,
+            COALESCE(SUM(json_valid(evidence_json)=0),0) invalidJsonCount,
+            COALESCE(SUM(CASE WHEN json_valid(evidence_json)=1 AND json_extract(evidence_json,'$.compaction.compacted')=1 THEN 1 ELSE 0 END),0) compactedCount
+           FROM selector_recovery_validations
+           WHERE organization_id=? AND status IN ('passed','failed','aborted')`,
+        )
+        .get(organizationId) as
+        | {
+            totalClosed?: number
+            validJsonCount?: number
+            invalidJsonCount?: number
+            compactedCount?: number
+          }
+        | undefined
+      return {
+        totalClosedValidations: Number(row?.totalClosed) || 0,
+        validJsonCount: Number(row?.validJsonCount) || 0,
+        invalidJsonCount: Number(row?.invalidJsonCount) || 0,
+        compactedCount: Number(row?.compactedCount) || 0,
+      }
+    } catch {
+      return {
+        totalClosedValidations: 0,
+        validJsonCount: 0,
+        invalidJsonCount: 0,
+        compactedCount: 0,
+      }
     }
   })()
 
@@ -189,7 +321,7 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
         name: string
       }>
       const hasBuildCols = cols.some((c) => c.name === 'budget_key')
-      return db
+      const rows = db
         .prepare(
           hasBuildCols
             ? `SELECT id, social_account_id accountId, publication_job_id jobId, command_uid commandUid,
@@ -198,8 +330,11 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
                 evidence_contract_version evidenceContractVersion, build_fingerprint buildFingerprint,
                 budget_key budgetKey, failure_domain failureDomain, status,
                 fields_confirmed fieldsConfirmed, fields_total fieldsTotal,
-                location_ok locationOk, photos_ok photosOk, groups_stage_recognized groupsStageRecognized,
-                failure_reason failureReason, started_at startedAt, completed_at completedAt
+                location_ok locationOk, options_ok optionsOk, dependencies_ok dependenciesOk,
+                photos_ok photosOk, native_form_valid nativeFormValid,
+                groups_stage_recognized groupsStageRecognized, missing_fields missingFields,
+                failure_reason failureReason, evidence_json evidenceJson,
+                started_at startedAt, completed_at completedAt, created_at createdAt
                FROM selector_recovery_validations
                WHERE organization_id=?
                ORDER BY id DESC LIMIT 20`
@@ -207,13 +342,47 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
                 previous_selector_version previousSelectorVersion, loaded_selector_version loadedSelectorVersion,
                 extension_version extensionVersion, status,
                 fields_confirmed fieldsConfirmed, fields_total fieldsTotal,
-                location_ok locationOk, photos_ok photosOk, groups_stage_recognized groupsStageRecognized,
-                failure_reason failureReason, started_at startedAt, completed_at completedAt
+                location_ok locationOk, options_ok optionsOk, dependencies_ok dependenciesOk,
+                photos_ok photosOk, native_form_valid nativeFormValid,
+                groups_stage_recognized groupsStageRecognized, missing_fields missingFields,
+                failure_reason failureReason, evidence_json evidenceJson,
+                started_at startedAt, completed_at completedAt, created_at createdAt
                FROM selector_recovery_validations
                WHERE organization_id=?
                ORDER BY id DESC LIMIT 20`,
         )
-        .all(organizationId)
+        .all(organizationId) as Array<Record<string, unknown>>
+
+      return rows.map((row): Record<string, unknown> => {
+        const integrity = inspectValidationEvidenceIntegrity(db, organizationId, {
+          id: Number(row.id),
+          socialAccountId: Number(row.accountId),
+          publicationJobId: Number(row.jobId),
+          commandUid: String(row.commandUid || ''),
+          evidenceJson: String(row.evidenceJson || ''),
+          startedAt: typeof row.startedAt === 'string' ? row.startedAt : null,
+          completedAt: typeof row.completedAt === 'string' ? row.completedAt : null,
+          createdAt: typeof row.createdAt === 'string' ? row.createdAt : null,
+        })
+        const rest = { ...row }
+        delete rest.evidenceJson
+        return {
+          ...rest,
+          evidenceIntegrity: {
+            evidenceValid: integrity.evidenceValid,
+            evidenceBytes: integrity.evidenceBytes,
+            evidenceLength: integrity.evidenceLength,
+            compacted: integrity.compacted,
+            compactionLevel: integrity.compactionLevel,
+            omittedFields: integrity.omittedFields,
+            omittedCounts: integrity.omittedCounts,
+            missingEssentialKeys: integrity.missingEssentialKeys,
+            unrecoverableFields: integrity.unrecoverableFields,
+            correlatedEventsCount: integrity.reconciledFromEvents.correlatedEvents.length,
+            commandFound: integrity.reconciledFromEvents.commandFound,
+          },
+        }
+      })
     } catch {
       return []
     }
@@ -225,7 +394,7 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
         name: string
       }>
       const hasMeta = cols.some((c) => c.name === 'category')
-      return db
+      const rows = db
         .prepare(
           hasMeta
             ? `SELECT id, publication_job_id jobId, kind, severity, status, summary,
@@ -243,7 +412,18 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
                ORDER BY CASE severity WHEN 'critical' THEN 0 ELSE 1 END, last_seen_at DESC
                LIMIT 50`,
         )
-        .all(organizationId)
+        .all(organizationId) as Array<Record<string, unknown>>
+      return rows.map((row): Record<string, unknown> => {
+        const inferred = inferIncidentTaxonomy(String(row.kind || ''))
+        const hasCat = typeof row.category === 'string' && row.category.trim().length > 0
+        const hasComp = typeof row.component === 'string' && row.component.trim().length > 0
+        return {
+          ...row,
+          category: hasCat ? row.category : inferred.category,
+          component: hasComp ? row.component : inferred.component,
+          legacyUnclassified: !hasCat || !hasComp,
+        }
+      })
     } catch {
       return []
     }
@@ -272,8 +452,28 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
     queue: p.executor.queue,
   }))
 
+  // Safe non-sensitive execution correlation index for matching future operational recordings
+  // to the exact job, command, validation, profile, build and UTC timestamp.
+  const executionCorrelation = recentCommands.slice(0, 10).map((cmd) => {
+    const val = recentValidations.find((v) => v.commandUid === cmd.commandUid) || null
+    return {
+      commandUid: cmd.commandUid,
+      jobId: cmd.jobId,
+      validationId: val ? val.id : null,
+      accountId: cmd.accountId,
+      profileLabel: cmd.accountLabel || null,
+      commandPurpose: cmd.commandPurpose || 'publish',
+      buildFingerprint: cmd.buildFingerprint || null,
+      stage: cmd.stage || null,
+      deliveryState: cmd.deliveryState || null,
+      startedAt: cmd.startedAt || null,
+      completedAt: cmd.completedAt || null,
+    }
+  })
+
   return {
     readOnly: true,
+    sanitizedExport: true,
     generatedAt,
     serverCommit,
     expectedExtensionBuild,
@@ -283,6 +483,9 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
       integrityOk: quickCheck,
       journalMode,
     },
+    effectiveConfig,
+    healthDomains: opHealth.healthDomains,
+    evidenceIntegrity: evidenceIntegritySummary,
     autonomy: {
       orchestrationMode: autonomy.orchestrationMode,
       enforcement: autonomy.enforcement,
@@ -304,8 +507,10 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
       recoverableFailures,
       definitiveFailures,
     },
+    lastRejectedCommand,
     recentCommands,
     recentValidations,
     openIncidents,
+    executionCorrelation,
   }
 }

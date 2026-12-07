@@ -24,6 +24,13 @@ export function handleOperationsRoute(
       })
       return true
     }
+    if (url.searchParams.get('download') === '1' || url.searchParams.get('format') === 'export') {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="autoflow-diagnostics-${stamp}.json"`,
+      )
+    }
     send(res, 200, consolidatedOperationalDiagnostics(db, auth.organizationId))
     return true
   }
