@@ -1,14 +1,32 @@
-export function readPublicationReport(value: unknown): Record<string, unknown> {
+export function inspectPublicationReport(value: unknown): {
+  report: Record<string, unknown>
+  evidenceValid: boolean
+  rawLength: number
+} {
   if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return { report: {}, evidenceValid: true, rawLength: 0 }
     try {
-      value = JSON.parse(value)
+      const parsed = JSON.parse(value)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return {
+          report: parsed as Record<string, unknown>,
+          evidenceValid: true,
+          rawLength: value.length,
+        }
+      }
+      return { report: {}, evidenceValid: false, rawLength: value.length }
     } catch {
-      return {}
+      return { report: {}, evidenceValid: false, rawLength: value.length }
     }
   }
   return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {}
+    ? { report: value as Record<string, unknown>, evidenceValid: true, rawLength: 0 }
+    : { report: {}, evidenceValid: value == null, rawLength: 0 }
+}
+
+export function readPublicationReport(value: unknown): Record<string, unknown> {
+  return inspectPublicationReport(value).report
 }
 
 export function publicationMayExist(job: { publishAttemptAt?: unknown; fillReport?: unknown }) {
@@ -42,7 +60,10 @@ export function ambiguousPublicationReport(value: unknown) {
 
 const RECOVERABLE_GROUP_FAILURES = new Set([
   'identity_ambiguous',
+  'ambiguous_identity',
+  'identity_unobservable',
   'identity_mismatch',
+  'confirmation_unknown',
   'not_confirmed',
   'not_found',
   'selection_unverified',
@@ -51,6 +72,7 @@ const RECOVERABLE_GROUP_FAILURES = new Set([
 const NON_RECOVERABLE_GROUP_FAILURES = new Set([
   'limit_reached',
   'permission_denied',
+  'platform_restricted',
   'restricted',
   'unavailable',
 ])
@@ -79,7 +101,8 @@ export function groupSelectionReview(
       expected > 0 &&
       Number.isSafeInteger(confirmed) &&
       confirmed < expected) ||
-    statuses.some((status) => RECOVERABLE_GROUP_FAILURES.has(status))
+    statuses.some((status) => RECOVERABLE_GROUP_FAILURES.has(status)) ||
+    statuses.some((status) => status !== 'confirmed')
   )
     return 'recoverable'
   return null

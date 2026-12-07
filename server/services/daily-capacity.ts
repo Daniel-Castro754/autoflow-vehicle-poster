@@ -15,7 +15,7 @@ export function dailyExecutionAttempts(
      JOIN publication_jobs j ON j.id=e.publication_job_id AND j.organization_id=e.organization_id
      WHERE e.organization_id=? AND e.event_type='filling_started'
        AND autoflow_day(e.created_at)=autoflow_day(CURRENT_TIMESTAMP)
-       AND COALESCE(CAST(json_extract(e.details,'$.accountId') AS INTEGER),j.social_account_id)=?`,
+       AND COALESCE(CASE WHEN json_valid(e.details)=1 THEN CAST(json_extract(e.details,'$.accountId') AS INTEGER) ELSE NULL END,j.social_account_id)=?`,
     )
     .get(organizationId, accountId) as { count: number }
   return Number(row.count)

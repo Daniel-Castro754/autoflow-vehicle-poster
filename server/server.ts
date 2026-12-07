@@ -10,6 +10,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomBytes, timingSafeEqual, createHmac, createHash } from 'node:crypto'
 import { logger } from './lib/logger.ts'
+import { serializeBoundedJsonString } from './lib/bounded-json.ts'
 import { startGroupCurationWorker } from './services/group-curation-worker.ts'
 import { runHealthCheck, startHealthMonitor, stopHealthMonitor } from './services/health-monitor.ts'
 import { expireStaleExecutionCommands } from './services/central-orchestrator.ts'
@@ -21,7 +22,11 @@ import { handleAutonomyPolicyRoute } from './routes/autonomy-policy.ts'
 import { handleBackupVerificationRoute } from './routes/backup-verification.ts'
 import { handleInterventionsRoute } from './routes/interventions.ts'
 import { recordOperationalSignal } from './services/operational-incidents.ts'
-import { requestIdFor, withRequestContext } from './lib/request-context.ts'
+import {
+  currentRequestCorrelation,
+  requestIdFor,
+  withRequestContext,
+} from './lib/request-context.ts'
 import { vehicleOptions } from './services/vehicle-input.ts'
 import { publicationDuplicateRisk as findPublicationDuplicateRisk } from './services/publication-policy.ts'
 import { createAccessControl } from './services/access-control.ts'
@@ -117,12 +122,20 @@ function recordJobEvent(
   fromAccountId: number | null = null,
   toAccountId: number | null = null,
 ) {
-  let serialized = '{}'
-  try {
-    serialized = JSON.stringify(details).slice(0, 8000)
-  } catch {
-    /* detalhes opcionais */
-  }
+  const serialized = serializeBoundedJsonString(details, 16_000, {
+    essentialKeys: [
+      'commandUid',
+      'accountId',
+      'jobId',
+      'validationId',
+      'buildFingerprint',
+      'selectorConfigVersion',
+      'expectedPhotoCount',
+      'authorizedGroupTargets',
+      'failureReason',
+      'status',
+    ],
+  })
   db.prepare(
     `INSERT INTO publication_job_events (organization_id,publication_job_id,event_type,from_account_id,to_account_id,created_by,details)
     VALUES (?,?,?,?,?,?,?)`,
@@ -644,8 +657,9 @@ const server = createServer((req, res) => {
   const requestId = requestIdFor(req.headers['x-request-id'])
   res.setHeader('X-Request-Id', requestId)
   const started = performance.now()
-  res.once('finish', () =>
-    withRequestContext(requestId, () => {
+  void withRequestContext(requestId, () => {
+    res.once('finish', () => {
+      const correlation = currentRequestCorrelation()
       logger.info('HTTP', 'Requisição concluída', {
         method: req.method,
         path: (req.url || '/')
@@ -654,10 +668,11 @@ const server = createServer((req, res) => {
           .slice(0, 160),
         status: res.statusCode,
         durationMs: Math.round(performance.now() - started),
+        ...(Object.keys(correlation).length ? { execution: correlation } : {}),
       })
-    }),
-  )
-  void withRequestContext(requestId, () => handleRequest(req, res))
+    })
+    return handleRequest(req, res)
+  })
 })
 server.on('close', () => {
   autopilotScheduler.stop()
