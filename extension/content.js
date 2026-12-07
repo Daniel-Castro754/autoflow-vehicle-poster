@@ -1620,6 +1620,8 @@
         exhausted: true,
         rowCount: Math.max(rows.length, maxSnapshot),
         tokens: rows.map((entry) => entry.tokens),
+        singleOption: rows.length === 1 ? rows[0].option || null : null,
+        singleCandidate: rows.length === 1 ? rows[0].candidate || null : null,
       })
       for (let windowIndex = 0; windowIndex < 120; windowIndex++) {
         if (Date.now() - started > 25000) return { timedOut: true }
@@ -1662,7 +1664,15 @@
             if (existing) {
               matchedInWindow.add(existing)
             } else {
-              const entry = { ...metrics, tokens: optionIdentityTokens(item) }
+              const matchedCandidate =
+                wanted.find((candidate) => sameName(optionLabelText(item), candidate.name)) ||
+                wanted[0]
+              const entry = {
+                ...metrics,
+                tokens: optionIdentityTokens(item),
+                option: item,
+                candidate: matchedCandidate,
+              }
               rows.push(entry)
               matchedInWindow.add(entry)
             }
@@ -1717,6 +1727,20 @@
         return { census, code: SELECTION_CODES.ambiguous }
       }
       result.duplicateCount = census.rowCount > 1 ? census.rowCount : 0
+      // Avoid a redundant second full-list scan when the unique option is still connected and visible.
+      if (
+        census.rowCount === 1 &&
+        census.singleOption &&
+        census.singleCandidate &&
+        census.singleOption.isConnected !== false &&
+        visible(census.singleOption)
+      ) {
+        return {
+          census,
+          candidate: census.singleCandidate,
+          code: await commit(census.singleOption, census.singleCandidate),
+        }
+      }
       const located = await scan(wanted)
       if (located.ambiguous) {
         result.duplicateCount = Math.max(result.duplicateCount, located.duplicateCount || 0)
@@ -3358,33 +3382,58 @@
         })
       : error
   }
-  function runtimeMessage(message) {
+  const RUNTIME_MESSAGE_TIMEOUT_MS = 45_000
+  function runtimeMessage(message, timeoutMs = RUNTIME_MESSAGE_TIMEOUT_MS) {
     return new Promise((resolve, reject) => {
+      let settled = false
+      let timer = null
+      const finish = (fn, value) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        fn(value)
+      }
       try {
         if (!chrome.runtime?.id)
           throw Object.assign(new Error('Extensão recarregada.'), { code: 'CONTEXT_INVALIDATED' })
         chrome.runtime.sendMessage(message, (response) => {
           try {
             const error = chrome.runtime.lastError
-            if (error) return reject(contextError(new Error(error.message)))
-            if (!response?.ok) return reject(new Error(response?.error || 'Falha na extensão.'))
-            resolve(response)
+            if (error) return finish(reject, contextError(new Error(error.message)))
+            if (!response?.ok)
+              return finish(reject, new Error(response?.error || 'Falha na extensão.'))
+            finish(resolve, response)
           } catch (error) {
-            reject(contextError(error))
+            finish(reject, contextError(error))
           }
         })
+        if (!settled && timeoutMs > 0) {
+          timer = setTimeout(() => {
+            if (settled) return
+            settled = true
+            reject(
+              Object.assign(new Error('Tempo limite ao aguardar resposta da extensão.'), {
+                code: 'RUNTIME_MESSAGE_TIMEOUT',
+              }),
+            )
+          }, timeoutMs)
+        }
       } catch (error) {
-        reject(contextError(error))
+        finish(reject, contextError(error))
       }
     })
   }
   let currentExecutionStage = 'initializing'
+  let executionCancelled = false
+  let executionCancelReason = ''
   function setExecutionStage(stage) {
     if (typeof stage === 'string' && /^[a-z0-9_-]{1,40}$/.test(stage)) {
       currentExecutionStage = stage
     }
   }
   function startExecutionActivity(task) {
+    executionCancelled = false
+    executionCancelReason = ''
     if (!task?.jobId || !task.documentId) return () => {}
     const executionDocument = task.document || location.pathname
     const startedAt = Date.now()
@@ -3397,22 +3446,33 @@
       if (stopped) return
       if (Date.now() - startedAt >= maxDurationMs) {
         stopped = true
+        executionCancelled = true
+        executionCancelReason = 'execution_deadline_exceeded'
         clearInterval(timer)
         return
       }
-      void runtimeMessage({
-        type: 'AUTOFLOW_EXECUTION_ACTIVITY',
-        jobId: task.jobId,
-        document: executionDocument,
-        documentId: task.documentId,
-        stage: currentExecutionStage,
-      }).catch((error) => {
+      void runtimeMessage(
+        {
+          type: 'AUTOFLOW_EXECUTION_ACTIVITY',
+          jobId: task.jobId,
+          document: executionDocument,
+          documentId: task.documentId,
+          stage: currentExecutionStage,
+        },
+        15_000,
+      ).catch((error) => {
         const msg = String(error?.message || '')
         if (
           error.code === 'CONTEXT_INVALIDATED' ||
           /Prazo máximo|expirou|tempo máximo/i.test(msg)
         ) {
           stopped = true
+          executionCancelled = true
+          executionCancelReason = /tempo máximo/i.test(msg)
+            ? 'stage_timeout_exceeded'
+            : /Prazo máximo/i.test(msg)
+              ? 'execution_deadline_exceeded'
+              : 'lease_rejected'
           clearInterval(timer)
         }
       })
@@ -4461,9 +4521,50 @@
     return Math.min(MAX_MARKETPLACE_GROUPS, Math.max(domChecked, uiCount))
   }
 
+  function rowVisibleGroupLabel(row) {
+    const rawLines = String(row?.innerText || row?.textContent || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    for (const line of rawLines) {
+      const norm = normalize(line)
+      if (!norm) continue
+      if (
+        /^(?:\d+(?:[.,]\d+)?\s*(?:mil|k|m|mi)?\s*(?:membros|members|miembros)|grupo\s+(?:publico|privado)|public\s+group|private\s+group)$/i.test(
+          norm,
+        )
+      )
+        continue
+      return line
+    }
+    return ''
+  }
+
+  function rowRestrictionReason(row) {
+    const text = normalize(String(row?.innerText || row?.textContent || ''))
+    if (!text) return ''
+    if (
+      text.includes('somente administradores') ||
+      text.includes('apenas administradores') ||
+      text.includes('admins only') ||
+      text.includes('aguardando aprovacao') ||
+      text.includes('pending approval') ||
+      text.includes('restrito') ||
+      text.includes('restricted') ||
+      text.includes('nao permitido') ||
+      text.includes('not allowed') ||
+      text.includes('nao e possivel publicar') ||
+      text.includes('cannot post')
+    ) {
+      return 'platform_restriction_text'
+    }
+    return ''
+  }
+
   function groupRow(target) {
     const matches = []
     const sameNameDifferentIdentity = []
+    const visibleWithoutIdMatches = []
     for (const checkbox of groupCheckboxes()) {
       let row = null
       let node = checkbox
@@ -4492,28 +4593,48 @@
       const distinctIds = [...new Set(observedIds)]
       const observedGroupId = distinctIds[0] || ''
       const rawName =
-        link?.innerText || link?.textContent || checkbox.getAttribute?.('aria-label') || ''
-      const observedName = normalize(String(rawName).trim())
+        link?.innerText ||
+        link?.textContent ||
+        checkbox.getAttribute?.('aria-label') ||
+        rowVisibleGroupLabel(row) ||
+        ''
+      const cleanRawName = String(rawName).trim()
+      const observedName = normalize(cleanRawName)
       const idMatch = Boolean(target.groupId && observedGroupId === target.groupId)
       const nameMatch = Boolean(
         !target.groupId && observedName && observedName === target.normalizedName,
       )
       if (distinctIds.length > 1) {
         if (idMatch || nameMatch || observedName === target.normalizedName) {
-          sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
+          sameNameDifferentIdentity.push({
+            checkbox,
+            row,
+            observedGroupId,
+            observedName: cleanRawName,
+          })
         }
         continue
       }
       if (idMatch || nameMatch) {
-        matches.push({ checkbox, row, observedGroupId, observedName })
-      } else if (
-        target.groupId &&
-        observedName &&
-        observedName === target.normalizedName &&
-        observedGroupId &&
-        observedGroupId !== target.groupId
-      ) {
-        sameNameDifferentIdentity.push({ checkbox, row, observedGroupId, observedName })
+        matches.push({ checkbox, row, observedGroupId, observedName: cleanRawName })
+      } else if (target.groupId && observedName && observedName === target.normalizedName) {
+        if (observedGroupId && observedGroupId !== target.groupId) {
+          sameNameDifferentIdentity.push({
+            checkbox,
+            row,
+            observedGroupId,
+            observedName: cleanRawName,
+          })
+        } else if (!observedGroupId) {
+          // Group is visually present with exact normalized name, but DOM exposes no group ID/link.
+          // NEVER treat visual presence as identity proof; report explicitly as identity_unobservable.
+          visibleWithoutIdMatches.push({
+            checkbox,
+            row,
+            observedGroupId: '',
+            observedName: cleanRawName,
+          })
+        }
       }
     }
     if (sameNameDifferentIdentity.length) {
@@ -4521,12 +4642,49 @@
     }
     if (matches.length === 1) return matches[0]
     if (matches.length > 1) return { ambiguous: true, candidates: matches }
+    if (visibleWithoutIdMatches.length === 1) {
+      return { identityUnobservable: true, candidates: visibleWithoutIdMatches }
+    }
+    if (visibleWithoutIdMatches.length > 1) {
+      return {
+        ambiguous: true,
+        identityUnobservable: true,
+        candidates: visibleWithoutIdMatches,
+      }
+    }
     return null
   }
 
   function groupsScroller() {
+    const checkboxes = groupCheckboxes()
+    const isScrollableY = (el) => {
+      if (!el || !visible(el) || el.scrollHeight <= el.clientHeight + 16) return false
+      if (typeof getComputedStyle === 'function') {
+        const overflowY = String(getComputedStyle(el)?.overflowY || '').toLowerCase()
+        if (overflowY === 'hidden' || overflowY === 'clip') return false
+      }
+      return true
+    }
+    if (checkboxes.length > 0) {
+      const ancestorCounts = new Map()
+      for (const cb of checkboxes) {
+        let node = cb.parentElement
+        for (let depth = 0; node && depth < 14; depth++, node = node.parentElement) {
+          if (!isScrollableY(node)) continue
+          ancestorCounts.set(node, (ancestorCounts.get(node) || 0) + 1)
+          break
+        }
+      }
+      if (ancestorCounts.size > 0) {
+        const best = [...ancestorCounts.entries()].sort((a, b) => {
+          if (b[1] !== a[1]) return b[1] - a[1]
+          return b[0].scrollHeight - b[0].clientHeight - (a[0].scrollHeight - a[0].clientHeight)
+        })[0]?.[0]
+        if (best) return best
+      }
+    }
     const candidates = [...document.querySelectorAll('div')].filter((element) => {
-      if (!visible(element) || element.scrollHeight <= element.clientHeight + 30) return false
+      if (!isScrollableY(element) || element.scrollHeight <= element.clientHeight + 30) return false
       const box = elementRect(element)
       return box.left < window.innerWidth * 0.45 && box.height > 180
     })
@@ -4747,19 +4905,46 @@
         const result = groupRow(target)
         return Boolean(result)
       })
+    let matchedByIdCount = 0
+    let visibleWithoutIdCount = 0
+    let ambiguousCount = 0
+    let restrictedCount = 0
+    let maxVisibleCheckboxes = groupCheckboxes().length
     for (let attempt = 0; attempt < 90 && unresolved.size > 0; attempt++) {
+      if (executionCancelled) break
+      maxVisibleCheckboxes = Math.max(maxVisibleCheckboxes, groupCheckboxes().length)
       for (const target of [...unresolved.values()]) {
         const match = groupRow(target)
         if (!match) continue
         unresolved.delete(target.raw)
         if (match.ambiguous) {
+          ambiguousCount++
           missing.push(target.raw)
           addOutcome(target, {
-            status: 'identity_ambiguous',
+            observedName: match.candidates?.[0]?.observedName || '',
+            observedGroupId: match.candidates?.[0]?.observedGroupId || '',
+            status: 'ambiguous_identity',
             identityMatched: false,
-            availability: 'ambiguous',
-            permission: 'unknown',
-            failureReason: 'identity_ambiguous',
+            availability: match.identityUnobservable ? 'visible_unverified' : 'ambiguous',
+            permission: 'unverified',
+            failureReason: match.identityUnobservable
+              ? 'ambiguous_group_name_without_dom_id'
+              : 'identity_ambiguous',
+          })
+          continue
+        }
+        if (match.identityUnobservable) {
+          visibleWithoutIdCount++
+          missing.push(target.raw)
+          const restricted = Boolean(rowRestrictionReason(match.candidates?.[0]?.row))
+          addOutcome(target, {
+            observedName: match.candidates?.[0]?.observedName || '',
+            observedGroupId: '',
+            status: 'identity_unobservable',
+            identityMatched: false,
+            availability: restricted ? 'restricted' : 'visible_unverified',
+            permission: restricted ? 'denied' : 'unverified',
+            failureReason: 'dom_group_id_missing',
           })
           continue
         }
@@ -4777,6 +4962,7 @@
           continue
         }
         if (checkboxState(match.checkbox) && !checkboxDisabled(match.checkbox)) {
+          matchedByIdCount++
           selected.push(target.raw)
           addOutcome(target, {
             observedGroupId: match.observedGroupId || '',
@@ -4789,16 +4975,35 @@
           })
           continue
         }
-        if (countSelectedGroups() >= MAX_MARKETPLACE_GROUPS || checkboxDisabled(match.checkbox)) {
-          limitReached = true
+        const atGroupCap = countSelectedGroups() >= MAX_MARKETPLACE_GROUPS
+        const controlDisabled = checkboxDisabled(match.checkbox)
+        const restriction = rowRestrictionReason(match.row)
+        if (atGroupCap || controlDisabled) {
+          if (atGroupCap) limitReached = true
+          if (restriction || (controlDisabled && !atGroupCap)) restrictedCount++
           missing.push(target.raw)
+          const outcomeStatus =
+            atGroupCap && !restriction
+              ? 'limit_reached'
+              : restriction
+                ? 'platform_restricted'
+                : 'permission_denied'
           addOutcome(target, {
             observedGroupId: match.observedGroupId || '',
-            status: checkboxDisabled(match.checkbox) ? 'permission_denied' : 'limit_reached',
+            observedName: match.observedName || '',
+            status: outcomeStatus,
             identityMatched: true,
-            availability: checkboxDisabled(match.checkbox) ? 'disabled' : 'limit',
-            permission: checkboxDisabled(match.checkbox) ? 'denied' : 'allowed',
-            failureReason: checkboxDisabled(match.checkbox) ? 'permission_denied' : 'limit_reached',
+            availability:
+              outcomeStatus === 'limit_reached'
+                ? 'limit'
+                : outcomeStatus === 'platform_restricted'
+                  ? 'restricted'
+                  : 'disabled',
+            permission: outcomeStatus === 'limit_reached' ? 'allowed' : 'denied',
+            failureReason:
+              outcomeStatus === 'limit_reached'
+                ? 'limit_reached'
+                : restriction || 'permission_denied',
           })
           continue
         }
@@ -4811,6 +5016,7 @@
             current &&
             !current.ambiguous &&
             !current.identityMismatch &&
+            !current.identityUnobservable &&
             checkboxState(current.checkbox)
           )
         }, 1500)
@@ -4819,9 +5025,11 @@
           finalMatch &&
           !finalMatch.ambiguous &&
           !finalMatch.identityMismatch &&
+          !finalMatch.identityUnobservable &&
           !checkboxDisabled(finalMatch.checkbox) &&
           checkboxState(finalMatch.checkbox)
         ) {
+          matchedByIdCount++
           selected.push(target.raw)
           addOutcome(target, {
             observedGroupId: finalMatch.observedGroupId || '',
@@ -4836,13 +5044,17 @@
           missing.push(target.raw)
           addOutcome(target, {
             observedGroupId: finalMatch?.observedGroupId || '',
-            status: 'not_confirmed',
+            observedName: finalMatch?.observedName || match.observedName || '',
+            status: 'confirmation_unknown',
             identityMatched: Boolean(
-              finalMatch && !finalMatch.ambiguous && !finalMatch.identityMismatch,
+              finalMatch &&
+              !finalMatch.ambiguous &&
+              !finalMatch.identityMismatch &&
+              !finalMatch.identityUnobservable,
             ),
-            availability: 'click_rejected',
+            availability: 'unknown_state',
             permission: 'unknown',
-            failureReason: 'not_confirmed',
+            failureReason: 'checkbox_state_unconfirmed',
           })
         }
       }
@@ -4850,29 +5062,36 @@
       scroller = groupsScroller()
       if (!scroller) break
       const before = scroller.scrollTop
+      const prevCheckboxCount = groupCheckboxes().length
       scroller.scrollTop = Math.min(
         scroller.scrollHeight,
         scroller.scrollTop + Math.max(180, scroller.clientHeight * 0.58),
       )
       scrollOperations++
       scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
-      await waitForDom(inspectUnresolved, 350)
+      if (scroller.scrollTop === before || scroller.scrollTop === lastTop) break
+      await waitForDom(
+        () => inspectUnresolved() || groupCheckboxes().length !== prevCheckboxCount,
+        180,
+      )
       try {
         onObserve?.()
       } catch {
         /* complementary */
       }
-      if (scroller.scrollTop === before || scroller.scrollTop === lastTop) break
       lastTop = scroller.scrollTop
     }
+    const notFoundCount = unresolved.size
     for (const target of unresolved.values()) {
       missing.push(target.raw)
       addOutcome(target, {
+        observedName: '',
+        observedGroupId: '',
         status: 'not_found',
         identityMatched: false,
         availability: 'not_visible_or_unavailable',
         permission: 'unknown',
-        failureReason: 'not_found',
+        failureReason: 'not_in_visible_list',
       })
     }
     // A previously selected checkbox is not proof of its final state.
@@ -4934,6 +5153,16 @@
       existingSelected,
       selectedCount: countSelectedGroups(),
       outcomes,
+      observationSummary: {
+        visibleCheckboxCount: maxVisibleCheckboxes,
+        scrollerFound: Boolean(scroller),
+        scrollSteps: scrollOperations,
+        matchedByIdCount,
+        visibleWithoutIdCount,
+        ambiguousCount,
+        restrictedCount,
+        notFoundCount,
+      },
     }
   }
 
@@ -5526,12 +5755,13 @@
     const expectedImageCount = Array.isArray(vehicle.images)
       ? Math.min(vehicle.images.length, 20)
       : 0
-    setExecutionStage(validationOnly ? 'validating' : 'filling_fields')
+    setExecutionStage('filling_fields')
     const resultMap = new Map()
     const stageStartedAt = Date.now()
     const traceStage = (stageKind, since) =>
       trace('stage_timing', { stageKind, durationMs: Math.min(3600000, Date.now() - since) })
     const runFieldStep = async (field) => {
+      if (executionCancelled) return [field.label, false, false]
       const fieldStarted = Date.now()
       const res = await step(field.label, field.run, {
         isTerminal: () => terminalFields.has(field.key),
@@ -5545,7 +5775,8 @@
       return res
     }
     for (const field of fieldSteps) {
-      if (hasHumanChallenge()) break
+      if (hasHumanChallenge() || executionCancelled) break
+      if (field.key === 'location') setExecutionStage('filling_location')
       const res = await runFieldStep(field)
       resultMap.set(field.label, res)
       if (field.key === 'vehicleType' && res[1]) await waitForVehicleDetailsForm()
@@ -5698,6 +5929,7 @@
     }
     traceStage(2, recoveryStartedAt)
 
+    setExecutionStage('uploading_photos')
     const photosStartedAt = Date.now()
     trace('photos_started', { expected: expectedImageCount })
     const photoExecutionContext = {
@@ -5706,7 +5938,9 @@
       leaseToken: task.leaseToken || '',
       documentId: task.documentId || '',
     }
-    let imageCount = await uploadImages(vehicle.images, trace, photoExecutionContext)
+    let imageCount = executionCancelled
+      ? 0
+      : await uploadImages(vehicle.images, trace, photoExecutionContext)
     let lastVerifiedPhotoState = inspectPhotoUploadState(expectedImageCount)
     let lastVerifiedLocationState = null
     let lastFormInvalidCount = null
@@ -5722,7 +5956,8 @@
 
     let photosRetried = false
     const repairFields = async () => {
-      if (hasHumanChallenge()) return false
+      if (hasHumanChallenge() || executionCancelled) return false
+      setExecutionStage('recovering_fields')
       if (!recheckLocation()) {
         if (
           locationAttempts < MAX_LOCATION_ATTEMPTS &&
@@ -5792,6 +6027,7 @@
     }
     let advanced = false,
       audienceEvidence = null,
+      audienceObservationSummary = null,
       selectedGroups = [],
       groupOutcomes = [],
       missingGroups = [],
@@ -6017,11 +6253,20 @@
           selectedGroups = groupResult.selected
           missingGroups = groupResult.missing
           groupOutcomes = groupResult.outcomes
+          audienceObservationSummary = groupResult.observationSummary || null
           trace('groups_checked', {
             count: selectedGroups.length,
             expected: Math.min(configuredGroups.length, MAX_MARKETPLACE_GROUPS),
             existingSelected: groupResult.existingSelected || 0,
             limitReached: groupResult.limitReached ? 1 : 0,
+            ...(audienceObservationSummary
+              ? {
+                  visibleCheckboxCount: audienceObservationSummary.visibleCheckboxCount,
+                  visibleWithoutIdCount: audienceObservationSummary.visibleWithoutIdCount,
+                  ambiguousCount: audienceObservationSummary.ambiguousCount,
+                  restrictedCount: audienceObservationSummary.restrictedCount,
+                }
+              : {}),
           })
           if (groupResult.limitReached && missingGroups.length)
             flowIssues.push(
@@ -6434,6 +6679,7 @@
           groupsConfirmed: selectedGroups.length,
           groupsUnavailable: [...missingGroups],
           groupOutcomes,
+          ...(audienceObservationSummary ? { audienceObservationSummary } : {}),
           missingFields: [...new Set([...missing, ...notFoundFields])],
           unexpectedPublishSignal,
         }
@@ -6464,6 +6710,8 @@
         groupsConfirmed: selectedGroups.length,
         groupsUnavailable: [...missingGroups],
         groupOutcomes,
+        ...(audienceObservationSummary ? { audienceObservationSummary } : {}),
+        ...(executionCancelReason ? { executionCancelReason } : {}),
         // Never mask unexpected publication signals in draft_validation: preserve true observed
         // values so the server fences and reconciles instead of hiding real external side effects.
         published,

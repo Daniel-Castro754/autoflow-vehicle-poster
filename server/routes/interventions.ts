@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
 import { resultConflict, terminalConflictOutcome } from '../services/result-conflicts.ts'
+import { inferIncidentTaxonomy } from '../services/operational-incidents.ts'
 
 type Auth = { userId: number; organizationId: number }
 type Deps = {
@@ -111,9 +112,12 @@ export async function handleInterventionsRoute(
           : 'AND i.status=?'
     const argumentsList: Array<number | string> = [organizationId]
     if (status !== 'active' && status !== 'all') argumentsList.push(status)
-    const rows = db
-      .prepare(
-        `SELECT i.id,i.publication_job_id jobId,i.kind,i.severity,i.status,i.summary,
+    const rows = (
+      db
+        .prepare(
+          `SELECT i.id,i.publication_job_id jobId,i.kind,i.severity,i.status,i.summary,
+        i.category,i.component,i.build_fingerprint buildFingerprint,i.recoverable,
+        i.correlation_key correlationKey,i.resolution_reason resolutionReason,
         i.occurrence_count occurrenceCount,i.first_seen_at firstSeenAt,i.last_seen_at lastSeenAt,
         i.acknowledged_at acknowledgedAt,i.resolved_at resolvedAt,
         j.status jobStatus,COALESCE(a.label,'Sem perfil') accountLabel,
@@ -125,8 +129,21 @@ export async function handleInterventionsRoute(
       WHERE i.organization_id=? ${scope}
       ORDER BY CASE i.severity WHEN 'critical' THEN 0 ELSE 1 END,i.last_seen_at DESC,i.id DESC
       LIMIT ?`,
-      )
-      .all(...argumentsList, listLimit(url.searchParams.get('limit')))
+        )
+        .all(...argumentsList, listLimit(url.searchParams.get('limit'))) as Array<
+        Record<string, unknown>
+      >
+    ).map((row) => {
+      const inferred = inferIncidentTaxonomy(String(row.kind || ''))
+      const hasCategory = typeof row.category === 'string' && row.category.trim().length > 0
+      const hasComponent = typeof row.component === 'string' && row.component.trim().length > 0
+      return {
+        ...row,
+        category: hasCategory ? row.category : inferred.category,
+        component: hasComponent ? row.component : inferred.component,
+        legacyUnclassified: !hasCategory || !hasComponent,
+      }
+    })
     const totals = db
       .prepare(
         `SELECT COUNT(*) total,

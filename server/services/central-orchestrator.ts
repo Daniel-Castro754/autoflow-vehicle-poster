@@ -1,6 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { logger } from '../lib/logger.ts'
+import { serializeBoundedJsonString } from '../lib/bounded-json.ts'
+import { setRequestCorrelation } from '../lib/request-context.ts'
 import { autonomyProfilePolicy, AutonomyPolicyError } from './autonomy-policy.ts'
 import {
   centralManaged,
@@ -35,6 +37,7 @@ import { isSelectorCircuitBreakerPause, sanitizeVersionToken } from './selector-
 import {
   abortDraftValidationInTx,
   evaluateSelectorRecoveryCandidate,
+  readPriorRecoveryStateForCommand,
   recordDraftValidationStartedInTx,
   updateDraftValidationExpectedPhotosInTx,
 } from './selector-recovery.ts'
@@ -160,6 +163,22 @@ type CommandRow = {
   document: string
   documentId: string
   decisionReason: string
+  stage?: string | null
+  maxExecutionDeadlineAt?: string | null
+  executionEngineVersion?: string
+  evidenceContractVersion?: string
+  buildFingerprint?: string
+}
+
+function hasCommandBuildColumns(db: DatabaseSync): boolean {
+  try {
+    const cols = db.prepare('PRAGMA table_info(central_execution_commands)').all() as Array<{
+      name: string
+    }>
+    return cols.some((c) => c.name === 'build_fingerprint')
+  } catch {
+    return false
+  }
 }
 
 const commandSelectColumns = `id,command_uid commandUid,organization_id organizationId,social_account_id accountId,
@@ -279,12 +298,9 @@ export function recordOrchestratorDecision(
         return
       }
     }
-    let serialized = '{}'
-    try {
-      serialized = JSON.stringify(input.details ?? {}).slice(0, 4000)
-    } catch {
-      serialized = '{}'
-    }
+    const serialized = serializeBoundedJsonString(input.details ?? {}, 8_000, {
+      essentialKeys: ['blockingJobId', 'commandUid', 'jobId', 'reason', 'code'],
+    })
     db.prepare(
       `INSERT INTO central_orchestrator_decisions
         (organization_id,social_account_id,publication_job_id,command_uid,decision,reason,policy_revision,autonomy_mode,details)
@@ -319,10 +335,18 @@ function recordJobEventInline(
   createdBy: number | null,
   details: Record<string, unknown>,
 ) {
+  const serialized = serializeBoundedJsonString(details ?? {}, 16_000, {
+    essentialKeys: ['commandUid', 'accountId', 'jobId', 'reason', 'code', 'buildFingerprint'],
+  })
   db.prepare(
     `INSERT INTO publication_job_events (organization_id,publication_job_id,event_type,created_by,details)
      VALUES (?,?,?,?,?)`,
-  ).run(organizationId, jobId, eventType, createdBy, JSON.stringify(details).slice(0, 8000))
+  ).run(organizationId, jobId, eventType, createdBy, serialized)
+  try {
+    recordOperationalSignal(db, organizationId, jobId, eventType, details, createdBy)
+  } catch {
+    // Operational incident signal is best-effort inside inline orchestrator transactions.
+  }
 }
 
 function isSessionActive(db: DatabaseSync, org: number, userId: number, sessionId: string) {
@@ -675,10 +699,20 @@ export function reconcileOrphanExecutionCommandsInTx(
     )
       continue
 
-    // Controlled draft validation expired/stalled: restore job to pre-validation status cleanly.
+    // Controlled draft validation expired/stalled: restore job to pre-validation status cleanly,
+    // preserving prior isolated_exhausted state if the job was already isolated before validation.
     if (cmd.commandPurpose === 'draft_validation') {
       const restoreStatus =
         job.recoveryState === 'validating_pending' ? 'pending' : 'awaiting_confirmation'
+      const priorRecoveryState = readPriorRecoveryStateForCommand(
+        db,
+        cmd.organizationId,
+        cmd.commandUid,
+      )
+      const restoredRecoveryState =
+        priorRecoveryState === 'isolated_exhausted' && restoreStatus === 'awaiting_confirmation'
+          ? 'isolated_exhausted'
+          : 'validation_failed'
       const abortReason = hardDeadlineExceeded
         ? 'draft_validation_deadline_exceeded'
         : stageTimedOut
@@ -691,12 +725,18 @@ export function reconcileOrphanExecutionCommandsInTx(
                last_lease_token=COALESCE(lease_token,last_lease_token),
                lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
                execution_stage='',execution_stage_updated_at=NULL,
-               recovery_state='validation_failed',recovery_attempts=COALESCE(recovery_attempts,0)+1,
+               recovery_state=?,recovery_attempts=COALESCE(recovery_attempts,0)+1,
                last_recovery_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
            WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
              AND publish_attempt_at IS NULL`,
         )
-        .run(restoreStatus, cmd.jobId, cmd.organizationId, cmd.reservationToken)
+        .run(
+          restoreStatus,
+          restoredRecoveryState,
+          cmd.jobId,
+          cmd.organizationId,
+          cmd.reservationToken,
+        )
       if (restored.changes === 1) {
         db.prepare(
           `UPDATE central_execution_commands
@@ -704,7 +744,27 @@ export function reconcileOrphanExecutionCommandsInTx(
                decision_reason=?,updated_at=CURRENT_TIMESTAMP
            WHERE id=? AND delivery_state='started'`,
         ).run(abortReason, cmd.id)
-        abortDraftValidationInTx(db, cmd.organizationId, cmd.accountId, cmd.commandUid, abortReason)
+        abortDraftValidationInTx(
+          db,
+          cmd.organizationId,
+          cmd.accountId,
+          cmd.commandUid,
+          abortReason,
+          {
+            executionIdentity: {
+              commandUid: cmd.commandUid,
+              jobId: cmd.jobId,
+              accountId: cmd.accountId,
+              commandPurpose: 'draft_validation',
+            },
+            reservationState: {
+              stage: cmd.stage || '',
+              maxExecutionDeadlineAt: cmd.maxExecutionDeadlineAt || null,
+              restoredStatus: restoreStatus,
+              priorRecoveryState,
+            },
+          },
+        )
         reconciledCount++
         recordOrchestratorDecision(db, {
           organizationId: cmd.organizationId,
@@ -1329,6 +1389,9 @@ export function pollExecutionCommand(
         ...(autonomyRelease ? { autonomyRelease } : {}),
         ...(extra?.activeCommand ? { activeCommand: extra.activeCommand } : {}),
         ...(extra?.recoveryCommand ? { recoveryCommand: extra.recoveryCommand } : {}),
+        ...(Number.isSafeInteger(Number(extra?.blockingJobId)) && Number(extra?.blockingJobId) > 0
+          ? { blockingJobId: Number(extra?.blockingJobId) }
+          : {}),
       }
     }
 
@@ -1452,6 +1515,11 @@ export function pollExecutionCommand(
       const createdRow = db
         .prepare(`SELECT ${commandSelectColumns} FROM central_execution_commands WHERE id=?`)
         .get(Number(inserted.lastInsertRowid)) as CommandRow
+      const candidateRow = db
+        .prepare(
+          `SELECT recovery_state recoveryState FROM publication_jobs WHERE id=? AND organization_id=?`,
+        )
+        .get(recovery.jobId, auth.organizationId) as { recoveryState?: string | null } | undefined
       recordDraftValidationStartedInTx(db, {
         organizationId: auth.organizationId,
         accountId,
@@ -1466,6 +1534,9 @@ export function pollExecutionCommand(
         budgetKey: recovery.budgetKey || '',
         failureDomain: recovery.failureDomain || '',
         allowRelevantBuildUpgrade: Boolean(recovery.allowRelevantBuildUpgrade),
+        priorRecoveryState: String(candidateRow?.recoveryState || ''),
+        instanceId,
+        policyRevision: policy.revision,
       })
       recordOrchestratorDecision(db, {
         organizationId: auth.organizationId,
@@ -1726,18 +1797,29 @@ export function pollExecutionCommand(
                   startedJob.recoveryState === 'validating_pending'
                     ? 'pending'
                     : 'awaiting_confirmation'
+                const priorRecoveryState = readPriorRecoveryStateForCommand(
+                  db,
+                  auth.organizationId,
+                  existingForAccount.commandUid,
+                )
+                const restoredRecoveryState =
+                  priorRecoveryState === 'isolated_exhausted' &&
+                  restoreStatus === 'awaiting_confirmation'
+                    ? 'isolated_exhausted'
+                    : 'validation_failed'
                 db.prepare(
                   `UPDATE publication_jobs
                    SET status=?,started_at=NULL,
                        last_lease_token=COALESCE(lease_token,last_lease_token),
                        lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
                        execution_stage='',execution_stage_updated_at=NULL,
-                       recovery_state='validation_failed',recovery_attempts=COALESCE(recovery_attempts,0)+1,
+                       recovery_state=?,recovery_attempts=COALESCE(recovery_attempts,0)+1,
                        last_recovery_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
                    WHERE id=? AND organization_id=? AND status='filling' AND lease_token=?
                      AND publish_attempt_at IS NULL`,
                 ).run(
                   restoreStatus,
+                  restoredRecoveryState,
                   startedJob.id,
                   auth.organizationId,
                   existingForAccount.reservationToken,
@@ -1754,6 +1836,19 @@ export function pollExecutionCommand(
                   accountId,
                   existingForAccount.commandUid,
                   'start_response_lost_tab_closed',
+                  {
+                    executionIdentity: {
+                      commandUid: existingForAccount.commandUid,
+                      jobId: startedJob.id,
+                      accountId,
+                      commandPurpose: 'draft_validation',
+                    },
+                    reservationState: {
+                      tabId: existingForAccount.tabId,
+                      restoredStatus: restoreStatus,
+                      priorRecoveryState,
+                    },
+                  },
                 )
                 return finishNoCommand(
                   'selector_recovery_aborted',
@@ -3434,8 +3529,20 @@ export function startExecutionCommand(
       )
     }
 
+    const startBuild = sanitizeBuildIdentity(body)
+    setRequestCorrelation({
+      jobId: job.id,
+      accountId,
+      commandUid: cmd.commandUid,
+      stage: 'initializing',
+      buildFingerprint: startBuild.buildFingerprint || cmd.buildFingerprint || undefined,
+    })
     const validationRecoveryState =
       job.status === 'pending' ? 'validating_pending' : 'validating_review'
+    const startSelectorVer = startBuild.selectorConfigVersion || cmd.selectorConfigVersion || ''
+    const startEngineVer = startBuild.executionEngineVersion || cmd.executionEngineVersion || ''
+    const startContractVer = startBuild.evidenceContractVersion || cmd.evidenceContractVersion || ''
+    const startFingerprint = startBuild.buildFingerprint || cmd.buildFingerprint || ''
     const acquired = startIsDraftValidation
       ? db
           .prepare(
@@ -3477,6 +3584,10 @@ export function startExecutionCommand(
              SET status='filling',attempt_count=attempt_count+1,error_code=NULL,started_at=CURRENT_TIMESTAMP,
                  lease_token=?,lease_owner=?,execution_tab_id=?,execution_document=?,execution_document_id=NULL,
                  lease_expires_at=datetime('now',?),
+                 selector_config_version=CASE WHEN ?!='' THEN ? ELSE selector_config_version END,
+                 execution_engine_version=CASE WHEN ?!='' THEN ? ELSE execution_engine_version END,
+                 evidence_contract_version=CASE WHEN ?!='' THEN ? ELSE evidence_contract_version END,
+                 build_fingerprint=CASE WHEN ?!='' THEN ? ELSE build_fingerprint END,
                  execution_stage='initializing',execution_stage_updated_at=CURRENT_TIMESTAMP,
                  last_heartbeat_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
              WHERE id=? AND organization_id=? AND social_account_id=? AND paused=0 AND extension_visible=1
@@ -3496,6 +3607,14 @@ export function startExecutionCommand(
             tabId,
             document,
             `+${leaseSeconds} seconds`,
+            startSelectorVer,
+            startSelectorVer,
+            startEngineVer,
+            startEngineVer,
+            startContractVer,
+            startContractVer,
+            startFingerprint,
+            startFingerprint,
             job.id,
             auth.organizationId,
             accountId,
@@ -3871,29 +3990,60 @@ export function issueManualExecutionCommand(
     const reservationToken = randomBytes(24).toString('hex')
     const expiresAt = new Date(now + MANUAL_COMMAND_TTL_MS).toISOString()
 
-    const inserted = db
-      .prepare(
-        `INSERT INTO central_execution_commands
-          (command_uid,organization_id,social_account_id,publication_job_id,
-           authorized_instance_id,authorized_session_id,authorized_user_id,
-           policy_revision,autonomy_mode,auto_publish,trigger_source,
-           reservation_token,delivery_state,ack_state,delivery_attempts,
-           expires_at,decision_reason)
-         VALUES (?,?,?,?,?,?,?,?,'manual',0,'manual_operator',?,'issued','pending',0,?,?)`,
-      )
-      .run(
-        commandUid,
-        org,
-        accountId,
-        job.id,
-        presence.instanceId,
-        presence.sessionId,
-        presence.userId,
-        policy.revision,
-        reservationToken,
-        expiresAt,
-        `manual_dispatch_by_user_${actorUserId}`,
-      )
+    const inserted = hasCommandBuildColumns(db)
+      ? db
+          .prepare(
+            `INSERT INTO central_execution_commands
+              (command_uid,organization_id,social_account_id,publication_job_id,
+               authorized_instance_id,authorized_session_id,authorized_user_id,
+               policy_revision,autonomy_mode,auto_publish,trigger_source,
+               selector_config_version,execution_engine_version,evidence_contract_version,
+               build_commit,build_fingerprint,
+               reservation_token,delivery_state,ack_state,delivery_attempts,
+               expires_at,decision_reason)
+             VALUES (?,?,?,?,?,?,?,?,'manual',0,'manual_operator',?,?,?,?,?,?,'issued','pending',0,?,?)`,
+          )
+          .run(
+            commandUid,
+            org,
+            accountId,
+            job.id,
+            presence.instanceId,
+            presence.sessionId,
+            presence.userId,
+            policy.revision,
+            presence.selectorConfigVersion || '',
+            presence.executionEngineVersion || '',
+            presence.evidenceContractVersion || '',
+            presence.buildCommit || '',
+            presence.buildFingerprint || '',
+            reservationToken,
+            expiresAt,
+            `manual_dispatch_by_user_${actorUserId}`,
+          )
+      : db
+          .prepare(
+            `INSERT INTO central_execution_commands
+              (command_uid,organization_id,social_account_id,publication_job_id,
+               authorized_instance_id,authorized_session_id,authorized_user_id,
+               policy_revision,autonomy_mode,auto_publish,trigger_source,
+               reservation_token,delivery_state,ack_state,delivery_attempts,
+               expires_at,decision_reason)
+             VALUES (?,?,?,?,?,?,?,?,'manual',0,'manual_operator',?,'issued','pending',0,?,?)`,
+          )
+          .run(
+            commandUid,
+            org,
+            accountId,
+            job.id,
+            presence.instanceId,
+            presence.sessionId,
+            presence.userId,
+            policy.revision,
+            reservationToken,
+            expiresAt,
+            `manual_dispatch_by_user_${actorUserId}`,
+          )
 
     const createdRow = db
       .prepare(`SELECT ${commandSelectColumns} FROM central_execution_commands WHERE id=?`)

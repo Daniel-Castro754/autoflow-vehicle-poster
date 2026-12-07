@@ -834,18 +834,46 @@ function buildCentralSyncMetadata(state) {
           revision: autonomySync.receivedRevision,
         }
       : undefined
-  const diagnostic = Array.isArray(state.consumerDiagnostics)
+  const rawDiagnostic = Array.isArray(state.consumerDiagnostics)
     ? [...state.consumerDiagnostics]
         .reverse()
         .find((entry) => entry.accountId === state.activeAccountId)
     : undefined
+  // Do not re-broadcast a stale execution_pending diagnostic once no active execution remains.
+  const hasActiveExecution = Boolean(state.pendingJob || state.pendingCommandStart)
+  const diagnostic =
+    rawDiagnostic && rawDiagnostic.code === 'execution_pending' && !hasActiveExecution
+      ? undefined
+      : rawDiagnostic
   const diagnosticHistory = Array.isArray(state.consumerDiagnostics)
     ? state.consumerDiagnostics
         .filter((entry) => entry.accountId === state.activeAccountId)
         .slice(-200)
         .map((entry) => {
-          const { code, at, jobId, httpStatus, queueSize, retryAfterSeconds } = entry
-          return { code, at, jobId, httpStatus, queueSize, retryAfterSeconds }
+          const {
+            code,
+            at,
+            jobId,
+            httpStatus,
+            queueSize,
+            retryAfterSeconds,
+            commandUid,
+            executionStage,
+            leaseState,
+            abortReason,
+          } = entry
+          return {
+            code,
+            at,
+            jobId,
+            httpStatus,
+            queueSize,
+            retryAfterSeconds,
+            ...(commandUid ? { commandUid } : {}),
+            ...(executionStage ? { executionStage } : {}),
+            ...(leaseState ? { leaseState } : {}),
+            ...(abortReason ? { abortReason } : {}),
+          }
         })
     : []
   const facebookSession =
@@ -1115,14 +1143,14 @@ function mapCentralDecisionCode(decision) {
       queue_empty: 'queue_empty',
       no_eligible_job: 'no_eligible_job',
       awaiting_policy_confirmation: 'consumer_paused',
-      selector_recovery_dispatched: 'execution_pending',
-      execution_recovery_required: 'execution_pending',
-      recovered_lost_start: 'execution_pending',
+      selector_recovery_dispatched: 'selector_recovery_pending',
+      execution_recovery_required: 'selector_recovery_pending',
+      recovered_lost_start: 'selector_recovery_pending',
       execution_in_progress: 'execution_pending',
-      blocked_executor_busy: 'execution_pending',
-      blocked_unresolved_work: 'execution_pending',
-      blocked_other_instance: 'execution_pending',
-      blocked_instance_busy: 'execution_pending',
+      blocked_executor_busy: 'executor_busy',
+      blocked_unresolved_work: 'unresolved_work_blocked',
+      blocked_other_instance: 'other_instance_active',
+      blocked_instance_busy: 'executor_busy',
     }[decision] || 'consumer_paused'
   )
 }
@@ -1596,7 +1624,10 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
 
   const cmd = poll.command
   if (!cmd) {
+    const blockingJobId = Number(poll.blockingJobId || poll.activeCommand?.jobId || 0)
     await recordConsumerDecision(accountId, mapCentralDecisionCode(poll.decision), {
+      ...(Number.isSafeInteger(blockingJobId) && blockingJobId > 0 ? { jobId: blockingJobId } : {}),
+      ...(poll.activeCommand?.commandUid ? { commandUid: poll.activeCommand.commandUid } : {}),
       ...(Number.isSafeInteger(poll.capacity?.retryAfterSeconds) &&
       poll.capacity.retryAfterSeconds > 0
         ? { retryAfterSeconds: poll.capacity.retryAfterSeconds }
@@ -2703,7 +2734,13 @@ async function acknowledgeResult(entry) {
       ) &&
       entry.payload.draftValidation?.audienceStage?.transitionPending !== true &&
       Number.isInteger(pendingJob.tabId)
-    if (!isDraftValidation || closeValidationTab) await clearPendingExecution(pendingJob)
+    if (
+      !isDraftValidation ||
+      closeValidationTab ||
+      entry.payload.draftValidation?.audienceStage?.transitionPending !== true
+    ) {
+      await clearPendingExecution(pendingJob)
+    }
     if (closeValidationTab && typeof chrome.tabs?.remove === 'function') {
       await chrome.storage.local.set({
         lastValidationTabClosure: {
@@ -3304,7 +3341,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     fetchWithRetry(imageUrl.href, {}, { attempts: 3, timeoutMs: 15000 })
       .then(async (response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const bytes = new Uint8Array(await response.arrayBuffer())
+        const buffer = await new Promise((resolve, reject) => {
+          const bodyTimer = setTimeout(
+            () => reject(new Error('Tempo limite ao ler corpo da imagem.')),
+            15_000,
+          )
+          response
+            .arrayBuffer()
+            .then((buf) => {
+              clearTimeout(bodyTimer)
+              resolve(buf)
+            })
+            .catch((err) => {
+              clearTimeout(bodyTimer)
+              reject(err)
+            })
+        })
+        const bytes = new Uint8Array(buffer)
         const chunks = []
         for (let offset = 0; offset < bytes.length; offset += 32768)
           chunks.push(String.fromCharCode.apply(null, bytes.subarray(offset, offset + 32768)))

@@ -28,7 +28,13 @@ export type ExtensionBuildIdentity = {
 }
 
 export type FailureDomain =
-  'selectors' | 'engine' | 'evidence_contract' | 'background_dispatch' | 'unknown'
+  | 'selectors'
+  | 'engine'
+  | 'evidence_contract'
+  | 'background_dispatch'
+  | 'audience_identity'
+  | 'audience_availability'
+  | 'unknown'
 
 export type BuildComparisonVerdict = {
   status:
@@ -430,6 +436,14 @@ export function inferFailureDomain(evidence: {
   missingFields?: string[]
   notFoundFields?: string[]
   groupOutcomesMissing?: boolean
+  groupOutcomes?: Array<{
+    status?: string
+    identityMatched?: boolean
+    availability?: string
+    permission?: string
+    failureReason?: string
+  }>
+  groupsStageRecognized?: boolean
   missingGroups?: string[]
   flowIssues?: string[]
   errorCode?: string | null
@@ -437,12 +451,42 @@ export function inferFailureDomain(evidence: {
   const notFound = evidence.notFoundFields || []
   const error = String(evidence.errorCode || '').toLowerCase()
   const issues = (evidence.flowIssues || []).join(' ').toLowerCase()
+  const outcomes = Array.isArray(evidence.groupOutcomes) ? evidence.groupOutcomes : []
 
   if (error.includes('dispatch_failed') || issues.includes('dispatch_failed')) {
     return 'background_dispatch'
   }
   if (evidence.groupOutcomesMissing) return 'evidence_contract'
   if (notFound.length >= 2) return 'selectors'
+  if (outcomes.length > 0 && evidence.groupsStageRecognized !== false) {
+    const hasIdentityIssue = outcomes.some((item) =>
+      ['identity_unobservable', 'ambiguous_identity', 'identity_mismatch'].includes(
+        String(item?.status || ''),
+      ),
+    )
+    const hasAvailabilityOrPermissionIssue = outcomes.some((item) =>
+      [
+        'not_found',
+        'unavailable',
+        'platform_restricted',
+        'permission_denied',
+        'limit_reached',
+      ].includes(String(item?.status || '')),
+    )
+    const hasUnknownControl = outcomes.some(
+      (item) => String(item?.status || '') === 'confirmation_unknown',
+    )
+    if (hasIdentityIssue) return 'audience_identity'
+    if (hasUnknownControl) return 'engine'
+    if (hasAvailabilityOrPermissionIssue) return 'audience_availability'
+  }
+  if (
+    evidence.missingGroups &&
+    evidence.missingGroups.length > 0 &&
+    evidence.groupsStageRecognized
+  ) {
+    return 'audience_availability'
+  }
   if (
     (evidence.missingGroups && evidence.missingGroups.length > 0) ||
     issues.includes('grupo') ||
@@ -566,6 +610,8 @@ export function compareBuildRelevance(
     engine: new Set(['selectors', 'engine']),
     evidence_contract: new Set(['selectors', 'engine', 'background']),
     background_dispatch: new Set(['background', 'engine']),
+    audience_identity: new Set(['selectors', 'engine']),
+    audience_availability: new Set(['selectors', 'engine']),
     unknown: new Set(['selectors', 'engine']),
   }
   const relevantTargets = relevantSetByDomain[failureDomain]
