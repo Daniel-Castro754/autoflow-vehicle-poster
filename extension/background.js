@@ -2705,27 +2705,56 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 })
 ensureHeartbeatAlarm()
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (
-    !changeInfo.url ||
-    !/^https:\/\/(?:www\.)?facebook\.com\/marketplace\/(?:item\/[A-Za-z0-9_-]+|you\/(?:selling|dashboard)(?:\/|$|\?))/.test(
-      changeInfo.url,
-    )
+function extractMarketplaceItemId(url) {
+  try {
+    const parsed = new URL(String(url || ''))
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '')
+    if (host !== 'facebook.com' && host !== 'm.facebook.com') return ''
+    const match = parsed.pathname.match(/\/marketplace\/item\/([A-Za-z0-9_-]+)/)
+    return match ? match[1].slice(0, 200) : ''
+  } catch {
+    return ''
+  }
+}
+
+function isGenericMarketplaceDestination(url) {
+  return /^https:\/\/(?:www\.)?facebook\.com\/marketplace\/you\/(?:selling|dashboard)(?:\/|$|\?)/.test(
+    String(url || ''),
   )
-    return
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (!changeInfo.url) return
+  const itemId = extractMarketplaceItemId(changeInfo.url)
+  const isGenericNav = !itemId && isGenericMarketplaceDestination(changeInfo.url)
+  if (!itemId && !isGenericNav) return
   chrome.storage.local.get(['pendingPublishes', 'pendingPublish', 'token'], (data) => {
     const matches = Object.values(pendingPublishes(data)).filter(
       (pending) => pending.tabId === tabId,
     )
-    for (const pending of matches) reconcilePublishedTab(changeInfo.url, pending, data.token)
+    for (const pending of matches) {
+      // Intenção persistida sem clique comprovadamente disparado NUNCA pode confirmar publicação.
+      if (pending.phase !== 'click_dispatched') continue
+      const initialItemId = extractMarketplaceItemId(pending.initialUrl)
+      if (itemId && itemId !== initialItemId) {
+        reconcilePublishedTab(changeInfo.url, pending, data.token, itemId)
+      } else {
+        // Navegação genérica (/marketplace/you/selling|dashboard) ou redirecionamento para
+        // anúncio preexistente NUNCA constitui confirmação externa: preserva incerteza e fence.
+        reconcileUncertainTabNavigation(
+          pending,
+          data.token,
+          itemId ? 'uncertain_preexisting_listing' : 'uncertain_generic_navigation',
+        )
+      }
+    }
   })
 })
-function reconcilePublishedTab(resultUrl, pending, token) {
-  if (!pending) return
+function reconcilePublishedTab(resultUrl, pending, token, externalListingId = '') {
+  if (!pending || pending.phase !== 'click_dispatched') return
+  const verifiedItemId = externalListingId || extractMarketplaceItemId(resultUrl)
+  if (!verifiedItemId) return
   const buildFields = runtimeBuildPayload()
-  const isItemUrl = /^https:\/\/(?:www\.)?facebook\.com\/marketplace\/item\/[A-Za-z0-9_-]+/.test(
-    String(resultUrl || ''),
-  )
   const payload = {
     ...buildFields,
     ...pending.report,
@@ -2740,12 +2769,47 @@ function reconcilePublishedTab(resultUrl, pending, token) {
       : {}),
     published: true,
     publishAttempted: true,
+    clickDispatched: true,
+    externalListingId: verifiedItemId,
+    listingState: 'active',
     executionStage: 'published',
     terminalStage: 'published',
-    confirmationStatus: isItemUrl
-      ? 'confirmed_listing_url_navigation'
-      : 'confirmed_selling_dashboard_navigation',
+    confirmationStatus: 'confirmed_listing_url_navigation',
     resultUrl,
+    extensionVersion: chrome.runtime.getManifest().version,
+  }
+  void queueFillResult(pending.jobId, token, payload).catch(() => {})
+}
+function reconcileUncertainTabNavigation(pending, token, confirmationStatus) {
+  if (!pending || pending.phase !== 'click_dispatched') return
+  const buildFields = runtimeBuildPayload()
+  const existingIssues = Array.isArray(pending.report?.flowIssues) ? pending.report.flowIssues : []
+  const issueMessage =
+    confirmationStatus === 'uncertain_preexisting_listing'
+      ? 'A aba navegou para um anúncio preexistente após o clique; confirmação recusada para reconciliação.'
+      : 'A aba navegou para uma página genérica do Marketplace após o clique sem comprovar o anúncio específico; resultado preservado como incerto.'
+  const payload = {
+    ...buildFields,
+    ...pending.report,
+    leaseToken: pending.leaseToken,
+    tabId: pending.tabId,
+    document: pending.document,
+    documentId: pending.documentId,
+    ...(pending.commandUid ? { commandUid: pending.commandUid } : {}),
+    ...(pending.instanceId ? { instanceId: pending.instanceId } : {}),
+    ...(Number.isSafeInteger(pending.policyRevision)
+      ? { policyRevision: pending.policyRevision }
+      : {}),
+    published: false,
+    publishAttempted: true,
+    clickDispatched: true,
+    publishPhase: 'result_unknown',
+    listingState: 'uncertain',
+    executionStage: 'publication_uncertain',
+    terminalStage: 'publication_uncertain',
+    confirmationStatus,
+    resultUrl: '',
+    flowIssues: [...existingIssues, issueMessage].slice(0, 10),
     extensionVersion: chrome.runtime.getManifest().version,
   }
   void queueFillResult(pending.jobId, token, payload).catch(() => {})
@@ -3415,6 +3479,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             leaseToken,
             document: pendingJob.document,
             documentId: pendingJob.documentId,
+            initialUrl: String(_sender.tab?.url || _sender.url || ''),
             ...(commandUid ? { commandUid } : {}),
             ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
             ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),

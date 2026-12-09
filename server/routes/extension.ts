@@ -72,7 +72,10 @@ import { calculateBackoff } from '../lib/retry.ts'
 import { profileCapacity } from '../services/profile-capacity.ts'
 import { publicationPhotoPayload, PhotoCurationConflict } from '../services/photo-curation.ts'
 import { classifyExtensionFailure } from '../services/publication-policy.ts'
-import { recordConfirmedListing } from '../services/publication-ledger.ts'
+import {
+  canonicalMarketplaceListing,
+  recordConfirmedListing,
+} from '../services/publication-ledger.ts'
 import { prepareListingForPublication } from '../services/publication-service.ts'
 import {
   calculateListingHash,
@@ -3090,9 +3093,17 @@ export async function handleExtensionRoute(
       flowIssues: incomingFlowIssues.map((value) => String(value).slice(0, 240)).slice(0, 10),
       published: Boolean(reportInput.published),
       publishAttempted: Boolean(reportInput.publishAttempted) || publicationMayExist(job),
+      ...(reportInput.clickDispatched === true ? { clickDispatched: true } : {}),
       ...(reportInput.publishNotClicked === true ? { publishNotClicked: true } : {}),
       ...(typeof reportInput.confirmationStatus === 'string' && reportInput.confirmationStatus
-        ? { confirmationStatus: String(reportInput.confirmationStatus).slice(0, 40) }
+        ? { confirmationStatus: String(reportInput.confirmationStatus).slice(0, 48) }
+        : {}),
+      ...(typeof reportInput.listingState === 'string' &&
+      ['active', 'under_review', 'submitted', 'uncertain'].includes(reportInput.listingState)
+        ? { listingState: reportInput.listingState }
+        : {}),
+      ...(typeof reportInput.externalListingId === 'string' && reportInput.externalListingId
+        ? { externalListingId: String(reportInput.externalListingId).slice(0, 200) }
         : {}),
       ...(reportInput.publishGate &&
       typeof reportInput.publishGate === 'object' &&
@@ -3428,6 +3439,69 @@ export async function handleExtensionRoute(
           failureReason: verdict.failureReason || null,
         },
       })
+    }
+
+    // Server-side verification against false external confirmation (P0.1):
+    // 1. Generic navigation URL (/marketplace/you/selling|dashboard) without verified listing ID
+    //    or positive correlated confirmation MUST NOT be accepted as published=true.
+    // 2. An external listing ID already owned by another publication job in the ledger MUST NOT
+    //    confirm the current job (prevents preexisting/unrelated listing false positive).
+    if (report.published) {
+      const incomingConfStatus = String(
+        (report as Record<string, unknown>).confirmationStatus || '',
+      )
+      const incomingCanonical = canonicalMarketplaceListing(b.resultUrl)
+      const isGenericUrl =
+        /^https:\/\/(?:www\.)?facebook\.com\/marketplace\/you\/(?:selling|dashboard)(?:\/|$|\?)/.test(
+          String(b.resultUrl || '').trim(),
+        )
+      const positiveDomOrCorrelatedStatus = [
+        'confirmed_listing_url',
+        'confirmed_listing_url_navigation',
+        'confirmed_correlated_selling_list',
+        'confirmed_under_review',
+        'confirmed_published_dom',
+      ].includes(incomingConfStatus)
+      const explicitUncertainStatus =
+        incomingConfStatus.startsWith('uncertain_') ||
+        incomingConfStatus === 'navigation_without_click'
+
+      let falseConfirmReason = ''
+      if (explicitUncertainStatus) {
+        falseConfirmReason =
+          'Confirmação externa insuficiente: resultado preservado como incerto para reconciliação.'
+      } else if (
+        isGenericUrl &&
+        !incomingCanonical.externalListingId &&
+        !positiveDomOrCorrelatedStatus
+      ) {
+        falseConfirmReason =
+          'Navegação genérica no Marketplace sem identificação do anúncio específico; confirmação automática recusada.'
+        ;(report as Record<string, unknown>).confirmationStatus = 'uncertain_generic_navigation'
+      } else if (incomingCanonical.externalListingId) {
+        const ownerRow = db
+          .prepare(
+            `SELECT publication_job_id jobId FROM publication_listing_ledger
+             WHERE organization_id=? AND platform='facebook_marketplace' AND external_listing_id=?`,
+          )
+          .get(auth.organizationId, incomingCanonical.externalListingId) as
+          { jobId: number } | undefined
+        if (ownerRow && ownerRow.jobId !== job.id) {
+          falseConfirmReason = `URL do anúncio (${incomingCanonical.externalListingId}) já pertence ao trabalho #${ownerRow.jobId}; confirmação recusada para reconciliação.`
+          ;(report as Record<string, unknown>).confirmationStatus = 'unrelated_listing_rejected'
+        }
+      }
+
+      if (falseConfirmReason) {
+        report.published = false
+        report.publishAttempted = true
+        ;(report as Record<string, unknown>).publishPhase = 'result_unknown'
+        ;(report as Record<string, unknown>).listingState = 'uncertain'
+        report.terminalStage = 'publication_uncertain'
+        if (!report.flowIssues.includes(falseConfirmReason)) {
+          report.flowIssues = [...report.flowIssues, falseConfirmReason].slice(0, 10)
+        }
+      }
     }
 
     if (report.published) {

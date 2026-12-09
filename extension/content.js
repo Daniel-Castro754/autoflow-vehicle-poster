@@ -5249,13 +5249,96 @@
 
   const publishDispatchedJobs = new Set()
 
-  function detectPublicationConfirmation(initialUrl) {
+  function extractItemIdFromUrl(rawUrl) {
+    try {
+      const parsed = new URL(String(rawUrl || ''), 'https://www.facebook.com')
+      const match = parsed.pathname.match(/\/marketplace\/item\/([A-Za-z0-9_-]+)/)
+      return match ? match[1].slice(0, 200) : ''
+    } catch {
+      return ''
+    }
+  }
+
+  function collectPreexistingItemIds(initialUrl, options = {}) {
+    const ids = new Set()
+    const fromPath = extractItemIdFromUrl(initialUrl)
+    if (fromPath) ids.add(fromPath)
+    try {
+      const parsed = new URL(String(initialUrl || ''), 'https://www.facebook.com')
+      for (const param of ['item_id', 'listing_id', 'draft_id']) {
+        const val = String(parsed.searchParams.get(param) || '').trim()
+        if (val && /^[A-Za-z0-9_-]{3,200}$/.test(val)) ids.add(val)
+      }
+    } catch {
+      /* ignore invalid initialUrl */
+    }
+    if (Array.isArray(options?.knownPreexistingItemIds)) {
+      for (const id of options.knownPreexistingItemIds) {
+        const clean = String(id || '').trim()
+        if (clean) ids.add(clean)
+      }
+    }
+    return ids
+  }
+
+  function detectUnderReviewText(rawText) {
+    const normalized = normalize(rawText)
+    return (
+      normalized.includes('em analise') ||
+      normalized.includes('em revisao') ||
+      normalized.includes('under review') ||
+      normalized.includes('pending review') ||
+      normalized.includes('being reviewed') ||
+      normalized.includes('en revision')
+    )
+  }
+
+  function findCorrelatedListingInSellingDom(preexistingItemIds, expectedTokens) {
+    const links = [...(document.querySelectorAll?.('a[href*="/marketplace/item/"]') || [])]
+    const cleanTokens = Array.isArray(expectedTokens)
+      ? [...new Set(expectedTokens.map((t) => normalize(t)).filter((t) => t.length >= 2))]
+      : []
+    // Sem tokens identificadores do veículo, nunca é seguro assumir que um anúncio listado em
+    // /marketplace/you/selling corresponde ao anúncio recém-enviado.
+    if (cleanTokens.length === 0) return null
+    const minTokenMatches = Math.min(2, cleanTokens.length)
+    for (const link of links) {
+      const href = String(link.getAttribute?.('href') || '')
+      const itemId = extractItemIdFromUrl(href)
+      if (!itemId || preexistingItemIds?.has?.(itemId)) continue
+      const card =
+        link.closest?.('[role="article"],[role="listitem"],li,article,section,div') || link
+      const cardText = normalize(
+        [
+          link.innerText,
+          link.textContent,
+          link.getAttribute?.('aria-label'),
+          card?.innerText,
+          card?.textContent,
+        ]
+          .filter(Boolean)
+          .join(' '),
+      )
+      const matchedCount = cleanTokens.filter((tok) => cardText.includes(tok)).length
+      if (matchedCount < minTokenMatches) continue
+      const underReview = detectUnderReviewText(cardText)
+      return {
+        itemId,
+        canonicalUrl: `https://www.facebook.com/marketplace/item/${itemId}`,
+        underReview,
+      }
+    }
+    return null
+  }
+
+  function detectPublicationConfirmation(initialUrl, options = {}) {
     if (hasHumanChallenge() || document.querySelector?.('input[type="password"]'))
       return {
         blocked: true,
         errorBanner: false,
         confirmationKind: 0,
         status: 'uncertain_challenge',
+        listingState: 'uncertain',
       }
     if (hasPublishErrorBanner())
       return {
@@ -5263,31 +5346,99 @@
         errorBanner: true,
         confirmationKind: 0,
         status: 'uncertain_error_banner',
+        listingState: 'uncertain',
       }
     const pathname = String(location?.pathname || '').replace(/\/+$/, '')
-    if (location.href !== initialUrl && /\/marketplace\/item\/[A-Za-z0-9_-]+/.test(pathname))
+    const preexistingItemIds = collectPreexistingItemIds(initialUrl, options)
+    const currentItemId = extractItemIdFromUrl(location?.href || pathname)
+    if (location.href !== initialUrl && currentItemId) {
+      if (preexistingItemIds.has(currentItemId)) {
+        return {
+          blocked: false,
+          errorBanner: false,
+          preexistingListing: true,
+          confirmationKind: 0,
+          status: 'uncertain_preexisting_listing',
+          listingState: 'uncertain',
+        }
+      }
+      const bodyText = String(document.body?.innerText || document.body?.textContent || '')
+      const underReview = detectUnderReviewText(bodyText)
       return {
         blocked: false,
         errorBanner: false,
         confirmationKind: 1,
-        status: 'confirmed_listing_url',
+        status: underReview ? 'confirmed_under_review' : 'confirmed_listing_url',
+        listingState: underReview ? 'under_review' : 'active',
+        externalListingId: currentItemId,
+        resultUrl: `https://www.facebook.com/marketplace/item/${currentItemId}`,
       }
-    if (location.href !== initialUrl && /\/marketplace\/you\/(?:selling|dashboard)$/.test(pathname))
+    }
+    if (
+      location.href !== initialUrl &&
+      /\/marketplace\/you\/(?:selling|dashboard)$/.test(pathname)
+    ) {
+      // Navegação genérica sem evidência do anúncio específico NUNCA comprova publicação.
+      const correlated = findCorrelatedListingInSellingDom(
+        preexistingItemIds,
+        options?.expectedListingTokens,
+      )
+      if (correlated) {
+        return {
+          blocked: false,
+          errorBanner: false,
+          confirmationKind: 2,
+          status: correlated.underReview
+            ? 'confirmed_under_review'
+            : 'confirmed_correlated_selling_list',
+          listingState: correlated.underReview ? 'under_review' : 'active',
+          externalListingId: correlated.itemId,
+          resultUrl: correlated.canonicalUrl,
+        }
+      }
       return {
         blocked: false,
         errorBanner: false,
-        confirmationKind: 2,
-        status: 'confirmed_selling_dashboard',
+        genericNavigation: true,
+        confirmationKind: 0,
+        status: 'uncertain_generic_navigation',
+        listingState: 'uncertain',
       }
+    }
     const stageInfo = inspectMarketplaceStage()
-    if (stageInfo.stage === 'published')
+    if (stageInfo.stage === 'published') {
+      const bodyText = String(document.body?.innerText || document.body?.textContent || '')
+      const underReview = detectUnderReviewText(bodyText)
       return {
         blocked: false,
         errorBanner: false,
         confirmationKind: stageInfo.confirmationKind || 3,
-        status: 'confirmed_published_dom',
+        status: underReview ? 'confirmed_under_review' : 'confirmed_published_dom',
+        listingState: underReview ? 'under_review' : 'submitted',
       }
-    return { blocked: false, errorBanner: false, confirmationKind: 0, status: 'pending' }
+    }
+    const bodyText = String(document.body?.innerText || document.body?.textContent || '')
+    if (
+      detectUnderReviewText(bodyText) &&
+      (normalize(bodyText).includes('anuncio') ||
+        normalize(bodyText).includes('classificado') ||
+        normalize(bodyText).includes('listing'))
+    ) {
+      return {
+        blocked: false,
+        errorBanner: false,
+        confirmationKind: 3,
+        status: 'confirmed_under_review',
+        listingState: 'under_review',
+      }
+    }
+    return {
+      blocked: false,
+      errorBanner: false,
+      confirmationKind: 0,
+      status: 'pending',
+      listingState: 'uncertain',
+    }
   }
 
   async function publishListing(beforeClick, checkPermission, jobId, documentId, options = {}) {
@@ -5550,10 +5701,14 @@
       }
     }
 
-    // Re-verify button and DOM preconditions after authorization roundtrip.
+    // Re-verify button, DOM and audience preconditions after authorization roundtrip.
+    const revalidateFn =
+      typeof options?.revalidateBeforeClick === 'function' ? options.revalidateBeforeClick : null
+    const preIntentRevalidation = revalidateFn ? revalidateFn() : { ok: true }
     const preIntentInspect = inspectPublishButton(publishNames)
     const preIntentButton = preIntentInspect.state === 'enabled' ? preIntentInspect.button : null
     if (
+      !preIntentRevalidation?.ok ||
       !preIntentButton ||
       !controlEnabled(preIntentButton) ||
       hasHumanChallenge() ||
@@ -5562,8 +5717,9 @@
       formValidationIssues() > 0 ||
       hasPublishErrorBanner()
     ) {
-      const reason =
-        preIntentInspect.state === 'ambiguous'
+      const reason = !preIntentRevalidation?.ok
+        ? String(preIntentRevalidation?.reason || 'audience_precondition_lost')
+        : preIntentInspect.state === 'ambiguous'
           ? 'button_ambiguous'
           : hasHumanChallenge()
             ? 'human_challenge'
@@ -5619,13 +5775,15 @@
       }
     }
 
-    // Phase 3: Re-verify DOM & button integrity AFTER beforeClick() network roundtrip!
+    // Phase 3: Re-verify DOM, audience & button integrity AFTER beforeClick() network roundtrip!
+    const postIntentRevalidation = revalidateFn ? revalidateFn() : { ok: true }
     const postIntentInspect = inspectPublishButton(publishNames)
     const clickTarget =
       postIntentInspect.state === 'enabled' && postIntentInspect.button
         ? postIntentInspect.button
         : null
     if (
+      !postIntentRevalidation?.ok ||
       !clickTarget ||
       clickTarget.isConnected === false ||
       !controlEnabled(clickTarget) ||
@@ -5635,7 +5793,9 @@
       formValidationIssues() > 0 ||
       hasPublishErrorBanner()
     ) {
-      const reason = 'post_intent_precondition_lost'
+      const reason = !postIntentRevalidation?.ok
+        ? String(postIntentRevalidation?.reason || 'post_intent_audience_lost')
+        : 'post_intent_precondition_lost'
       traceFn('publish_button_unavailable', {
         ...eventMeta,
         reason,
@@ -5675,6 +5835,11 @@
     }
 
     if (dispatchKey) publishDispatchedJobs.add(dispatchKey)
+    const preClickItemIds = collectPreexistingItemIds(initialUrl, options)
+    for (const existingLink of document.querySelectorAll?.('a[href*="/marketplace/item/"]') || []) {
+      const preId = extractItemIdFromUrl(existingLink.getAttribute?.('href'))
+      if (preId) preClickItemIds.add(preId)
+    }
     traceFn('publish_button_checked', {
       ...eventMeta,
       buttonState: 2,
@@ -5717,26 +5882,46 @@
 
     let confirmationKind = 0
     let confirmationStatus = 'uncertain_timeout'
+    let listingState = 'uncertain'
+    let externalListingId = ''
+    let confirmedResultUrl = ''
+    let lastNonConfirmedStatus = ''
     try {
       const outcome = await waitForDom(() => {
-        const result = detectPublicationConfirmation(initialUrl)
+        const result = detectPublicationConfirmation(initialUrl, {
+          expectedListingTokens: options?.expectedListingTokens,
+          knownPreexistingItemIds: [...preClickItemIds],
+        })
         if (result.blocked || result.errorBanner) return result
+        if (result.genericNavigation || result.preexistingListing) {
+          lastNonConfirmedStatus = result.status
+          return null
+        }
         return result.confirmationKind ? result : null
       }, 45000)
       if (outcome) {
         confirmationStatus = outcome.status || confirmationStatus
+        listingState = outcome.listingState || listingState
         if (!outcome.blocked && !outcome.errorBanner && outcome.confirmationKind) {
           confirmationKind = outcome.confirmationKind
+          externalListingId = outcome.externalListingId || ''
+          confirmedResultUrl = outcome.resultUrl || ''
         }
+      } else if (lastNonConfirmedStatus) {
+        confirmationStatus = lastNonConfirmedStatus
       }
     } catch (error) {
       console.warn('AutoFlow: a confirmação do clique não chegou', error)
     }
     return {
       clicked: true,
+      clickDispatched: true,
       confirmed: confirmationKind > 0,
       confirmationKind,
       confirmationStatus,
+      listingState: confirmationKind > 0 ? listingState : 'uncertain',
+      ...(externalListingId ? { externalListingId } : {}),
+      ...(confirmedResultUrl ? { confirmedResultUrl } : {}),
     }
   }
 
@@ -5775,6 +5960,10 @@
     const commandPurpose = validationOnly ? 'draft_validation' : 'publish'
     let publishGateEvaluation = null
     let confirmationStatus = ''
+    let listingState = ''
+    let externalListingId = ''
+    let confirmedResultUrl = ''
+    let clickDispatched = false
     const automation = validationOnly ? { ...rawAutomation, autoPublish: false } : rawAutomation
     const diagnostics = []
     task.diagnostics = diagnostics
@@ -6792,9 +6981,17 @@
         expectedImageCount > 0 &&
         imageCount === expectedImageCount
       const nativeFormValidForGate = lastFormInvalidCount === 0 && formValidationIssues() === 0
-      const audienceStableForGate =
-        !audienceEvidence ||
-        (audienceEvidence.stable !== false && audienceEvidence.controlsConfirmed !== false)
+      // Quando a audiência/grupos é obrigatória, exigir confirmação positiva explícita de estabilidade
+      // e controles montados (nunca aprovar quando audienceEvidence estiver ausente).
+      // Para trabalhos legitimamente sem grupos (groupsRequired === false), preservar o fluxo normal.
+      const audienceStableForGate = groupsRequired
+        ? Boolean(
+            audienceEvidence &&
+            audienceEvidence.stable === true &&
+            audienceEvidence.controlsConfirmed === true,
+          )
+        : !audienceEvidence ||
+          (audienceEvidence.stable !== false && audienceEvidence.controlsConfirmed !== false)
       const deadlineMsForGate = task.maxExecutionDeadlineAt
         ? Date.parse(task.maxExecutionDeadlineAt)
         : NaN
@@ -6874,6 +7071,43 @@
           publishAttempted: true,
           diagnostics: [...diagnostics],
         }
+        const expectedListingTokens = [vehicle.model, vehicle.make, vehicle.year]
+          .map((v) => String(v || '').trim())
+          .filter(Boolean)
+        const revalidateBeforeClick = () => {
+          if (groupsRequired) {
+            if (
+              !audienceEvidence ||
+              audienceEvidence.stable !== true ||
+              audienceEvidence.controlsConfirmed !== true
+            ) {
+              return { ok: false, reason: 'audience_not_stable' }
+            }
+            if (
+              expectedTargetCount <= 0 ||
+              selectedGroups.length < expectedTargetCount ||
+              missingGroups.length > 0 ||
+              hasUnknownPermissionOrUnconfirmed
+            ) {
+              return { ok: false, reason: 'groups_not_confirmed' }
+            }
+            const liveSelectedCount =
+              typeof countSelectedGroups === 'function'
+                ? countSelectedGroups()
+                : selectedGroups.length
+            const liveCheckboxes = document.querySelectorAll?.(
+              'input[type="checkbox"],[role="checkbox"]',
+            )
+            if (
+              liveCheckboxes &&
+              liveCheckboxes.length > 0 &&
+              liveSelectedCount < expectedTargetCount
+            ) {
+              return { ok: false, reason: 'groups_selection_lost_before_click' }
+            }
+          }
+          return { ok: true }
+        }
         const publication = await publishListing(
           () =>
             runtimeMessage({
@@ -6899,11 +7133,17 @@
             commandUid,
             commandPurpose,
             buildFingerprint: buildInfo?.buildFingerprint || '',
+            expectedListingTokens,
+            revalidateBeforeClick,
           },
         )
         publishAttempted = publication.clicked
+        clickDispatched = Boolean(publication.clickDispatched || publication.clicked)
         published = publication.confirmed
         confirmationStatus = publication.confirmationStatus || ''
+        listingState = publication.listingState || ''
+        externalListingId = publication.externalListingId || ''
+        confirmedResultUrl = publication.confirmedResultUrl || ''
         if (published) setExecutionStage('published')
         else if (publishAttempted) setExecutionStage('publication_uncertain')
         trace(
@@ -7337,6 +7577,9 @@
         ...(audienceObservationSummary ? { audienceObservationSummary } : {}),
         ...(publishGateEvaluation ? { publishGate: publishGateEvaluation } : {}),
         ...(confirmationStatus ? { confirmationStatus } : {}),
+        ...(listingState ? { listingState } : {}),
+        ...(externalListingId ? { externalListingId } : {}),
+        ...(clickDispatched ? { clickDispatched: true } : {}),
         executionStage: currentExecutionStage,
         terminalStage,
         ...(executionCancelReason ? { executionCancelReason } : {}),
@@ -7345,7 +7588,10 @@
         published,
         publishAttempted,
         flowIssues,
-        resultUrl: published || publishAttempted || unexpectedPublishUrl ? location.href : '',
+        resultUrl:
+          confirmedResultUrl ||
+          (extractItemIdFromUrl(location.href) ? location.href : '') ||
+          (unexpectedPublishUrl ? location.href : ''),
         ...(unexpectedPublishSignal ? { unexpectedPublishSignal: true } : {}),
         layoutDriftSuspected,
         notFoundFields,
