@@ -6,6 +6,7 @@ import { openResultConflict } from '../services/result-conflicts.ts'
 import { completeExecutionCommand } from '../services/central-orchestrator.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
+import { classifyOperationalPublicationPhase } from '../services/publication-evidence.ts'
 
 type AuthContext = { userId: number; organizationId: number }
 type Dependencies = {
@@ -87,7 +88,10 @@ export async function handlePublicationReadRoute(
         SUM(CASE WHEN j.status IN ('completed','removed') THEN 1 ELSE 0 END) completed,
         SUM(CASE WHEN j.status='error' THEN 1 ELSE 0 END) errors,
         SUM(CASE WHEN j.status IN ('pending','filling','awaiting_confirmation') THEN 1 ELSE 0 END) active,
-        SUM(CASE WHEN json_valid(j.fill_report) AND json_extract(j.fill_report,'$.published')=1 THEN 1 ELSE 0 END) automatic,
+        SUM(CASE WHEN j.status IN ('completed','removed') AND json_valid(j.fill_report) AND json_extract(j.fill_report,'$.published')=1 AND COALESCE(json_extract(j.fill_report,'$.lateConfirmation'),0)<>1 THEN 1 ELSE 0 END) automatic,
+        SUM(CASE WHEN j.status IN ('completed','removed') AND json_valid(j.fill_report) AND json_extract(j.fill_report,'$.published')=1 AND json_extract(j.fill_report,'$.lateConfirmation')=1 THEN 1 ELSE 0 END) reconciledConfirmed,
+        SUM(CASE WHEN j.status IN ('completed','removed') AND NOT (json_valid(j.fill_report) AND json_extract(j.fill_report,'$.published')=1) THEN 1 ELSE 0 END) manualConfirmed,
+        SUM(CASE WHEN j.status='awaiting_confirmation' AND (j.publish_attempt_at IS NOT NULL OR (json_valid(j.fill_report) AND json_extract(j.fill_report,'$.publishAttempted')=1 AND COALESCE(json_extract(j.fill_report,'$.publishNotClicked'),0)<>1)) THEN 1 ELSE 0 END) externalUncertain,
         SUM(CASE WHEN json_valid(j.fill_report) AND json_type(j.fill_report,'$.selectedGroups')='array'
           THEN json_array_length(j.fill_report,'$.selectedGroups') ELSE 0 END) groupsSelected
         FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id LEFT JOIN users u ON u.id=v.assigned_user_id ${where}`,
@@ -226,14 +230,28 @@ export async function handlePublicationReadRoute(
       offset = (currentPage - 1) * pageSize
     const rows = db
       .prepare(
-        `SELECT j.id,j.status,j.result_url resultUrl,j.error_code errorCode,j.fill_report fillReport,j.extension_version extensionVersion,j.extension_visible extensionVisible,j.queue_priority queuePriority,j.paused,j.scheduled_at scheduledAt,j.started_at startedAt,j.filled_at filledAt,j.removed_at removedAt,j.created_at createdAt,j.updated_at updatedAt,j.retry_count retryCount,j.max_retries maxRetries,v.id vehicleId,v.year,v.make,v.model,v.price,j.social_account_id accountId,COALESCE(a.label,'Perfil não definido') accountLabel,COALESCE(u.name,'Não atribuído') seller ${joins} ${where} ORDER BY CASE WHEN ${active} THEN 0 ELSE 1 END,j.paused,j.queue_priority,j.created_at DESC LIMIT ? OFFSET ?`,
+        `SELECT j.id,j.status,j.result_url resultUrl,j.error_code errorCode,j.fill_report fillReport,j.publish_attempt_at publishAttemptAt,j.execution_stage executionStage,j.recovery_state recoveryState,j.extension_version extensionVersion,j.extension_visible extensionVisible,j.queue_priority queuePriority,j.paused,j.scheduled_at scheduledAt,j.started_at startedAt,j.filled_at filledAt,j.removed_at removedAt,j.created_at createdAt,j.updated_at updatedAt,j.retry_count retryCount,j.max_retries maxRetries,v.id vehicleId,v.year,v.make,v.model,v.price,j.social_account_id accountId,COALESCE(a.label,'Perfil não definido') accountLabel,COALESCE(u.name,'Não atribuído') seller ${joins} ${where} ORDER BY CASE WHEN ${active} THEN 0 ELSE 1 END,j.paused,j.queue_priority,j.created_at DESC LIMIT ? OFFSET ?`,
       )
       .all(...params, pageSize, offset) as Array<Record<string, unknown>>
     const jobs = rows.map((item) => {
+      let parsedReport: Record<string, unknown> | null
       try {
-        return { ...item, fillReport: item.fillReport ? JSON.parse(String(item.fillReport)) : null }
+        parsedReport = item.fillReport ? JSON.parse(String(item.fillReport)) : null
       } catch {
-        return { ...item, fillReport: null }
+        parsedReport = null
+      }
+      const publicationPhase = classifyOperationalPublicationPhase({
+        jobStatus: typeof item.status === 'string' ? item.status : null,
+        executionStage: typeof item.executionStage === 'string' ? item.executionStage : null,
+        publishAttemptAt: item.publishAttemptAt,
+        resultUrl: typeof item.resultUrl === 'string' ? item.resultUrl : null,
+        fillReport: parsedReport,
+      })
+      return {
+        ...item,
+        fillReport: parsedReport,
+        publicationPhase,
+        publicationOrigin: publicationPhase.publicationOrigin,
       }
     })
     return send(res, 200, {
@@ -245,6 +263,7 @@ export async function handlePublicationReadRoute(
     const rows = db
       .prepare(
         `SELECT j.id,j.status,j.result_url resultUrl,j.error_code errorCode,j.fill_report fillReport,
+        j.publish_attempt_at publishAttemptAt,j.execution_stage executionStage,j.recovery_state recoveryState,
         j.extension_version extensionVersion,j.extension_visible extensionVisible,j.queue_priority queuePriority,j.paused,j.scheduled_at scheduledAt,j.started_at startedAt,j.filled_at filledAt,j.removed_at removedAt,j.created_at createdAt,j.updated_at updatedAt,j.retry_count retryCount,j.max_retries maxRetries,
         v.id vehicleId,v.year,v.make,v.model,v.price,j.social_account_id accountId,COALESCE(a.label,'Perfil não definido') accountLabel,
         (SELECT previous.label FROM publication_job_events event LEFT JOIN social_accounts previous ON previous.id=event.from_account_id
@@ -256,10 +275,24 @@ export async function handlePublicationReadRoute(
       )
       .all(auth.organizationId)
     const jobs = (rows as Array<Record<string, unknown>>).map((item) => {
+      let parsedReport: Record<string, unknown> | null
       try {
-        return { ...item, fillReport: item.fillReport ? JSON.parse(String(item.fillReport)) : null }
+        parsedReport = item.fillReport ? JSON.parse(String(item.fillReport)) : null
       } catch {
-        return { ...item, fillReport: null }
+        parsedReport = null
+      }
+      const publicationPhase = classifyOperationalPublicationPhase({
+        jobStatus: typeof item.status === 'string' ? item.status : null,
+        executionStage: typeof item.executionStage === 'string' ? item.executionStage : null,
+        publishAttemptAt: item.publishAttemptAt,
+        resultUrl: typeof item.resultUrl === 'string' ? item.resultUrl : null,
+        fillReport: parsedReport,
+      })
+      return {
+        ...item,
+        fillReport: parsedReport,
+        publicationPhase,
+        publicationOrigin: publicationPhase.publicationOrigin,
       }
     })
     return send(res, 200, { jobs })

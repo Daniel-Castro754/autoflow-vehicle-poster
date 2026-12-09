@@ -199,6 +199,15 @@ type Job = {
   removedAt?: string
   retryCount?: number
   maxRetries?: number
+  publicationPhase?: {
+    code: string
+    label: string
+    clickDispatched: boolean
+    reason: string
+    observedStage: string
+    confirmedStage: string
+    terminalStage: string
+  }
 }
 type JobPage = {
   jobs: Job[]
@@ -2598,8 +2607,14 @@ function jobEventPresentation(event: JobEvent) {
       icon: missing.length ? '!' : '✓',
     },
     auto_published: {
-      title: 'Publicado automaticamente',
-      detail: `Publicação concluída${d.selectedGroups ? ` com ${d.selectedGroups} grupo${d.selectedGroups === 1 ? '' : 's'}` : ''}.`,
+      title: 'Publicação automática confirmada',
+      detail: `Publicação automática concluída${d.selectedGroups ? ` com ${d.selectedGroups} grupo${d.selectedGroups === 1 ? '' : 's'}` : ''}.`,
+      tone: 'success',
+      icon: '✓',
+    },
+    late_publish_confirmed: {
+      title: 'Confirmação após reconciliação',
+      detail: 'Publicação confirmada tardiamente após reconciliação da evidência externa.',
       tone: 'success',
       icon: '✓',
     },
@@ -2610,9 +2625,10 @@ function jobEventPresentation(event: JobEvent) {
       icon: '!',
     },
     confirmed_published: {
-      title: 'Publicação confirmada',
-      detail: 'Um usuário confirmou que o anúncio foi publicado.',
-      tone: 'success',
+      title: 'Confirmação administrativa/manual',
+      detail:
+        'Um administrador marcou o trabalho como concluído manualmente (não comprova publicação automática).',
+      tone: 'info',
       icon: '✓',
     },
     retry_requested: {
@@ -2716,11 +2732,26 @@ function JobReport({ job }: { job: Job }) {
       ...(job.fillReport.missingGroups || []).map((group) => `Grupo: ${group}`),
       ...(job.fillReport.flowIssues || []),
     ]
+    const phaseLabel = job.publicationPhase?.label
+    const phaseReason = job.publicationPhase?.reason
+    const tooltipParts = [
+      ...(phaseLabel ? [`Fase: ${phaseLabel}`] : []),
+      ...(job.publicationPhase
+        ? [
+            job.publicationPhase.clickDispatched
+              ? 'Clique em Postar: enviado'
+              : 'Clique em Postar: não enviado',
+          ]
+        : []),
+      ...(phaseReason ? [phaseReason] : []),
+      ...(review.length ? [`Revisar: ${review.join(', ')}`] : []),
+    ]
     return (
       <small
         className={review.length ? 'job-report warning' : 'job-report'}
-        title={review.length ? `Revisar: ${review.join(', ')}` : 'Fluxo concluído sem pendências'}
+        title={tooltipParts.length ? tooltipParts.join(' · ') : 'Fluxo concluído sem pendências'}
       >
+        {phaseLabel ? `${phaseLabel} · ` : ''}
         {job.fillReport.filledCount}/{job.fillReport.totalCount} campos ·{' '}
         {job.fillReport.imageCount} fotos
         {job.fillReport.selectedGroups?.length
@@ -2729,9 +2760,9 @@ function JobReport({ job }: { job: Job }) {
         {job.fillReport.published
           ? ' · publicado automaticamente'
           : job.fillReport.publishAttempted
-            ? ' · publicação enviada; verifique no Facebook'
+            ? ' · clique enviado; verifique no Facebook'
             : job.fillReport.advanced
-              ? ' · avançou'
+              ? ' · avançou sem clicar em Postar'
               : ''}
         {job.extensionVersion ? ` · ext. ${job.extensionVersion}` : ''}
       </small>
