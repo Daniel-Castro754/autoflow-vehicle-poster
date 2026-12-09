@@ -52,6 +52,8 @@ function createContentPublishHarness({
   onClickNavigate = null,
   onClickSetErrorBanner = false,
   onClickSetChallenge = false,
+  onClickSetUnderReview = false,
+  onClickSellingLinks = [],
   onClickThrow = false,
   runtimeMessageHandler = null,
 } = {}) {
@@ -59,6 +61,8 @@ function createContentPublishHarness({
   let currentPathname = new URL(initialUrl).pathname
   let hasErrorBanner = errorBanner
   let hasChallenge = challenge
+  let hasUnderReview = false
+  let activeSellingLinks = []
   let clickCount = 0
   const runtimeMessages = []
 
@@ -105,6 +109,8 @@ function createContentPublishHarness({
         clickCount++
         if (onClickSetErrorBanner) hasErrorBanner = true
         if (onClickSetChallenge) hasChallenge = true
+        if (onClickSetUnderReview) hasUnderReview = true
+        if (onClickSellingLinks.length) activeSellingLinks = onClickSellingLinks
         if (onClickNavigate) {
           currentUrl = onClickNavigate
           currentPathname = new URL(onClickNavigate).pathname
@@ -145,7 +151,8 @@ function createContentPublishHarness({
         return (
           stageText +
           (hasChallenge ? ' Confirme que você é humano' : '') +
-          (hasErrorBanner ? ' Não foi possível publicar o anúncio.' : '')
+          (hasErrorBanner ? ' Não foi possível publicar o anúncio.' : '') +
+          (hasUnderReview ? ' Seu anúncio está em análise no Marketplace.' : '')
         )
       },
       get textContent() {
@@ -168,6 +175,17 @@ function createContentPublishHarness({
       if (sel.includes('button,[role="button"]')) return buttonEls
       if (sel.includes(':invalid') || sel.includes('aria-invalid="true"')) return invalidNodes
       if (sel.includes('[role="alert"]')) return hasErrorBanner ? [alertNode] : []
+      if (sel.includes('a[href*="/marketplace/item/"]'))
+        return activeSellingLinks.map((item) => ({
+          tagName: 'A',
+          innerText: item.text || '',
+          textContent: item.text || '',
+          getAttribute: (k) => (k === 'href' ? item.href : null),
+          closest: () => ({
+            innerText: item.cardText || item.text || '',
+            textContent: item.cardText || item.text || '',
+          }),
+        }))
       if (sel.includes('checkbox')) return [visibleCheckbox]
       return []
     },
@@ -531,8 +549,177 @@ function createContentPublishHarness({
   assert.equal(calls, 2)
 }
 
+// 1.12 P0.2 Scenario 2: Generic navigation to /marketplace/you/selling WITHOUT correlated listing -> NOT confirmed (uncertain)
+{
+  const h = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/you/selling',
+  })
+  const res = await h.exports.publishListing(
+    async () => {},
+    async () => {},
+    111,
+    'doc_111',
+    { expectedListingTokens: ['Corolla', 'Toyota', '2023'] },
+  )
+  assert.equal(res.clicked, true)
+  assert.equal(res.confirmed, false)
+  assert.equal(res.confirmationKind, 0)
+  assert.equal(res.confirmationStatus, 'uncertain_generic_navigation')
+  assert.equal(res.listingState, 'uncertain')
+}
+
+// 1.13 P0.2 Scenario 3: Navigation to preexisting/unrelated listing -> NOT confirmed
+{
+  // (a) Redirect to preexisting item ID already present in initialUrl query param
+  const h = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    initialUrl: 'https://www.facebook.com/marketplace/create/vehicle?step=audience&item_id=44444',
+    onClickNavigate: 'https://www.facebook.com/marketplace/item/44444/',
+  })
+  const res = await h.exports.publishListing(
+    async () => {},
+    async () => {},
+    112,
+    'doc_112',
+  )
+  assert.equal(res.clicked, true)
+  assert.equal(res.confirmed, false)
+  assert.equal(res.confirmationStatus, 'uncertain_preexisting_listing')
+  assert.equal(res.listingState, 'uncertain')
+
+  // (b) Redirect to /marketplace/you/selling containing ONLY an unrelated vehicle listing
+  const hUnrelated = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/you/selling',
+    onClickSellingLinks: [
+      {
+        href: '/marketplace/item/555444333',
+        text: 'Honda Civic 2019 Touring',
+        cardText: 'Honda Civic 2019 Touring - Ativo',
+      },
+    ],
+  })
+  const resUnrelated = await hUnrelated.exports.publishListing(
+    async () => {},
+    async () => {},
+    1120,
+    'doc_1120',
+    { expectedListingTokens: ['Corolla', 'Toyota', '2023'] },
+  )
+  assert.equal(resUnrelated.clicked, true)
+  assert.equal(resUnrelated.confirmed, false)
+  assert.equal(resUnrelated.confirmationStatus, 'uncertain_generic_navigation')
+  assert.equal(resUnrelated.listingState, 'uncertain')
+}
+
+// 1.14 P0.2 Scenario 4: Correlated listing in /marketplace/you/selling DOM -> confirmed with verified ID & URL
+{
+  const h = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/you/selling',
+    onClickSellingLinks: [
+      {
+        href: '/marketplace/item/888999777',
+        text: 'Toyota Corolla 2023 XEi',
+        cardText: 'Toyota Corolla 2023 XEi - Ativo',
+      },
+    ],
+  })
+  const res = await h.exports.publishListing(
+    async () => {},
+    async () => {},
+    113,
+    'doc_113',
+    { expectedListingTokens: ['Corolla', 'Toyota', '2023'] },
+  )
+  assert.equal(res.clicked, true)
+  assert.equal(res.confirmed, true)
+  assert.equal(res.confirmationKind, 2)
+  assert.equal(res.confirmationStatus, 'confirmed_correlated_selling_list')
+  assert.equal(res.externalListingId, '888999777')
+  assert.equal(res.listingState, 'active')
+}
+
+// 1.15 P0.2 Scenario 5: Redirect followed by error banner or challenge -> NOT confirmed (uncertain)
+{
+  const hErr = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/item/999000111/',
+    onClickSetErrorBanner: true,
+  })
+  const resErr = await hErr.exports.publishListing(
+    async () => {},
+    async () => {},
+    114,
+    'doc_114',
+  )
+  assert.equal(resErr.clicked, true)
+  assert.equal(resErr.confirmed, false)
+  assert.equal(resErr.confirmationStatus, 'uncertain_error_banner')
+  assert.equal(resErr.listingState, 'uncertain')
+
+  const hCh = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/item/999000222/',
+    onClickSetChallenge: true,
+  })
+  const resCh = await hCh.exports.publishListing(
+    async () => {},
+    async () => {},
+    115,
+    'doc_115',
+  )
+  assert.equal(resCh.clicked, true)
+  assert.equal(resCh.confirmed, false)
+  assert.equal(resCh.confirmationStatus, 'uncertain_challenge')
+  assert.equal(resCh.listingState, 'uncertain')
+}
+
+// 1.16 P0.2 Scenario 6: Listing under review ("em análise") -> differentiated as under_review
+{
+  const h = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickSetUnderReview: true,
+  })
+  const res = await h.exports.publishListing(
+    async () => {},
+    async () => {},
+    116,
+    'doc_116',
+  )
+  assert.equal(res.clicked, true)
+  assert.equal(res.confirmed, true)
+  assert.equal(res.confirmationStatus, 'confirmed_under_review')
+  assert.equal(res.listingState, 'under_review')
+}
+
+// 1.17 P0.3: Audience revalidation failing AFTER beforeClick() aborts safely with zero click
+{
+  let allowAudience = true
+  const h = createContentPublishHarness({ buttons: [{ text: 'Publicar' }] })
+  const res = await h.exports.publishListing(
+    async () => {
+      // Simulate audience checkboxes disappearing during /publish-started roundtrip
+      allowAudience = false
+    },
+    async () => {},
+    117,
+    'doc_117',
+    {
+      revalidateBeforeClick: () =>
+        allowAudience ? { ok: true } : { ok: false, reason: 'groups_selection_lost_before_click' },
+    },
+  )
+  assert.equal(res.clicked, false)
+  assert.equal(res.abortedBeforeClick, true)
+  assert.equal(res.reason, 'groups_selection_lost_before_click')
+  assert.equal(h.getClickCount(), 0)
+  assert.ok(h.runtimeMessages.some((m) => m.type === 'AUTOFLOW_PUBLISH_ABORTED'))
+}
+
 console.log(
-  '✓ Part 1 (11 content.js publishListing/button/gate/retry tests): all assertions passed.',
+  '✓ Part 1 (17 content.js publishListing/button/gate/audience-revalidation/confirmation tests): all assertions passed.',
 )
 
 // ============================================================================
@@ -823,6 +1010,21 @@ function createBackgroundHarness({
   assert.equal(dupStart.ok, false)
   assert.equal(dupStart.duplicatePrevented, true)
 
+  // P0.2 Scenario 1: Persisted intent WITHOUT click followed by navigation (even /marketplace/item/...)
+  // MUST NEVER mark published=true!
+  restarted.listeners.tabUpdated(91, {
+    url: 'https://www.facebook.com/marketplace/item/555555555/',
+  })
+  restarted.listeners.tabUpdated(91, {
+    url: 'https://www.facebook.com/marketplace/you/selling',
+  })
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(
+    restarted.fetchCalls.filter((c) => c.url.includes('/fill-result')).length,
+    0,
+    'Persisted intent without click_dispatched MUST NEVER emit fill-result published=true on navigation',
+  )
+
   // Mark click dispatched -> AUTOFLOW_PUBLISH_CHECK must also block duplicate click
   await restarted.sendMessage(
     {
@@ -853,18 +1055,38 @@ function createBackgroundHarness({
     'pendingPublishes must survive content script invalidation for redirect reconciliation',
   )
 
-  // Redirect to /marketplace/you/selling during confirmation triggers reconcilePublishedTab with commandUid!
+  // P0.2 Scenario 2 (Background): Click dispatched followed by GENERIC navigation to /marketplace/you/selling
+  // MUST NOT confirm published=true; MUST preserve uncertainty and fence!
   restarted.listeners.tabUpdated(91, {
     url: 'https://www.facebook.com/marketplace/you/selling',
   })
   await new Promise((r) => setTimeout(r, 40))
-  const fillResultCall = restarted.fetchCalls.find((c) => c.url.includes('/fill-result'))
-  assert.ok(fillResultCall, 'Redirect to /marketplace/you/selling must trigger fill-result')
-  const body = JSON.parse(fillResultCall.init.body)
-  assert.equal(body.published, true)
-  assert.equal(body.commandUid, 'cmd_pub_20')
-  assert.equal(body.instanceId, 'inst_daniel_001')
-  assert.equal(body.policyRevision, 6)
+  const genericCall = restarted.fetchCalls.find((c) => c.url.includes('/fill-result'))
+  assert.ok(genericCall, 'Generic post-click navigation must report uncertain result for fencing')
+  const genericBody = JSON.parse(genericCall.init.body)
+  assert.equal(genericBody.published, false, 'Generic navigation MUST NEVER set published=true')
+  assert.equal(genericBody.publishAttempted, true)
+  assert.equal(genericBody.clickDispatched, true)
+  assert.equal(genericBody.confirmationStatus, 'uncertain_generic_navigation')
+  assert.equal(genericBody.listingState, 'uncertain')
+  assert.equal(genericBody.resultUrl, '')
+  assert.equal(genericBody.commandUid, 'cmd_pub_20')
+
+  // P0.2 Scenario 4 (Background): Click dispatched followed by verified listing URL (/marketplace/item/9988771122)
+  // confirms publication with correlated externalListingId and command identity!
+  restarted.listeners.tabUpdated(91, {
+    url: 'https://www.facebook.com/marketplace/item/9988771122/',
+  })
+  await new Promise((r) => setTimeout(r, 40))
+  const itemCalls = restarted.fetchCalls.filter((c) => c.url.includes('/fill-result'))
+  const itemBody = JSON.parse(itemCalls.at(-1).init.body)
+  assert.equal(itemBody.published, true)
+  assert.equal(itemBody.clickDispatched, true)
+  assert.equal(itemBody.externalListingId, '9988771122')
+  assert.equal(itemBody.confirmationStatus, 'confirmed_listing_url_navigation')
+  assert.equal(itemBody.commandUid, 'cmd_pub_20')
+  assert.equal(itemBody.instanceId, 'inst_daniel_001')
+  assert.equal(itemBody.policyRevision, 6)
   assert.equal(restarted.removedTabs.length, 0, 'Authorized publish tab must never be auto-closed')
 }
 
@@ -1441,6 +1663,7 @@ try {
         advanced: true,
         published: false,
         publishAttempted: true,
+        clickDispatched: true,
         terminalStage: 'publication_uncertain',
         flowIssues: ['O clique em Publicar foi enviado, mas o Facebook não confirmou o resultado.'],
       }),
@@ -1457,6 +1680,8 @@ try {
       ['result_uncertain', 'reconciliation_required'].includes(cmdEntry.publicationPhase.code),
     )
     assert.equal(cmdEntry.publicationPhase.clickDispatched, true)
+    assert.equal(cmdEntry.publicationPhase.evidence.clickProvenDispatched, true)
+    assert.equal(cmdEntry.publicationPhase.evidence.externalConfirmation, 'uncertain')
 
     db.prepare(
       `UPDATE publication_jobs SET status='canceled', started_at=datetime('now','-2 hours'), filled_at=datetime('now','-2 hours') WHERE id=?`,
@@ -1922,8 +2147,332 @@ try {
     assert.match(telegramSource, /confirmed_published:.*Confirmação administrativa\/manual/)
   }
 
+  // 3.8 P0.1 Server-side rejection of generic selling URL & unrelated listing URL already owned by another job
+  {
+    const vSrv = await createVehicleWithPhoto('Yaris Sedan False Confirm')
+    const jobSrv = enqueue(vSrv, danielAcc.id, 1)
+    // Cancel pending job10 from 3.4 so jobSrv is dispatched cleanly
+    db.prepare(
+      `UPDATE publication_jobs SET status='canceled' WHERE social_account_id=? AND id<>? AND status IN ('pending','filling','awaiting_confirmation')`,
+    ).run(danielAcc.id, jobSrv)
+    db.prepare(`UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=?`).run(
+      danielAcc.id,
+    )
+    const polled = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    assert.equal(polled.decision, 'dispatched')
+    assert.equal(polled.command.jobId, jobSrv)
+    const started = await startAndBind(polled.command, 'inst_daniel_pub_01', 508, 'doc_pub_srv_08')
+    await api(`/api/extension/jobs/${jobSrv}/publish-started`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 508,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_srv_08',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+      }),
+    })
+    // Attempt to confirm jobSrv using the listing ID '7766554433' ALREADY owned by job1 from scenario 3.1!
+    const rejectUnrelated = await api(`/api/extension/jobs/${jobSrv}/fill-result`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 508,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_srv_08',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+        extensionVersion: '0.14.0',
+        selectorConfigVersion: expectedBuild.selectorConfigVersion,
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 1,
+        advanced: true,
+        published: true,
+        publishAttempted: true,
+        clickDispatched: true,
+        resultUrl: 'https://www.facebook.com/marketplace/item/7766554433/',
+      }),
+    })
+    assert.equal(
+      rejectUnrelated.status,
+      'awaiting_confirmation',
+      'Server MUST downgrade published=true when external_listing_id belongs to another job',
+    )
+    const srvStored = db
+      .prepare('SELECT status, fill_report FROM publication_jobs WHERE id=?')
+      .get(jobSrv)
+    assert.equal(srvStored.status, 'awaiting_confirmation')
+    assert.equal(JSON.parse(srvStored.fill_report).confirmationStatus, 'unrelated_listing_rejected')
+    db.prepare(`UPDATE publication_jobs SET status='canceled' WHERE id=?`).run(jobSrv)
+
+    // Also prove server rejects generic /marketplace/you/selling URL with published=true
+    const vSrvGen = await createVehicleWithPhoto('Yaris Generic Url Reject')
+    const jobSrvGen = enqueue(vSrvGen, danielAcc.id, 1)
+    db.prepare(`UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=?`).run(
+      danielAcc.id,
+    )
+    const polledGen = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    assert.equal(polledGen.decision, 'dispatched')
+    assert.equal(polledGen.command.jobId, jobSrvGen)
+    const startedGen = await startAndBind(
+      polledGen.command,
+      'inst_daniel_pub_01',
+      509,
+      'doc_pub_srv_09',
+    )
+    await api(`/api/extension/jobs/${jobSrvGen}/publish-started`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        leaseToken: startedGen.leaseToken,
+        tabId: 509,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_srv_09',
+        commandUid: polledGen.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+      }),
+    })
+    const rejectGeneric = await api(`/api/extension/jobs/${jobSrvGen}/fill-result`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        leaseToken: startedGen.leaseToken,
+        tabId: 509,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_srv_09',
+        commandUid: polledGen.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+        extensionVersion: '0.14.0',
+        selectorConfigVersion: expectedBuild.selectorConfigVersion,
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 1,
+        advanced: true,
+        published: true,
+        publishAttempted: true,
+        clickDispatched: true,
+        resultUrl: 'https://www.facebook.com/marketplace/you/selling',
+      }),
+    })
+    assert.equal(
+      rejectGeneric.status,
+      'awaiting_confirmation',
+      'Server MUST downgrade published=true when resultUrl is generic /marketplace/you/selling',
+    )
+    const srvGenStored = db
+      .prepare('SELECT status, fill_report FROM publication_jobs WHERE id=?')
+      .get(jobSrvGen)
+    assert.equal(srvGenStored.status, 'awaiting_confirmation')
+    assert.equal(
+      JSON.parse(srvGenStored.fill_report).confirmationStatus,
+      'uncertain_generic_navigation',
+    )
+    db.prepare(`UPDATE publication_jobs SET status='canceled' WHERE id=?`).run(jobSrvGen)
+  }
+
+  // 3.9 P1.1 & P1.2: Evidence semantics (publishAttemptAt != clickProvenDispatched) +
+  //     all edge cases: JSON without published, invalid JSON, null properties, removed without confirmation,
+  //     manual confirmation after uncertain result
+  {
+    // P1.1: publishAttemptAt alone MUST set intentPersisted & clickPossiblyDispatched, NOT clickProvenDispatched!
+    const intentOnlyPhase = classifyOperationalPublicationPhase({
+      jobStatus: 'awaiting_confirmation',
+      publishAttemptAt: '2026-12-07 02:10:00',
+      fillReport: { publishAttempted: true, published: false, publishPhase: 'click_pending' },
+    })
+    assert.equal(intentOnlyPhase.evidence.intentPersisted, true)
+    assert.equal(intentOnlyPhase.evidence.clickPossiblyDispatched, true)
+    assert.equal(
+      intentOnlyPhase.evidence.clickProvenDispatched,
+      false,
+      'publishAttemptAt alone must NEVER prove clickProvenDispatched',
+    )
+    assert.equal(intentOnlyPhase.clickDispatched, false)
+    assert.equal(intentOnlyPhase.evidence.externalConfirmation, 'uncertain')
+
+    // P1.2 unit edge cases
+    assert.equal(
+      classifyPublicationOutcomeOrigin({
+        jobStatus: 'awaiting_confirmation',
+        fillReport: '{"filledCount":15}',
+      }),
+      'not_published',
+    )
+    assert.equal(
+      classifyPublicationOutcomeOrigin({
+        jobStatus: 'awaiting_confirmation',
+        fillReport: '{broken-json',
+      }),
+      'not_published',
+    )
+    assert.equal(
+      classifyPublicationOutcomeOrigin({
+        jobStatus: 'awaiting_confirmation',
+        fillReport: { published: null },
+      }),
+      'not_published',
+    )
+    assert.equal(
+      classifyPublicationOutcomeOrigin({ jobStatus: 'removed', fillReport: null }),
+      'removed_without_confirmation',
+    )
+    assert.equal(
+      classifyPublicationOutcomeOrigin({
+        jobStatus: 'removed',
+        fillReport: '{invalid',
+        manualConfirmationObserved: false,
+      }),
+      'removed_without_confirmation',
+    )
+    assert.equal(
+      classifyPublicationOutcomeOrigin({
+        jobStatus: 'completed',
+        fillReport: { published: false, publishAttempted: true, publishPhase: 'result_unknown' },
+        manualConfirmationObserved: true,
+      }),
+      'manual_confirmed',
+    )
+
+    // P1.2 SQL /api/reports/performance edge cases
+    const perfBefore = await api('/api/reports/performance?period=all', { headers })
+    const autoB = Number(perfBefore.summary.automatic) || 0
+    const manB = Number(perfBefore.summary.manualConfirmed) || 0
+    const remNoConfB = Number(perfBefore.summary.removedWithoutConfirmation) || 0
+
+    // (1) removed without prior confirmation (null property JSON + invalid JSON) -> MUST NOT increment manualConfirmed or automatic!
+    const vRem1 = await createVehicleWithPhoto('Mobi Removed Null Prop')
+    const jRem1 = enqueue(vRem1, danielAcc.id, 1)
+    db.prepare(
+      `UPDATE publication_jobs SET status='removed', fill_report='{"published":null}' WHERE id=?`,
+    ).run(jRem1)
+
+    const vRem2 = await createVehicleWithPhoto('Mobi Removed Invalid Json')
+    const jRem2 = enqueue(vRem2, danielAcc.id, 1)
+    db.prepare(
+      `UPDATE publication_jobs SET status='removed', fill_report='{broken' WHERE id=?`,
+    ).run(jRem2)
+
+    // (2) completed with JSON missing published property -> manualConfirmed, NEVER automatic
+    const vNoPub = await createVehicleWithPhoto('Pulse Missing Published Key')
+    const jNoPub = enqueue(vNoPub, danielAcc.id, 1)
+    db.prepare(
+      `UPDATE publication_jobs SET status='completed', fill_report='{"filledCount":15}' WHERE id=?`,
+    ).run(jNoPub)
+
+    // (3) manual confirmation after uncertain result -> manualConfirmed, NEVER automatic
+    const vManUnc = await createVehicleWithPhoto('Fastback Manual After Uncertain')
+    const jManUnc = enqueue(vManUnc, danielAcc.id, 1)
+    db.prepare(
+      `UPDATE publication_jobs SET status='awaiting_confirmation', publish_attempt_at=CURRENT_TIMESTAMP, fill_report=? WHERE id=?`,
+    ).run(
+      JSON.stringify({ publishAttempted: true, published: false, publishPhase: 'result_unknown' }),
+      jManUnc,
+    )
+    await api(`/api/publications/${jManUnc}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status: 'completed' }),
+    })
+
+    const perfAfter = await api('/api/reports/performance?period=all', { headers })
+    assert.equal(Number(perfAfter.summary.automatic), autoB)
+    assert.equal(
+      Number(perfAfter.summary.manualConfirmed),
+      manB + 2,
+      'Only jNoPub + jManUnc count as manualConfirmed; removed without confirmation must NOT',
+    )
+    assert.equal(Number(perfAfter.summary.removedWithoutConfirmation), remNoConfB + 2)
+
+    const pubsAfter = await api('/api/publications', { headers })
+    assert.equal(
+      pubsAfter.jobs.find((j) => j.id === jRem1).publicationOrigin,
+      'removed_without_confirmation',
+    )
+    assert.equal(
+      pubsAfter.jobs.find((j) => j.id === jRem2).publicationOrigin,
+      'removed_without_confirmation',
+    )
+    assert.equal(pubsAfter.jobs.find((j) => j.id === jManUnc).publicationOrigin, 'manual_confirmed')
+  }
+
+  // 3.10 P1.3: Autonomous bounded recovery for future Job #10 equivalent on SAME build
+  //      (pre-click failure auto-requeued after backoff; uncertain publish NEVER released!)
+  {
+    // Clear Daniel unresolved jobs first
+    db.prepare(
+      `UPDATE publication_jobs SET status='canceled' WHERE social_account_id=? AND status IN ('pending','filling','awaiting_confirmation')`,
+    ).run(danielAcc.id)
+    db.prepare(`UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=?`).run(
+      danielAcc.id,
+    )
+    db.prepare(
+      `UPDATE organization_settings SET auto_retry=1, max_retries=3 WHERE organization_id=?`,
+    ).run(orgId)
+
+    const vAutoRec = await createVehicleWithPhoto('Corolla Cross PreClick AutoRetry')
+    const jobAutoRec = enqueue(vAutoRec, danielAcc.id, 1)
+    db.prepare(
+      `UPDATE publication_jobs
+       SET status='awaiting_confirmation', retry_count=0, max_retries=3, publish_attempt_at=NULL,
+           selector_config_version=?, build_fingerprint=?,
+           updated_at=datetime('now','-5 minutes'),
+           fill_report=?
+       WHERE id=?`,
+    ).run(
+      expectedBuild.selectorConfigVersion,
+      expectedBuild.buildFingerprint,
+      JSON.stringify({
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 1,
+        advanced: true,
+        published: false,
+        publishAttempted: false,
+        groupsExpected: 20,
+        groupsConfirmed: 17,
+        missingGroups: ['Grupo X'],
+        selectorConfigVersion: expectedBuild.selectorConfigVersion,
+        buildFingerprint: expectedBuild.buildFingerprint,
+      }),
+      jobAutoRec,
+    )
+
+    const autoPoll = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    assert.equal(
+      autoPoll.decision,
+      'dispatched',
+      'Future Job #10 equivalent on same build must auto-requeue after backoff without manual intervention',
+    )
+    assert.equal(autoPoll.command.jobId, jobAutoRec)
+    assert.equal(autoPoll.command.autoPublish, true)
+    const rowAfterAuto = db
+      .prepare('SELECT retry_count FROM publication_jobs WHERE id=?')
+      .get(jobAutoRec)
+    assert.equal(rowAfterAuto.retry_count, 1)
+
+    // Now prove uncertain publish (publish_attempt_at set) is NEVER auto-requeued even after backoff!
+    db.prepare(
+      `UPDATE publication_jobs SET status='awaiting_confirmation', publish_attempt_at=CURRENT_TIMESTAMP,
+           updated_at=datetime('now','-10 minutes'), fill_report=? WHERE id=?`,
+    ).run(JSON.stringify({ publishAttempted: true, published: false }), jobAutoRec)
+    db.prepare(
+      `UPDATE central_execution_commands SET delivery_state='completed' WHERE publication_job_id=?`,
+    ).run(jobAutoRec)
+    const blockedUncertain = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    assert.equal(blockedUncertain.command, null)
+    assert.equal(blockedUncertain.decision, 'blocked_unresolved_work')
+  }
+
   console.log(
-    '✓ Part 3 (Full Server + Orchestrator E2E, Job #10, Pre-start pending cleanup/backoff, Terminal stage, Compaction, 10 Phases & Manual vs Automatic Classification): all assertions passed.',
+    '✓ Part 3 (Full Server + Orchestrator E2E, P0.1/P0.2/P0.3/P1.1/P1.2/P1.3 & Manual vs Automatic Classification): all assertions passed.',
   )
   console.log('ALL FINAL PUBLICATION CYCLE TESTS PASSED!')
 } finally {

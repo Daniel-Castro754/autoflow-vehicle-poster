@@ -2211,6 +2211,98 @@ export function pollExecutionCommand(
         ),
       )
 
+      // P1.3: Autonomous bounded recovery for proven pre-click technical failures on the
+      // same build (e.g. future Job #10 equivalents with publishAttempted=false, published=false,
+      // publish_attempt_at IS NULL). Respects auto_retry, max_retries, full autonomy mode and
+      // progressive backoff; NEVER releases uncertain publications, open conflicts or platform restrictions.
+      const sameBuildPreClickCandidate =
+        account.mode === 'full' &&
+        account.paused === 0 &&
+        recoveryResult?.state === 'outdated_extension' &&
+        recoveryResult?.buildRelevance === 'same_build'
+      if (sameBuildPreClickCandidate) {
+        const orgRetryRow = db
+          .prepare('SELECT auto_retry autoRetry FROM organization_settings WHERE organization_id=?')
+          .get(auth.organizationId) as { autoRetry?: number } | undefined
+        if (orgRetryRow?.autoRetry === 1) {
+          for (let i = 0; i < decisions.length; i++) {
+            const item = decisions[i]
+            if (
+              !item.blocksOtherVehicles ||
+              item.status !== 'awaiting_confirmation' ||
+              !item.assessment ||
+              !item.assessment.safeForSelectorRecovery ||
+              item.assessment.publicationMayExist ||
+              item.assessment.evidence.openConflict ||
+              item.assessment.evidence.vehicleSold ||
+              item.assessment.classification === 'platform_restriction' ||
+              item.retryCount >= Math.max(1, item.maxRetries) ||
+              quarantinedJobIds.has(item.jobId) ||
+              deps.publicationDuplicateRisk(auth.organizationId, item.vehicleId, item.jobId)
+            ) {
+              continue
+            }
+            const jobTiming = db
+              .prepare(
+                `SELECT updated_at updatedAt, publish_attempt_at publishAttemptAt
+                 FROM publication_jobs WHERE id=? AND organization_id=? AND status='awaiting_confirmation'`,
+              )
+              .get(item.jobId, auth.organizationId) as
+              { updatedAt?: string | null; publishAttemptAt?: string | null } | undefined
+            if (!jobTiming || jobTiming.publishAttemptAt) continue
+            const updatedMs = parseSqliteTimestamp(jobTiming.updatedAt)
+            const requiredBackoffMs = Math.min(600_000, 60_000 * 2 ** item.retryCount)
+            if (updatedMs === null || now - updatedMs < requiredBackoffMs) continue
+
+            const requeued = db
+              .prepare(
+                `UPDATE publication_jobs
+                 SET status='pending',retry_count=retry_count+1,error_code=NULL,scheduled_at=NULL,
+                     extension_visible=1,started_at=NULL,filled_at=NULL,
+                     last_lease_token=COALESCE(lease_token,last_lease_token),
+                     lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
+                     execution_stage='',execution_stage_updated_at=NULL,
+                     updated_at=CURRENT_TIMESTAMP
+                 WHERE id=? AND organization_id=? AND status='awaiting_confirmation'
+                   AND paused=0 AND publish_attempt_at IS NULL`,
+              )
+              .run(item.jobId, auth.organizationId)
+            if (requeued.changes === 1) {
+              recordJobEventInline(
+                db,
+                auth.organizationId,
+                item.jobId,
+                'auto_retry_scheduled',
+                null,
+                {
+                  reason: 'pre_publish_technical_failure_recovery',
+                  confirmedNoPublication: true,
+                  attempt: item.retryCount + 1,
+                  maxRetries: item.maxRetries,
+                  classification: item.assessment.classification,
+                },
+              )
+              recordOrchestratorDecision(db, {
+                organizationId: auth.organizationId,
+                accountId,
+                jobId: item.jobId,
+                decision: 'pre_publish_auto_requeued',
+                reason: `Trabalho #${item.jobId} re-enfileirado automaticamente após falha técnica pré-clique comprovada (${item.retryCount + 1}/${item.maxRetries}).`,
+                policyRevision: policy.revision,
+                autonomyMode: account.mode,
+              })
+              decisions[i] = {
+                ...item,
+                status: 'pending',
+                retryCount: item.retryCount + 1,
+                blocksOtherVehicles: false,
+                reason: `Re-enfileirado automaticamente (${item.retryCount + 1}/${item.maxRetries}).`,
+              }
+            }
+          }
+        }
+      }
+
       const blockingDecision = decisions.find((item) => item.blocksOtherVehicles)
       if (blockingDecision) {
         const useRecoveryReason =
@@ -2244,6 +2336,7 @@ export function pollExecutionCommand(
       // Mark them isolated_exhausted so their specific vehicles stay fenced while other
       // independent pending vehicles on the profile can continue operating autonomously.
       for (const item of decisions) {
+        if (item.status === 'pending') continue
         isolatedVehicleIds.add(item.vehicleId)
         const marked = markJobIsolatedExhaustedInTx(
           db,

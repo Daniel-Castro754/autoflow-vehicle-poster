@@ -144,13 +144,27 @@ export type PublicationOutcomeOrigin =
   | 'reconciled_confirmed'
   | 'manual_confirmed'
   | 'external_uncertain'
+  | 'removed_without_confirmation'
   | 'not_published'
+
+export type ExternalConfirmationState =
+  'none' | 'submitted' | 'under_review' | 'active' | 'uncertain'
+
+export interface PublicationExecutionEvidence {
+  authorizationGranted: boolean
+  intentPersisted: boolean
+  clickProvenDispatched: boolean
+  clickPossiblyDispatched: boolean
+  externalConfirmation: ExternalConfirmationState
+  resultPersisted: boolean
+}
 
 export interface OperationalPublicationPhase {
   code: OperationalPublicationPhaseCode
   label: string
   publicationOrigin: PublicationOutcomeOrigin
   clickDispatched: boolean
+  evidence: PublicationExecutionEvidence
   reason: string
   observedStage: string
   confirmedStage: string
@@ -164,20 +178,26 @@ export function classifyPublicationOutcomeOrigin(input: {
   manualConfirmationObserved?: boolean
   eventTypes?: string[]
 }): PublicationOutcomeOrigin {
-  const report = readPublicationReport(input.fillReport)
+  const { report, evidenceValid } = inspectPublicationReport(input.fillReport)
   const events = Array.isArray(input.eventTypes) ? input.eventTypes : []
   const hasAutoEvent = events.includes('auto_published')
   const hasLateEvent = events.includes('late_publish_confirmed')
   const hasManualEvent =
     input.manualConfirmationObserved === true || events.includes('confirmed_published')
+  const publishedFlag = evidenceValid && report.published === true
+  const lateFlag = evidenceValid && report.lateConfirmation === true
 
-  if (hasLateEvent || (report.published === true && report.lateConfirmation === true)) {
+  if (hasLateEvent || (publishedFlag && lateFlag)) {
     return 'reconciled_confirmed'
   }
-  if (hasAutoEvent || report.published === true) {
+  if (hasAutoEvent || publishedFlag) {
     return 'automatic_confirmed'
   }
-  if (hasManualEvent || input.jobStatus === 'completed' || input.jobStatus === 'removed') {
+  if (input.jobStatus === 'removed') {
+    // A simple removal without prior confirmation MUST NOT be counted as manual_confirmed.
+    return hasManualEvent ? 'manual_confirmed' : 'removed_without_confirmation'
+  }
+  if (hasManualEvent || input.jobStatus === 'completed') {
     return 'manual_confirmed'
   }
   if (publicationMayExist({ publishAttemptAt: input.publishAttemptAt, fillReport: report })) {
@@ -241,17 +261,20 @@ export function classifyOperationalPublicationPhase(input: {
   resultUrl?: string | null
   fillReport?: unknown
   openConflict?: boolean
+  manualConfirmationObserved?: boolean
+  eventTypes?: string[]
 }): OperationalPublicationPhase {
-  const report = readPublicationReport(input.fillReport)
+  const { report, evidenceValid } = inspectPublicationReport(input.fillReport)
   const isDraftValidation = input.commandPurpose === 'draft_validation'
   const confirmedStage = String(input.commandStage || input.executionStage || '').trim()
   const observedStage = extractLastObservedStage(
     report.diagnostics,
     String(report.terminalStage || report.executionStage || confirmedStage || '').trim(),
   )
+  const publishedConfirmedFlag = evidenceValid && report.published === true
   const terminalStage = String(
     report.terminalStage ||
-      (report.published === true
+      (publishedConfirmedFlag
         ? 'published'
         : report.publishAttempted === true && report.publishNotClicked !== true
           ? 'publication_uncertain'
@@ -268,17 +291,87 @@ export function classifyOperationalPublicationPhase(input: {
   const flowIssues = Array.isArray(report.flowIssues)
     ? report.flowIssues.filter((x): x is string => typeof x === 'string' && x.length > 0)
     : []
-  const clickDispatched = Boolean(
-    report.published === true ||
-    (report.publishAttempted === true && report.publishNotClicked !== true) ||
-    (Boolean(input.publishAttemptAt) && report.publishNotClicked !== true),
-  )
+
+  const diagnosticsArr = Array.isArray(report.diagnostics) ? report.diagnostics : []
+  const hasDiag = (code: string) =>
+    diagnosticsArr.some(
+      (entry) =>
+        entry && typeof entry === 'object' && (entry as Record<string, unknown>).code === code,
+    )
+  const eventsArr = Array.isArray(input.eventTypes) ? input.eventTypes : []
+  const hasEvent = (code: string) => eventsArr.includes(code)
 
   const publicationOrigin = classifyPublicationOutcomeOrigin({
     jobStatus: input.jobStatus,
-    fillReport: report,
+    fillReport: input.fillReport,
     publishAttemptAt: input.publishAttemptAt,
+    manualConfirmationObserved: input.manualConfirmationObserved,
+    eventTypes: eventsArr,
   })
+
+  // Strict semantic separation (P1.1):
+  // - publishAttemptAt alone proves ONLY persisted intent / possible click, NEVER a proven click!
+  // - clickProvenDispatched requires explicit dispatch proof (clickDispatched flag, click_dispatched
+  //   phase/event, or verified automatic/reconciled confirmation).
+  const clickProvenDispatched = Boolean(
+    report.publishNotClicked !== true &&
+    (report.clickDispatched === true ||
+      report.publishPhase === 'click_dispatched' ||
+      hasDiag('publish_click_dispatched') ||
+      hasEvent('publish_click_dispatched') ||
+      publishedConfirmedFlag),
+  )
+  const intentPersisted = Boolean(
+    Boolean(input.publishAttemptAt) ||
+    hasDiag('publish_intent_persisted') ||
+    hasEvent('publish_intent_persisted') ||
+    hasEvent('publish_attempted') ||
+    report.publishPhase === 'click_pending' ||
+    clickProvenDispatched,
+  )
+  const authorizationGranted = Boolean(
+    intentPersisted ||
+    hasDiag('publish_authorization_granted') ||
+    hasEvent('publish_authorization_granted') ||
+    (!isDraftValidation &&
+      ['issued', 'delivered', 'acknowledged', 'started'].includes(
+        String(input.deliveryState || ''),
+      )),
+  )
+  const clickPossiblyDispatched = Boolean(
+    !clickProvenDispatched &&
+    report.publishNotClicked !== true &&
+    (Boolean(input.publishAttemptAt) ||
+      report.publishAttempted === true ||
+      report.publishPhase === 'click_pending' ||
+      report.publishPhase === 'result_unknown'),
+  )
+  const externalConfirmation: ExternalConfirmationState = publishedConfirmedFlag
+    ? report.listingState === 'under_review'
+      ? 'under_review'
+      : report.listingState === 'submitted'
+        ? 'submitted'
+        : 'active'
+    : publicationMayExist({ publishAttemptAt: input.publishAttemptAt, fillReport: report }) ||
+        input.openConflict
+      ? 'uncertain'
+      : 'none'
+  const resultPersisted = Boolean(
+    input.jobStatus === 'completed' ||
+    input.jobStatus === 'awaiting_confirmation' ||
+    input.jobStatus === 'removed' ||
+    input.deliveryState === 'completed' ||
+    hasEvent('publication_result_persisted'),
+  )
+
+  const evidence: PublicationExecutionEvidence = {
+    authorizationGranted,
+    intentPersisted,
+    clickProvenDispatched,
+    clickPossiblyDispatched,
+    externalConfirmation,
+    resultPersisted,
+  }
 
   const build = (
     code: OperationalPublicationPhaseCode,
@@ -289,7 +382,11 @@ export function classifyOperationalPublicationPhase(input: {
     code,
     label: PHASE_LABELS[code],
     publicationOrigin: overrideOrigin ?? publicationOrigin,
-    clickDispatched: overrideClick ?? clickDispatched,
+    clickDispatched: overrideClick ?? clickProvenDispatched,
+    evidence: {
+      ...evidence,
+      ...(overrideClick !== undefined ? { clickProvenDispatched: overrideClick } : {}),
+    },
     reason,
     observedStage,
     confirmedStage,
@@ -320,11 +417,11 @@ export function classifyOperationalPublicationPhase(input: {
         'not_published',
       )
     }
-    if (clickDispatched) {
+    if (clickProvenDispatched || clickPossiblyDispatched) {
       return build(
         'reconciliation_required',
         'Sinal inesperado de publicação detectado durante draft_validation; reconciliação obrigatória.',
-        true,
+        clickProvenDispatched,
         'external_uncertain',
       )
     }
@@ -338,7 +435,16 @@ export function classifyOperationalPublicationPhase(input: {
     )
   }
 
-  if (input.jobStatus === 'completed' || report.published === true) {
+  if (publicationOrigin === 'removed_without_confirmation') {
+    return build(
+      'reconciliation_required',
+      'Trabalho marcado como removido sem confirmação anterior de publicação (não contabilizado como confirmação manual ou automática).',
+      false,
+      'removed_without_confirmation',
+    )
+  }
+
+  if (input.jobStatus === 'completed' || publishedConfirmedFlag) {
     if (publicationOrigin === 'reconciled_confirmed') {
       return build(
         'published_confirmed',
@@ -353,15 +459,19 @@ export function classifyOperationalPublicationPhase(input: {
       return build(
         'published_confirmed',
         'Confirmação administrativa/manual (não comprova clique ou publicação automática).',
-        Boolean(report.publishAttempted === true && report.publishNotClicked !== true),
+        clickProvenDispatched,
         'manual_confirmed',
       )
     }
+    const stateDesc =
+      externalConfirmation === 'under_review'
+        ? 'Anúncio submetido e em análise na plataforma'
+        : externalConfirmation === 'submitted'
+          ? 'Publicação automática enviada e confirmada no DOM'
+          : 'Publicação automática confirmada externamente'
     return build(
       'published_confirmed',
-      input.resultUrl
-        ? `Publicação automática confirmada externamente (${input.resultUrl}).`
-        : 'Publicação automática confirmada externamente e persistida.',
+      input.resultUrl ? `${stateDesc} (${input.resultUrl}).` : `${stateDesc} e persistida.`,
       true,
       'automatic_confirmed',
     )
@@ -371,7 +481,7 @@ export function classifyOperationalPublicationPhase(input: {
     if (
       confirmedStage === 'confirming_publication' ||
       observedStage === 'confirming_publication' ||
-      (Boolean(input.publishAttemptAt) && report.publishPhase === 'click_dispatched')
+      clickProvenDispatched
     ) {
       return build(
         'awaiting_external_confirmation',
@@ -386,8 +496,8 @@ export function classifyOperationalPublicationPhase(input: {
     ) {
       return build(
         'publishing',
-        'Publicação autorizada e em andamento na etapa final.',
-        Boolean(input.publishAttemptAt),
+        'Publicação autorizada e em andamento na etapa final (intenção persistida).',
+        false,
       )
     }
     return build(
@@ -411,20 +521,13 @@ export function classifyOperationalPublicationPhase(input: {
 
   if (publicationMayExist({ publishAttemptAt: input.publishAttemptAt, fillReport: report })) {
     const phase = String(report.publishPhase || '')
+    const detail = clickProvenDispatched
+      ? 'Clique em Publicar foi disparado, mas sem confirmação externa definitiva; repetição bloqueada.'
+      : 'Intenção de publicação persistida com clique possivelmente disparado, sem confirmação externa; repetição bloqueada.'
     if (phase === 'result_unknown' || input.decisionReason === 'publication_uncertain') {
-      return build(
-        'result_uncertain',
-        flowIssues[0] ||
-          'Clique em Publicar pode ter ocorrido, mas sem confirmação externa definitiva; repetição bloqueada.',
-        true,
-      )
+      return build('result_uncertain', flowIssues[0] || detail, clickProvenDispatched)
     }
-    return build(
-      'reconciliation_required',
-      flowIssues[0] ||
-        'Tentativa de publicação sem confirmação final exige reconciliação manual antes de repetir.',
-      true,
-    )
+    return build('reconciliation_required', flowIssues[0] || detail, clickProvenDispatched)
   }
 
   if (input.jobStatus === 'awaiting_confirmation') {
