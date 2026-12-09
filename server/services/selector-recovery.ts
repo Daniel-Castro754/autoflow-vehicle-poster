@@ -277,6 +277,7 @@ export type SelectorRecoveryDecision =
       previousSelectorVersion: string | null
       loadedSelectorVersion: string | null
       attemptsSoFar: number
+      preStartAborts?: number
       nextEligibleAt: string | null
       blockingJobId: number | null
       classification: string | null
@@ -427,6 +428,11 @@ const VALIDATION_EVIDENCE_KEYS = [
   'advanced',
   'published',
   'publishAttempted',
+  'publishNotClicked',
+  'publishPhase',
+  'publishGate',
+  'executionStage',
+  'terminalStage',
   'unexpectedPublishSignal',
   'resultUrl',
   'layoutDriftSuspected',
@@ -622,6 +628,42 @@ function compactGroupOutcomeItem(item: unknown, ultraCompact = false): Record<st
   }
 }
 
+const CRITICAL_PUBLICATION_DIAGNOSTIC_CODES = new Set([
+  'publish_gate_evaluated',
+  'publish_gate_blocked',
+  'publish_button_detected',
+  'publish_button_unavailable',
+  'publish_authorization_requested',
+  'publish_authorization_granted',
+  'publish_authorization_rejected',
+  'publish_intent_persisted',
+  'publish_click_dispatched',
+  'publish_duplicate_prevented',
+  'publication_confirmed',
+  'publication_uncertain',
+  'publication_not_clicked',
+  'publication_result_persisted',
+  'execution_tab_close_requested',
+  'execution_tab_closed',
+  'execution_tab_close_failed',
+])
+
+function selectPriorityDiagnostics(diagnostics: unknown[], maxCount: number): unknown[] {
+  if (diagnostics.length <= maxCount) return diagnostics
+  const criticalIndices = new Set<number>()
+  for (let i = 0; i < diagnostics.length; i++) {
+    const code = String(asRecord(diagnostics[i])?.code || '')
+    if (CRITICAL_PUBLICATION_DIAGNOSTIC_CODES.has(code)) criticalIndices.add(i)
+  }
+  const criticalList = [...criticalIndices].slice(-maxCount)
+  const remaining = Math.max(0, maxCount - criticalList.length)
+  const tailIndices: number[] = []
+  for (let i = diagnostics.length - 1; i >= 0 && tailIndices.length < remaining; i--) {
+    if (!criticalIndices.has(i)) tailIndices.push(i)
+  }
+  return [...criticalList, ...tailIndices].sort((a, b) => a - b).map((idx) => diagnostics[idx])
+}
+
 // Keep evidence guaranteed valid UTF-8 JSON and strictly bounded without EVER discarding
 // execution identity, build identity, field/photo/native-validity proofs, audience category
 // counts, timing summary, reservation state or compaction metadata.
@@ -781,6 +823,15 @@ export function validationEvidenceJson(
     selectorConfigVersion: buildIdentity.selectorConfigVersion,
     buildIdentity,
     ...(executionIdentity ? { executionIdentity } : {}),
+    ...(evidence.publishGate && typeof evidence.publishGate === 'object'
+      ? { publishGate: evidence.publishGate }
+      : {}),
+    ...(typeof evidence.executionStage === 'string' && evidence.executionStage
+      ? { executionStage: truncateUtf8String(evidence.executionStage, 40) }
+      : {}),
+    ...(typeof evidence.terminalStage === 'string' && evidence.terminalStage
+      ? { terminalStage: truncateUtf8String(evidence.terminalStage, 40) }
+      : {}),
     reservationState,
     fieldsSummary: {
       confirmed: Number.isSafeInteger(Number(extra.fieldsConfirmed))
@@ -872,7 +923,7 @@ export function validationEvidenceJson(
   {
     const omittedFields = ['fieldTimings', 'rawDraftValidation', 'selectedGroups']
     const omittedCounts: Record<string, number> = {}
-    const keptDiags = diagnosticsArr.slice(-25)
+    const keptDiags = selectPriorityDiagnostics(diagnosticsArr, 25)
     if (diagnosticsArr.length > keptDiags.length) {
       omittedCounts.diagnostics = diagnosticsArr.length - keptDiags.length
     }
@@ -915,21 +966,21 @@ export function validationEvidenceJson(
     const omittedCounts: Record<string, number> = {
       fields: fieldsArr.length,
     }
-    const keyDiags = diagnosticsArr
-      .filter((entry) => {
-        const code = String(asRecord(entry)?.code || '')
-        return (
-          code.includes('stage') ||
-          code.includes('group') ||
-          code.includes('photo') ||
-          code.includes('location') ||
-          code.includes('fail') ||
-          code.includes('block') ||
-          code.includes('timeout') ||
-          code.includes('error')
-        )
-      })
-      .slice(-12)
+    const keyDiagsFiltered = diagnosticsArr.filter((entry) => {
+      const code = String(asRecord(entry)?.code || '')
+      return (
+        CRITICAL_PUBLICATION_DIAGNOSTIC_CODES.has(code) ||
+        code.includes('stage') ||
+        code.includes('group') ||
+        code.includes('photo') ||
+        code.includes('location') ||
+        code.includes('fail') ||
+        code.includes('block') ||
+        code.includes('timeout') ||
+        code.includes('error')
+      )
+    })
+    const keyDiags = selectPriorityDiagnostics(keyDiagsFiltered, 12)
     if (diagnosticsArr.length > keyDiags.length) {
       omittedCounts.diagnostics = diagnosticsArr.length - keyDiags.length
     }
@@ -1524,17 +1575,29 @@ export function validationBudgetForVersion(
   if (attempts >= MAX_VALIDATION_ATTEMPTS_PER_VERSION || preStartAborts >= 4) {
     return { attempts, preStartAborts, exhausted: true, backoffActive: false, nextEligibleAt: null }
   }
+  let nextEligibleMs = 0
   if (attempts > 0) {
     const lastMs = parseSqliteTimestamp(effectiveRows[0]?.at)
     const delayMs = VALIDATION_BACKOFF_MS[Math.min(attempts, VALIDATION_BACKOFF_MS.length - 1)]
     if (lastMs !== null && lastMs + delayMs > now) {
-      return {
-        attempts,
-        preStartAborts,
-        exhausted: false,
-        backoffActive: true,
-        nextEligibleAt: new Date(lastMs + delayMs).toISOString(),
-      }
+      nextEligibleMs = Math.max(nextEligibleMs, lastMs + delayMs)
+    }
+  }
+  if (preStartAborts >= 2) {
+    const PRE_START_BACKOFF_MS = [0, 0, 120_000, 300_000]
+    const lastPreStartMs = parseSqliteTimestamp(preStartRows[0]?.at)
+    const delayMs = PRE_START_BACKOFF_MS[Math.min(preStartAborts, PRE_START_BACKOFF_MS.length - 1)]
+    if (lastPreStartMs !== null && lastPreStartMs + delayMs > now) {
+      nextEligibleMs = Math.max(nextEligibleMs, lastPreStartMs + delayMs)
+    }
+  }
+  if (nextEligibleMs > now) {
+    return {
+      attempts,
+      preStartAborts,
+      exhausted: false,
+      backoffActive: true,
+      nextEligibleAt: new Date(nextEligibleMs).toISOString(),
     }
   }
   return { attempts, preStartAborts, exhausted: false, backoffActive: false, nextEligibleAt: null }
@@ -1765,17 +1828,21 @@ export function evaluateSelectorRecoveryCandidate(
       computedBudgetKey,
     )
     if (budget.exhausted) {
+      const preStartExhausted = budget.attempts === 0 && budget.preStartAborts >= 4
       return {
         eligible: false,
         state: 'validation_exhausted',
         previousSelectorVersion,
         loadedSelectorVersion,
         attemptsSoFar: budget.attempts,
+        preStartAborts: budget.preStartAborts,
         nextEligibleAt: null,
         blockingJobId: null,
         classification: null,
         budgetKey: computedBudgetKey,
-        reason: `Validação controlada em rascunho falhou ${budget.attempts}x na build ${computedBudgetKey || loadedSelectorVersion}. Pausa mantida até nova correção relevante.`,
+        reason: preStartExhausted
+          ? `Validação controlada em rascunho abortou ${budget.preStartAborts}x antes de iniciar na build ${computedBudgetKey || loadedSelectorVersion}. Pausa mantida até nova correção relevante ou estabilização do executor.`
+          : `Validação controlada em rascunho falhou ${budget.attempts}x na build ${computedBudgetKey || loadedSelectorVersion}. Pausa mantida até nova correção relevante.`,
       }
     }
     if (budget.backoffActive) {
@@ -1785,6 +1852,7 @@ export function evaluateSelectorRecoveryCandidate(
         previousSelectorVersion,
         loadedSelectorVersion,
         attemptsSoFar: budget.attempts,
+        preStartAborts: budget.preStartAborts,
         nextEligibleAt: budget.nextEligibleAt,
         blockingJobId: null,
         classification: null,
@@ -1970,10 +2038,26 @@ export function evaluateSelectorRecoveryCandidate(
     }
   }
   const reviewJobFailureBuild = readJobFailureBuild(db, organizationId, recoverable.job.id)
+  const reviewJobReportRow = db
+    .prepare('SELECT fill_report fillReport FROM publication_jobs WHERE id=? AND organization_id=?')
+    .get(recoverable.job.id, organizationId) as { fillReport?: string | null } | undefined
+  const reviewJobReport = parseEvidenceRecord(reviewJobReportRow?.fillReport)
   const reviewFailureDomain = inferFailureDomain({
     classification: recoverable.assessment.classification,
     errorCode: recoverable.assessment.reason,
     missingFields: recoverable.assessment.missingFields,
+    notFoundFields: Array.isArray(reviewJobReport.notFoundFields)
+      ? (reviewJobReport.notFoundFields as string[])
+      : [],
+    missingGroups: Array.isArray(reviewJobReport.missingGroups)
+      ? (reviewJobReport.missingGroups as string[])
+      : [],
+    groupOutcomes: Array.isArray(reviewJobReport.groupOutcomes)
+      ? reviewJobReport.groupOutcomes
+      : [],
+    flowIssues: Array.isArray(reviewJobReport.flowIssues)
+      ? (reviewJobReport.flowIssues as string[])
+      : [],
   })
   const reviewSelectorNewer =
     hasValidLoadedVersion && isNewerSelectorVersion(loadedSelectorVersion, previousSelectorVersion)
@@ -2019,17 +2103,21 @@ export function evaluateSelectorRecoveryCandidate(
     computedBudgetKey,
   )
   if (budget.exhausted) {
+    const preStartExhausted = budget.attempts === 0 && budget.preStartAborts >= 4
     return {
       eligible: false,
       state: 'validation_exhausted',
       previousSelectorVersion,
       loadedSelectorVersion,
       attemptsSoFar: budget.attempts,
+      preStartAborts: budget.preStartAborts,
       nextEligibleAt: null,
       blockingJobId: recoverable.job.id,
       classification: recoverable.assessment.classification,
       budgetKey: computedBudgetKey,
-      reason: `Validação em rascunho do trabalho #${recoverable.job.id} falhou ${budget.attempts}x na build ${computedBudgetKey || loadedSelectorVersion}.`,
+      reason: preStartExhausted
+        ? `Validação em rascunho do trabalho #${recoverable.job.id} abortou ${budget.preStartAborts}x antes de iniciar na build ${computedBudgetKey || loadedSelectorVersion}.`
+        : `Validação em rascunho do trabalho #${recoverable.job.id} falhou ${budget.attempts}x na build ${computedBudgetKey || loadedSelectorVersion}.`,
     }
   }
   if (budget.backoffActive) {
@@ -2039,6 +2127,7 @@ export function evaluateSelectorRecoveryCandidate(
       previousSelectorVersion,
       loadedSelectorVersion,
       attemptsSoFar: budget.attempts,
+      preStartAborts: budget.preStartAborts,
       nextEligibleAt: budget.nextEligibleAt,
       blockingJobId: recoverable.job.id,
       classification: recoverable.assessment.classification,
@@ -3421,12 +3510,34 @@ export function completeDraftValidationInTx(
       if (input.publicationDuplicateRisk?.(input.organizationId, other.vehicleId, other.id))
         continue
       const assessment = classifyJobReconciliation(db, input.organizationId, other.id)
-      if (
-        !assessment ||
-        !assessment.safeForSelectorRecovery ||
-        !assessment.failedSelectorVersion ||
-        !isNewerSelectorVersion(cleanSelectorVersion, assessment.failedSelectorVersion)
-      ) {
+      if (!assessment || !assessment.safeForSelectorRecovery || !assessment.failedSelectorVersion) {
+        continue
+      }
+      const otherSelectorNewer = isNewerSelectorVersion(
+        cleanSelectorVersion,
+        assessment.failedSelectorVersion,
+      )
+      const loadedBuildForCascade = sanitizeBuildIdentity({
+        ...input.report,
+        selectorConfigVersion: cleanSelectorVersion,
+      })
+      const otherBuildRelevant =
+        !otherSelectorNewer &&
+        Boolean(loadedBuildForCascade.buildFingerprint) &&
+        compareBuildRelevance(
+          loadedBuildForCascade,
+          {
+            ...readJobFailureBuild(db, input.organizationId, other.id),
+            selectorConfigVersion: assessment.failedSelectorVersion,
+          },
+          inferFailureDomain({
+            classification: assessment.classification,
+            errorCode: assessment.reason,
+            missingFields: assessment.missingFields,
+          }),
+          getExpectedExtensionBuildIdentity(),
+        ).status === 'relevant_fix'
+      if (!otherSelectorNewer && !otherBuildRelevant) {
         continue
       }
       if (hasRecoveryColumns(db)) {

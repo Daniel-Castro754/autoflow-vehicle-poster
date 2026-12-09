@@ -929,6 +929,13 @@ function buildStage2Dom(
                         rect: { left: 200, top: 766, width: 150, height: 38 },
                         onClick: () => {
                           h.location.setUrl('https://www.facebook.com/marketplace/you/selling')
+                          s2.main.append(
+                            new FakeElement(
+                              'a',
+                              { href: '/marketplace/item/102999888' },
+                              { text: 'Toyota Corolla 2024' },
+                            ),
+                          )
                         },
                       },
                     )
@@ -955,6 +962,7 @@ function buildStage2Dom(
     'doc-102',
     {
       executionDocument: '/marketplace/create/vehicle',
+      expectedListingTokens: ['Toyota', 'Corolla', '2024'],
     },
   )
   assert.equal(pub.clicked, true)
@@ -2073,6 +2081,13 @@ const sampleVehicleTask = (jobId) => ({
         groupCount: 3,
         onPublish: () => {
           h.location.setUrl('https://www.facebook.com/marketplace/item/888999111/')
+          stage2.main.append(
+            new FakeElement(
+              'h1',
+              {},
+              { text: '2024 Toyota Corolla XEi 2.0 R$ 129.900 45.000 km Ativo' },
+            ),
+          )
         },
       })
     },
@@ -2237,6 +2252,13 @@ const sampleVehicleTask = (jobId) => ({
         groupCount: 2,
         onPublish: () => {
           h.location.setUrl('https://www.facebook.com/marketplace/item/999000222/')
+          stage2.main.append(
+            new FakeElement(
+              'h1',
+              {},
+              { text: '2024 Toyota Corolla XEi 2.0 R$ 129.900 45.000 km Ativo' },
+            ),
+          )
         },
       })
     },

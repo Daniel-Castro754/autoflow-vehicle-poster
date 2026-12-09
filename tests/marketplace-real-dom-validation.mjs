@@ -1540,7 +1540,16 @@ const fullRealTask = (jobId) => ({
         {
           text: 'Postar',
           rect: { left: 20, top: 760, width: 200, height: 38 },
-          onClick: () => h.location.setUrl('https://www.facebook.com/marketplace/item/2026120299/'),
+          onClick: () => {
+            h.location.setUrl('https://www.facebook.com/marketplace/item/2026120299/')
+            main2.append(
+              new FakeElement(
+                'h1',
+                {},
+                { text: '2024 Toyota Corolla XEi 2.0 R$ 124.900 42.000 km Ativo' },
+              ),
+            )
+          },
         },
       )
       main2.append(publishBtn)

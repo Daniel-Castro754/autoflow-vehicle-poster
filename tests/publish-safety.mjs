@@ -762,7 +762,7 @@ try {
       leaseToken: latePrepared.leaseToken,
       published: true,
       publishAttempted: true,
-      resultUrl: 'https://www.facebook.com/marketplace/item/321',
+      resultUrl: `https://www.facebook.com/marketplace/item/321${lateJob.id}`,
     }
     const confirmed = await call(`/extension/jobs/${lateJob.id}/fill-result`, adminToken, {
       method: 'PATCH',

@@ -847,6 +847,9 @@ export async function handlePublicationManagementRoute(
           status: nextStatus,
           retryConsumed: nextStatus === 'pending',
           confirmedNoPublication: b.confirmNoPublication === true,
+          ...(nextStatus === 'completed'
+            ? { confirmationSource: 'manual_admin', automaticPublication: false }
+            : {}),
         },
       )
       db.exec('COMMIT')

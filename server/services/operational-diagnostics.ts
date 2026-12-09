@@ -9,6 +9,7 @@ import { classifyJobReconciliation } from './execution-reconciliation.ts'
 import { classifyUnresolvedJobBlocking } from './job-lifecycle.ts'
 import { inferIncidentTaxonomy } from './operational-incidents.ts'
 import { operationalHealth } from './operational-health.ts'
+import { classifyOperationalPublicationPhase } from './publication-evidence.ts'
 import { parseSqliteTimestamp } from './profile-capacity.ts'
 import { inspectValidationEvidenceIntegrity } from './selector-recovery.ts'
 
@@ -239,7 +240,7 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
         name: string
       }>
       const hasBuildCols = cols.some((c) => c.name === 'build_fingerprint')
-      return db
+      const rows = db
         .prepare(
           hasBuildCols
             ? `SELECT c.command_uid commandUid, c.social_account_id accountId, a.label accountLabel,
@@ -250,9 +251,12 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
                 c.selector_config_version selectorConfigVersion, c.execution_engine_version executionEngineVersion,
                 c.evidence_contract_version evidenceContractVersion, c.build_commit buildCommit,
                 c.build_fingerprint buildFingerprint, c.decision_reason decisionReason,
-                c.created_at createdAt, c.started_at startedAt, c.completed_at completedAt
+                c.created_at createdAt, c.started_at startedAt, c.completed_at completedAt,
+                j.status jobStatus, j.fill_report jobFillReport, j.publish_attempt_at jobPublishAttemptAt,
+                j.result_url jobResultUrl, j.execution_stage jobExecutionStage
                FROM central_execution_commands c
                LEFT JOIN social_accounts a ON a.id=c.social_account_id AND a.organization_id=c.organization_id
+               LEFT JOIN publication_jobs j ON j.id=c.publication_job_id AND j.organization_id=c.organization_id
                WHERE c.organization_id=?
                ORDER BY c.id DESC LIMIT 20`
             : `SELECT c.command_uid commandUid, c.social_account_id accountId, a.label accountLabel,
@@ -261,13 +265,38 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
                 c.stage, c.stage_updated_at stageUpdatedAt, c.last_heartbeat_at lastHeartbeatAt,
                 c.max_execution_deadline_at maxExecutionDeadlineAt,
                 c.selector_config_version selectorConfigVersion, c.decision_reason decisionReason,
-                c.created_at createdAt, c.started_at startedAt, c.completed_at completedAt
+                c.created_at createdAt, c.started_at startedAt, c.completed_at completedAt,
+                j.status jobStatus, j.fill_report jobFillReport, j.publish_attempt_at jobPublishAttemptAt,
+                j.result_url jobResultUrl
                FROM central_execution_commands c
                LEFT JOIN social_accounts a ON a.id=c.social_account_id AND a.organization_id=c.organization_id
+               LEFT JOIN publication_jobs j ON j.id=c.publication_job_id AND j.organization_id=c.organization_id
                WHERE c.organization_id=?
                ORDER BY c.id DESC LIMIT 20`,
         )
         .all(organizationId) as Array<Record<string, unknown>>
+      return rows.map((row): Record<string, unknown> => {
+        const phase = classifyOperationalPublicationPhase({
+          jobStatus: typeof row.jobStatus === 'string' ? row.jobStatus : null,
+          commandPurpose: typeof row.commandPurpose === 'string' ? row.commandPurpose : null,
+          deliveryState: typeof row.deliveryState === 'string' ? row.deliveryState : null,
+          decisionReason: typeof row.decisionReason === 'string' ? row.decisionReason : null,
+          commandStage: typeof row.stage === 'string' ? row.stage : null,
+          executionStage: typeof row.jobExecutionStage === 'string' ? row.jobExecutionStage : null,
+          publishAttemptAt: row.jobPublishAttemptAt,
+          resultUrl: typeof row.jobResultUrl === 'string' ? row.jobResultUrl : null,
+          fillReport: row.jobFillReport,
+        })
+        const rest = { ...row }
+        delete rest.jobFillReport
+        delete rest.jobPublishAttemptAt
+        delete rest.jobResultUrl
+        delete rest.jobExecutionStage
+        return {
+          ...rest,
+          publicationPhase: phase,
+        }
+      })
     } catch {
       return []
     }
