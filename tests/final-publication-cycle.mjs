@@ -1062,6 +1062,22 @@ function createBackgroundHarness({
     fetch: async (url, init) => {
       fetchCalls.push({ url, init })
       if (fetchHandler) return fetchHandler(url, init)
+      if (String(url).includes('/fill-result')) {
+        let parsed = {}
+        try {
+          parsed = JSON.parse(String(init?.body || '{}'))
+        } catch {
+          /* ignore */
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            status: parsed.published === true ? 'completed' : 'awaiting_confirmation',
+          }),
+        }
+      }
       return {
         ok: true,
         status: 200,
@@ -1072,7 +1088,7 @@ function createBackgroundHarness({
   ctx.globalThis = ctx
   const instrumentedBg =
     backgroundSource +
-    '\nglobalThis.__BG_EXPORTS__ = { safeRemoveTab, acknowledgeResult, validatePendingTab, queueFillResult };'
+    '\nglobalThis.__BG_EXPORTS__ = { safeRemoveTab, acknowledgeResult, validatePendingTab, queueFillResult, deliverResult };'
   vm.runInContext(instrumentedBg, ctx)
 
   const sendMessage = (msg, sender = {}) =>
@@ -1559,6 +1575,268 @@ function createBackgroundHarness({
   assert.ok(outboxEntry, 'Confirmed publication must be persisted in pendingResults outbox offline')
   assert.equal(outboxEntry.payload.published, true)
   assert.equal(outboxEntry.payload.terminalStage, 'published')
+}
+
+// 2.6 ACK Synchronization with Server Decision:
+//   - published:true downgraded by server to awaiting_confirmation -> NOT in confirmedPublishes, pendingPublishes preserved
+//   - published:true accepted as completed -> recorded in confirmedPublishes, pendingPublishes removed
+//   - Ambiguous/incomplete HTTP 200 ({ ok: true } without status, or {}) -> NEVER confirms, preserves outbox & pendingPublishes
+//   - Uncertain/downgraded response -> SW restart -> late confirmation accepted as completed + jobId/leaseToken isolation
+{
+  // (a) published:true downgraded by server to awaiting_confirmation + isolation of another job
+  const downgradedSw = createBackgroundHarness({
+    initialStorage: {
+      token: 'tok-ack-sync',
+      pendingJob: {
+        jobId: 30,
+        accountId: 1,
+        leaseToken: 'lease_ack_30',
+        tabId: 96,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_ack_30',
+        commandUid: 'cmd_ack_30',
+        commandPurpose: 'publish',
+      },
+      pendingPublishes: {
+        30: {
+          tabId: 96,
+          jobId: 30,
+          accountId: 1,
+          leaseToken: 'lease_ack_30',
+          document: '/marketplace/create/vehicle',
+          documentId: 'doc_ack_30',
+          commandUid: 'cmd_ack_30',
+          phase: 'click_dispatched',
+        },
+        31: {
+          tabId: 97,
+          jobId: 31,
+          accountId: 2,
+          leaseToken: 'lease_ack_31',
+          document: '/marketplace/create/vehicle',
+          documentId: 'doc_ack_31',
+          commandUid: 'cmd_ack_31',
+          phase: 'click_dispatched',
+        },
+      },
+    },
+    fetchHandler: async (url) => {
+      if (String(url).includes('/jobs/30/fill-result')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            status: 'awaiting_confirmation',
+            reviewKind: 'publication_uncertain',
+          }),
+        }
+      }
+      if (String(url).includes('/jobs/31/fill-result')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, status: 'completed' }),
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    },
+  })
+
+  const downRes = await downgradedSw.exports.queueFillResult(30, 'tok-ack-sync', {
+    leaseToken: 'lease_ack_30',
+    tabId: 96,
+    document: '/marketplace/create/vehicle',
+    documentId: 'doc_ack_30',
+    published: true,
+    publishAttempted: true,
+    clickDispatched: true,
+  })
+  assert.equal(downRes.status, 'awaiting_confirmation')
+  assert.equal(
+    downgradedSw.stored.confirmedPublishes?.['30:lease_ack_30'],
+    undefined,
+    'Downgraded published:true MUST NOT populate confirmedPublishes',
+  )
+  assert.ok(
+    downgradedSw.stored.pendingPublishes?.['30'],
+    'Downgraded published:true MUST preserve pendingPublishes for reconciliation and anti-duplicity',
+  )
+  assert.equal(
+    downgradedSw.stored.pendingPublishes['30'].lastServerAck?.status,
+    'awaiting_confirmation',
+  )
+  assert.equal(downgradedSw.stored.pendingPublishes['30'].lastServerAck?.downgraded, true)
+  assert.equal(
+    downgradedSw.stored.pendingResults?.['30:lease_ack_30'],
+    undefined,
+    'Delivered downgraded attempt should not loop infinitely in pendingResults',
+  )
+
+  // Isolation: confirming job 31 as completed MUST confirm ONLY 31:lease_ack_31 and keep job 30 preserved!
+  const ok31 = await downgradedSw.exports.queueFillResult(31, 'tok-ack-sync', {
+    leaseToken: 'lease_ack_31',
+    tabId: 97,
+    document: '/marketplace/create/vehicle',
+    documentId: 'doc_ack_31',
+    published: true,
+    publishAttempted: true,
+    clickDispatched: true,
+    confirmationStatus: 'confirmed_listing_url',
+    listingState: 'submitted',
+    externalListingId: '310000111',
+    resultUrl: 'https://www.facebook.com/marketplace/item/310000111',
+  })
+  assert.equal(ok31.status, 'completed')
+  assert.equal(
+    downgradedSw.stored.confirmedPublishes?.['31:lease_ack_31']?.serverStatus,
+    'completed',
+  )
+  assert.equal(downgradedSw.stored.pendingPublishes?.['31'], undefined)
+  assert.ok(
+    downgradedSw.stored.pendingPublishes?.['30'],
+    'Job 30 must remain isolated and preserved',
+  )
+  assert.equal(downgradedSw.stored.confirmedPublishes?.['30:lease_ack_30'], undefined)
+
+  // (b) SW restart after awaiting_confirmation -> pendingPublishes survives, duplicate click still blocked,
+  //     and late correlated confirmation accepted as completed populates confirmedPublishes!
+  const afterRestartSw = createBackgroundHarness({
+    initialStorage: downgradedSw.stored,
+    fetchHandler: async (url) => {
+      if (String(url).includes('/jobs/30/fill-result')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, status: 'completed' }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    },
+  })
+  assert.ok(afterRestartSw.stored.pendingPublishes?.['30'])
+  assert.equal(afterRestartSw.stored.pendingPublishes['30'].lastServerAck?.downgraded, true)
+  assert.equal(afterRestartSw.stored.confirmedPublishes?.['30:lease_ack_30'], undefined)
+
+  // Duplicate publish-started after SW restart MUST STILL be prevented!
+  const dupAfterDowngrade = await afterRestartSw.sendMessage(
+    {
+      type: 'AUTOFLOW_PUBLISH_STARTED',
+      jobId: 30,
+      document: '/marketplace/create/vehicle',
+      documentId: 'doc_ack_30',
+      report: { filledCount: 15, totalCount: 15 },
+    },
+    {
+      tab: { id: 96, url: 'https://www.facebook.com/marketplace/create/vehicle' },
+      frameId: 0,
+      url: 'https://www.facebook.com/marketplace/create/vehicle',
+      documentId: 'doc_ack_30',
+    },
+  )
+  assert.equal(dupAfterDowngrade.ok, false)
+
+  // Late correlated AUTOFLOW_FILL_RESULT (published:true) accepted as completed by server!
+  const lateAfterRestart = await afterRestartSw.sendMessage(
+    {
+      type: 'AUTOFLOW_FILL_RESULT',
+      jobId: 30,
+      document: '/marketplace/create/vehicle',
+      documentId: 'doc_ack_30',
+      executionStage: 'published',
+      terminalStage: 'published',
+      report: {
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 8,
+        published: true,
+        publishAttempted: true,
+        clickDispatched: true,
+        confirmationStatus: 'confirmed_listing_url',
+        listingState: 'active',
+        externalListingId: '300000999',
+        resultUrl: 'https://www.facebook.com/marketplace/item/300000999',
+      },
+    },
+    {
+      tab: { id: 96, url: 'https://www.facebook.com/marketplace/item/300000999' },
+      frameId: 0,
+      url: 'https://www.facebook.com/marketplace/item/300000999',
+      documentId: 'doc_ack_30',
+    },
+  )
+  assert.equal(lateAfterRestart.ok, true)
+  assert.equal(
+    afterRestartSw.stored.confirmedPublishes?.['30:lease_ack_30']?.serverStatus,
+    'completed',
+  )
+  assert.equal(
+    afterRestartSw.stored.confirmedPublishes?.['30:lease_ack_30']?.externalListingId,
+    '300000999',
+  )
+  assert.equal(afterRestartSw.stored.pendingPublishes?.['30'], undefined)
+
+  // (c) Ambiguous or incomplete HTTP 200 server response ({ ok: true } without status, and {})
+  //     MUST NOT confirm, MUST preserve both pendingPublishes AND pendingResults!
+  for (const [idx, ambiguousBody] of [
+    [32, { ok: true }],
+    [33, {}],
+  ]) {
+    const ambSw = createBackgroundHarness({
+      initialStorage: {
+        token: 'tok-ack-amb',
+        pendingJob: {
+          jobId: idx,
+          accountId: 1,
+          leaseToken: `lease_amb_${idx}`,
+          tabId: 100 + idx,
+          document: '/marketplace/create/vehicle',
+          documentId: `doc_amb_${idx}`,
+          commandPurpose: 'publish',
+        },
+        pendingPublishes: {
+          [idx]: {
+            tabId: 100 + idx,
+            jobId: idx,
+            accountId: 1,
+            leaseToken: `lease_amb_${idx}`,
+            document: '/marketplace/create/vehicle',
+            documentId: `doc_amb_${idx}`,
+            phase: 'click_dispatched',
+          },
+        },
+      },
+      fetchHandler: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ambiguousBody,
+      }),
+    })
+    await ambSw.exports.queueFillResult(idx, 'tok-ack-amb', {
+      leaseToken: `lease_amb_${idx}`,
+      tabId: 100 + idx,
+      document: '/marketplace/create/vehicle',
+      documentId: `doc_amb_${idx}`,
+      published: true,
+      publishAttempted: true,
+      clickDispatched: true,
+      confirmationStatus: 'confirmed_listing_url',
+      listingState: 'submitted',
+      externalListingId: `99000${idx}`,
+      resultUrl: `https://www.facebook.com/marketplace/item/99000${idx}`,
+    })
+    assert.equal(
+      ambSw.stored.confirmedPublishes?.[`${idx}:lease_amb_${idx}`],
+      undefined,
+      'HTTP 200 without explicit server status MUST NOT populate confirmedPublishes',
+    )
+    assert.ok(
+      ambSw.stored.pendingPublishes?.[String(idx)],
+      'HTTP 200 without explicit server status MUST preserve pendingPublishes',
+    )
+    assert.equal(ambSw.stored.pendingPublishes[String(idx)].lastServerAck?.status, 'ambiguous')
+    assert.ok(
+      ambSw.stored.pendingResults?.[`${idx}:lease_amb_${idx}`],
+      'HTTP 200 without explicit server status MUST preserve pendingResults outbox for reconciliation',
+    )
+    assert.ok(ambSw.stored.pendingResults[`${idx}:lease_amb_${idx}`].ambiguousAckAt > 0)
+  }
 }
 
 console.log(
@@ -3042,6 +3320,167 @@ try {
     assert.equal(afterDelayedRow.status, 'completed')
     assert.equal(afterDelayedRow.result_url, 'https://www.facebook.com/marketplace/item/666222888')
     assert.equal(JSON.parse(afterDelayedRow.fill_report).published, true)
+  }
+
+  // 3.12 Real Background <-> Real HTTP Server Integration for ACK Synchronization:
+  //      background.js sends published:true without external proof -> real server downgrades to
+  //      HTTP 200 awaiting_confirmation -> background preserves pendingPublishes across SW restart
+  //      and NEVER populates confirmedPublishes -> later correlated published:true is accepted by
+  //      real server as completed -> ONLY THEN background records confirmedPublishes & clears pendingPublishes!
+  {
+    db.prepare(
+      `UPDATE publication_jobs SET status='canceled' WHERE social_account_id=? AND status IN ('pending','filling','awaiting_confirmation')`,
+    ).run(danielAcc.id)
+    db.prepare(`UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=?`).run(
+      danielAcc.id,
+    )
+    const vAck = await createVehicleWithPhoto('Nivus Real Ack Sync')
+    const jAck = enqueue(vAck, danielAcc.id, 1)
+    const polled = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    assert.equal(polled.decision, 'dispatched')
+    assert.equal(polled.command.jobId, jAck)
+    const started = await startAndBind(polled.command, 'inst_daniel_pub_01', 530, 'doc_ack_real_01')
+    await api(`/api/extension/jobs/${jAck}/publish-started`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 530,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_ack_real_01',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+      }),
+    })
+
+    const realServerFetch = async (url, init) => {
+      const targetUrl = String(url).replace('http://127.0.0.1:3333/api', srv.base)
+      return fetch(targetUrl, init)
+    }
+
+    const bgBeforeRestart = createBackgroundHarness({
+      initialStorage: {
+        token,
+        instanceId: 'inst_daniel_pub_01',
+        pendingJob: {
+          jobId: jAck,
+          accountId: danielAcc.id,
+          leaseToken: started.leaseToken,
+          tabId: 530,
+          document: '/marketplace/create/vehicle',
+          documentId: 'doc_ack_real_01',
+          commandUid: polled.command.commandUid,
+          instanceId: 'inst_daniel_pub_01',
+          policyRevision,
+          commandPurpose: 'publish',
+        },
+        pendingPublishes: {
+          [jAck]: {
+            tabId: 530,
+            jobId: jAck,
+            accountId: danielAcc.id,
+            leaseToken: started.leaseToken,
+            document: '/marketplace/create/vehicle',
+            documentId: 'doc_ack_real_01',
+            commandUid: polled.command.commandUid,
+            instanceId: 'inst_daniel_pub_01',
+            policyRevision,
+            phase: 'click_dispatched',
+          },
+        },
+      },
+      fetchHandler: realServerFetch,
+    })
+
+    // Step 1: Send published:true WITHOUT external evidence -> real server returns HTTP 200 awaiting_confirmation
+    const realDowngraded = await bgBeforeRestart.exports.queueFillResult(jAck, token, {
+      leaseToken: started.leaseToken,
+      tabId: 530,
+      document: '/marketplace/create/vehicle',
+      documentId: 'doc_ack_real_01',
+      commandUid: polled.command.commandUid,
+      instanceId: 'inst_daniel_pub_01',
+      policyRevision,
+      extensionVersion: '0.14.0',
+      selectorConfigVersion: expectedBuild.selectorConfigVersion,
+      executionEngineVersion: expectedBuild.executionEngineVersion,
+      evidenceContractVersion: expectedBuild.evidenceContractVersion,
+      buildFingerprint: expectedBuild.buildFingerprint,
+      filledCount: 15,
+      totalCount: 15,
+      imageCount: 1,
+      advanced: true,
+      published: true,
+      publishAttempted: true,
+      clickDispatched: true,
+    })
+    assert.equal(realDowngraded.ok, true)
+    assert.equal(realDowngraded.status, 'awaiting_confirmation')
+    assert.equal(
+      bgBeforeRestart.stored.confirmedPublishes?.[`${jAck}:${started.leaseToken}`],
+      undefined,
+      'Real server downgrade MUST NOT mark confirmedPublishes in background',
+    )
+    assert.ok(
+      bgBeforeRestart.stored.pendingPublishes?.[String(jAck)],
+      'Real server downgrade MUST preserve pendingPublishes in background',
+    )
+    assert.equal(
+      bgBeforeRestart.stored.pendingPublishes[String(jAck)].lastServerAck?.downgraded,
+      true,
+    )
+
+    // Step 2: Simulate SW restart and deliver legitimate late correlated confirmation to real server!
+    const bgAfterRestart = createBackgroundHarness({
+      initialStorage: bgBeforeRestart.stored,
+      fetchHandler: realServerFetch,
+    })
+    const lateRealResp = await bgAfterRestart.sendMessage(
+      {
+        type: 'AUTOFLOW_FILL_RESULT',
+        jobId: jAck,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_ack_real_01',
+        executionStage: 'published',
+        terminalStage: 'published',
+        report: {
+          selectorConfigVersion: expectedBuild.selectorConfigVersion,
+          executionEngineVersion: expectedBuild.executionEngineVersion,
+          evidenceContractVersion: expectedBuild.evidenceContractVersion,
+          buildFingerprint: expectedBuild.buildFingerprint,
+          filledCount: 15,
+          totalCount: 15,
+          imageCount: 1,
+          advanced: true,
+          published: true,
+          publishAttempted: true,
+          clickDispatched: true,
+          confirmationStatus: 'confirmed_listing_url',
+          listingState: 'active',
+          externalListingId: '666999444',
+          resultUrl: 'https://www.facebook.com/marketplace/item/666999444',
+        },
+      },
+      {
+        tab: { id: 530, url: 'https://www.facebook.com/marketplace/item/666999444' },
+        frameId: 0,
+        url: 'https://www.facebook.com/marketplace/item/666999444',
+        documentId: 'doc_ack_real_01',
+      },
+    )
+    assert.equal(lateRealResp.ok, true)
+    assert.equal(lateRealResp.data?.status, 'completed')
+    assert.equal(
+      bgAfterRestart.stored.confirmedPublishes?.[`${jAck}:${started.leaseToken}`]?.serverStatus,
+      'completed',
+    )
+    assert.equal(bgAfterRestart.stored.pendingPublishes?.[String(jAck)], undefined)
+    const dbRowAck = db
+      .prepare('SELECT status, result_url FROM publication_jobs WHERE id=?')
+      .get(jAck)
+    assert.equal(dbRowAck.status, 'completed')
+    assert.equal(dbRowAck.result_url, 'https://www.facebook.com/marketplace/item/666999444')
   }
 
   console.log(

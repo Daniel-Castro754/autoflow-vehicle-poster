@@ -3111,14 +3111,22 @@ async function quarantineResult(entry, error) {
   }
   // Retain pendingPublishes and all evidence; do not retry the rejected lease.
 }
-async function recordConfirmedPublish(entry) {
-  if (!entry?.jobId || !entry?.leaseToken || entry?.payload?.published !== true) return
+async function recordConfirmedPublish(entry, serverResponse) {
+  if (!entry?.jobId || !entry?.leaseToken) return
+  const serverStatus =
+    typeof serverResponse?.status === 'string' ? serverResponse.status.trim() : ''
+  const serverConfirmed =
+    serverResponse?.ok === true && (serverStatus === 'completed' || serverStatus === 'removed')
+  if (!serverConfirmed) return
+  if (entry.payload?.published !== true && serverResponse.preservedConfirmedPublication !== true)
+    return
   const key = `${entry.jobId}:${entry.leaseToken}`
   const { confirmedPublishes } = await chrome.storage.local.get('confirmedPublishes')
   const next = { ...(confirmedPublishes || {}) }
   next[key] = {
     jobId: entry.jobId,
     leaseToken: entry.leaseToken,
+    serverStatus,
     externalListingId: String(entry.payload.externalListingId || ''),
     listingState: String(entry.payload.listingState || ''),
     confirmationStatus: String(entry.payload.confirmationStatus || ''),
@@ -3134,17 +3142,78 @@ async function recordConfirmedPublish(entry) {
   }
   await chrome.storage.local.set({ confirmedPublishes: next })
 }
-async function acknowledgeResult(entry) {
+async function annotatePendingPublishServerAck(jobId, leaseToken, ackInfo) {
+  const stored = await chrome.storage.local.get(['pendingPublishes', 'pendingPublish'])
+  const entries = pendingPublishes(stored)
+  const current = entries[jobId]
+  if (!current || (leaseToken && current.leaseToken !== leaseToken)) return
+  entries[jobId] = {
+    ...current,
+    lastServerAck: {
+      status: String(ackInfo.status || 'ambiguous'),
+      downgraded: ackInfo.downgraded === true,
+      ...(ackInfo.reviewKind ? { reviewKind: String(ackInfo.reviewKind) } : {}),
+      at: Date.now(),
+    },
+  }
+  await chrome.storage.local.set({ pendingPublishes: entries })
+}
+async function acknowledgeResult(entry, serverResponse = null) {
   const key = `${entry.jobId}:${entry.leaseToken}`
+  const resp = serverResponse && typeof serverResponse === 'object' ? serverResponse : null
+  const serverStatus = typeof resp?.status === 'string' ? resp.status.trim() : ''
+  const hasExplicitServerDecision = resp?.ok === true && Boolean(serverStatus)
+  const serverConfirmedCompletion =
+    hasExplicitServerDecision && (serverStatus === 'completed' || serverStatus === 'removed')
+  const serverAwaitingConfirmation =
+    hasExplicitServerDecision &&
+    (serverStatus === 'awaiting_confirmation' || resp?.publishResultUnknown === true)
+  const isPublishPayload =
+    entry?.payload?.published === true || entry?.payload?.publishAttempted === true
+  const serverDowngradedPublish = entry?.payload?.published === true && serverAwaitingConfirmation
+
+  // HTTP 200 sem decisão explícita do servidor (ex.: resposta ambígua/incompleta sem status)
+  // NUNCA comprova publicação externa: preserva outbox, pendingPublishes e não marca confirmedPublishes.
+  if (isPublishPayload && !hasExplicitServerDecision) {
+    await changePendingResults((entries) => {
+      if (entries[key]?.version !== entry.version || entries[key]?.rejectedAt) return false
+      entries[key] = {
+        ...entries[key],
+        lastServerStatus: serverStatus || 'ambiguous',
+        ambiguousAckAt: Date.now(),
+      }
+      return true
+    })
+    await annotatePendingPublishServerAck(entry.jobId, entry.leaseToken, {
+      status: serverStatus || 'ambiguous',
+      downgraded: false,
+    })
+    return
+  }
+
   const acknowledged = await changePendingResults((entries) => {
     if (entries[key]?.version !== entry.version || entries[key]?.rejectedAt) return false
     delete entries[key]
     return true
   })
   if (!acknowledged) return
-  if (entry.payload.published === true) {
-    await recordConfirmedPublish(entry)
+
+  // Somente registra confirmação definitiva quando o SERVIDOR confirmar conclusão (completed/removed).
+  if (
+    serverConfirmedCompletion &&
+    (entry.payload.published === true || resp?.preservedConfirmedPublication === true)
+  ) {
+    await recordConfirmedPublish(entry, resp)
+  } else if (isPublishPayload && serverAwaitingConfirmation) {
+    // Servidor retornou awaiting_confirmation (incluindo rebaixamento de published:true):
+    // preserva pendingPublishes e registra a decisão efetiva para sobreviver a restart do SW.
+    await annotatePendingPublishServerAck(entry.jobId, entry.leaseToken, {
+      status: serverStatus || 'awaiting_confirmation',
+      downgraded: serverDowngradedPublish,
+      reviewKind: resp?.reviewKind || null,
+    })
   }
+
   const { pendingJob } = await chrome.storage.local.get('pendingJob')
   const isIntermediateNavigation =
     entry.payload.intermediateNavigation === true && entry.payload.published !== true
@@ -3200,8 +3269,15 @@ async function acknowledgeResult(entry) {
       })
     }
   }
-  if (entry.payload.published || entry.payload.publishNotClicked === true)
+  const canReleasePendingPublish =
+    serverConfirmedCompletion ||
+    (entry.payload.publishNotClicked === true &&
+      !entry.payload.published &&
+      !entry.payload.publishAttempted &&
+      hasExplicitServerDecision)
+  if (canReleasePendingPublish) {
     removePendingPublish(entry.jobId, undefined, entry.leaseToken)
+  }
   if (!recoveryInFlight && !isIntermediateNavigation) void consumeQueue()
 }
 async function deliverResult(entry, token) {
@@ -3211,7 +3287,7 @@ async function deliverResult(entry, token) {
     throw new Error('Resultado em conflito, preservado para revisão.')
   try {
     const data = await sendFillResult(entry.jobId, token, entry.payload)
-    await acknowledgeResult(entry)
+    await acknowledgeResult(entry, data)
     return data
   } catch (error) {
     if (error.status === 409) await quarantineResult(entry, error)
