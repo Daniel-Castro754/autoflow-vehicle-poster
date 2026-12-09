@@ -2037,6 +2037,35 @@ export async function handleExtensionRoute(
         }
         return send(res, 200, { ok: true, status: job.status, idempotent: true })
       }
+      if (previousReport.published === true && ['completed', 'removed'].includes(job.status)) {
+        // Confirmação definitiva já persistida: um resultado intermediário ou incerto atrasado
+        // para o mesmo lease/identidade NUNCA sobrescreve a publicação confirmada.
+        if (b.published !== true) {
+          return send(res, 200, {
+            ok: true,
+            status: job.status,
+            idempotent: true,
+            preservedConfirmedPublication: true,
+          })
+        }
+        const prevExternalId =
+          canonicalMarketplaceListing(
+            (
+              db
+                .prepare(
+                  'SELECT result_url resultUrl FROM publication_jobs WHERE id=? AND organization_id=?',
+                )
+                .get(job.id, auth.organizationId) as { resultUrl?: string | null } | undefined
+            )?.resultUrl,
+          ).externalListingId || String(previousReport.externalListingId || '').trim()
+        const nextExternalId =
+          canonicalMarketplaceListing(b.resultUrl).externalListingId ||
+          String(b.externalListingId || '').trim()
+        if (prevExternalId && nextExternalId && prevExternalId !== nextExternalId) {
+          return rejectResult('result_conflict')
+        }
+        return send(res, 200, { ok: true, status: job.status, idempotent: true })
+      }
       if (
         (b.published === true || isPublicationResultUrl(incomingResultUrl)) &&
         !(previousReport.published === true && ['completed', 'removed'].includes(job.status))
@@ -3105,6 +3134,21 @@ export async function handleExtensionRoute(
       ...(typeof reportInput.externalListingId === 'string' && reportInput.externalListingId
         ? { externalListingId: String(reportInput.externalListingId).slice(0, 200) }
         : {}),
+      ...(typeof reportInput.externalConfirmationOrigin === 'string' &&
+      ['content_dom_correlated', 'background_tab_verified', 'legacy_url'].includes(
+        reportInput.externalConfirmationOrigin,
+      )
+        ? { externalConfirmationOrigin: reportInput.externalConfirmationOrigin }
+        : {}),
+      ...(Array.isArray(reportInput.matchedListingAttributes) &&
+      reportInput.matchedListingAttributes.length
+        ? {
+            matchedListingAttributes: reportInput.matchedListingAttributes
+              .map((item) => String(item || '').slice(0, 24))
+              .filter(Boolean)
+              .slice(0, 8),
+          }
+        : {}),
       ...(reportInput.publishGate &&
       typeof reportInput.publishGate === 'object' &&
       !Array.isArray(reportInput.publishGate)
@@ -3441,62 +3485,129 @@ export async function handleExtensionRoute(
       })
     }
 
-    // Server-side verification against false external confirmation (P0.1):
-    // 1. Generic navigation URL (/marketplace/you/selling|dashboard) without verified listing ID
-    //    or positive correlated confirmation MUST NOT be accepted as published=true.
-    // 2. An external listing ID already owned by another publication job in the ledger MUST NOT
-    //    confirm the current job (prevents preexisting/unrelated listing false positive).
+    // Server-side verification against false or insufficient external confirmation (P0.1 + final contract):
+    // Absence of an uncertainty flag is NEVER positive proof of publication.
+    // Validates coherence across attempt/click, confirmation status, listing state, external listing ID
+    // and confirmation origin while preserving compatibility with historical/legacy callers.
     if (report.published) {
-      const incomingConfStatus = String(
-        (report as Record<string, unknown>).confirmationStatus || '',
-      )
-      const incomingCanonical = canonicalMarketplaceListing(b.resultUrl)
+      const reportRecord = report as Record<string, unknown>
+      const incomingConfStatus = String(reportRecord.confirmationStatus || '').trim()
+      const incomingListingState = String(reportRecord.listingState || '').trim()
+      const rawResultUrl = String(b.resultUrl || '').trim()
+      const incomingCanonical = canonicalMarketplaceListing(rawResultUrl)
+      const reportedExternalId = String(reportRecord.externalListingId || '').trim()
+      const resolvedExternalId = incomingCanonical.externalListingId || reportedExternalId
       const isGenericUrl =
         /^https:\/\/(?:www\.)?facebook\.com\/marketplace\/you\/(?:selling|dashboard)(?:\/|$|\?)/.test(
-          String(b.resultUrl || '').trim(),
+          rawResultUrl,
         )
-      const positiveDomOrCorrelatedStatus = [
+      const isInvalidNonListingUrl = Boolean(
+        rawResultUrl && !incomingCanonical.externalListingId && !isGenericUrl,
+      )
+      const positiveConfirmationStatuses = new Set([
         'confirmed_listing_url',
-        'confirmed_listing_url_navigation',
         'confirmed_correlated_selling_list',
         'confirmed_under_review',
         'confirmed_published_dom',
-      ].includes(incomingConfStatus)
+      ])
+      const hasPositiveStatus = positiveConfirmationStatuses.has(incomingConfStatus)
       const explicitUncertainStatus =
         incomingConfStatus.startsWith('uncertain_') ||
         incomingConfStatus === 'navigation_without_click'
+      const hasModernBuild = Boolean(
+        incomingBuild.evidenceContractVersion || incomingBuild.buildFingerprint,
+      )
+      const hasModernProtocol = Boolean(
+        hasModernBuild || (typeof b.commandUid === 'string' && b.commandUid.trim()),
+      )
+      const hasClickOrAttemptEvidence = Boolean(
+        reportRecord.clickDispatched === true ||
+        diagnostics.some((d) => d.code === 'publish_click_dispatched') ||
+        job.publishAttemptAt ||
+        latePublished,
+      )
 
       let falseConfirmReason = ''
-      if (explicitUncertainStatus) {
+      let overrideConfirmationStatus = ''
+      if (reportRecord.publishNotClicked === true || b.publishAttempted === false) {
+        falseConfirmReason =
+          'Contradição entre tentativa de publicação e confirmação reportada; resultado preservado como incerto.'
+        overrideConfirmationStatus = 'uncertain_contradictory_attempt'
+      } else if (b.clickDispatched === false) {
+        falseConfirmReason =
+          'Confirmação reportada com clickDispatched=false; resultado preservado como incerto.'
+        overrideConfirmationStatus = 'uncertain_click_not_dispatched'
+      } else if (explicitUncertainStatus || incomingListingState === 'uncertain') {
         falseConfirmReason =
           'Confirmação externa insuficiente: resultado preservado como incerto para reconciliação.'
+        if (!explicitUncertainStatus) {
+          overrideConfirmationStatus = 'uncertain_contradictory_state'
+        }
+      } else if (incomingConfStatus === 'confirmed_listing_url_navigation') {
+        falseConfirmReason =
+          'Navegação para URL de anúncio sem correlação positiva do conteúdo não comprova publicação; resultado preservado como incerto.'
+        overrideConfirmationStatus = 'uncertain_uncorrelated_navigation'
       } else if (
-        isGenericUrl &&
-        !incomingCanonical.externalListingId &&
-        !positiveDomOrCorrelatedStatus
+        incomingCanonical.externalListingId &&
+        reportedExternalId &&
+        incomingCanonical.externalListingId !== reportedExternalId
+      ) {
+        falseConfirmReason = `Identificador externo conflitante (${reportedExternalId} vs ${incomingCanonical.externalListingId}); confirmação recusada.`
+        overrideConfirmationStatus = 'uncertain_conflicting_listing_id'
+      } else if (isInvalidNonListingUrl) {
+        falseConfirmReason =
+          'URL de resultado não corresponde a um anúncio válido do Facebook Marketplace; confirmação recusada.'
+        overrideConfirmationStatus = 'uncertain_invalid_result_url'
+      } else if (isGenericUrl && (!resolvedExternalId || !hasPositiveStatus)) {
+        falseConfirmReason =
+          'Navegação genérica no Marketplace sem identificação correlacionada do anúncio específico; confirmação automática recusada.'
+        overrideConfirmationStatus = 'uncertain_generic_navigation'
+      } else if (
+        incomingConfStatus === 'confirmed_under_review' &&
+        incomingListingState === 'active'
       ) {
         falseConfirmReason =
-          'Navegação genérica no Marketplace sem identificação do anúncio específico; confirmação automática recusada.'
-        ;(report as Record<string, unknown>).confirmationStatus = 'uncertain_generic_navigation'
-      } else if (incomingCanonical.externalListingId) {
+          'Contradição entre confirmação em análise (under_review) e estado externo active; resultado preservado como incerto.'
+        overrideConfirmationStatus = 'uncertain_contradictory_state'
+      } else if (
+        ['confirmed_listing_url', 'confirmed_correlated_selling_list'].includes(
+          incomingConfStatus,
+        ) &&
+        !resolvedExternalId
+      ) {
+        falseConfirmReason =
+          'Confirmação de anúncio por URL/lista sem externalListingId verificável; resultado preservado como incerto.'
+        overrideConfirmationStatus = 'uncertain_missing_listing_id'
+      } else if (hasModernBuild && (!hasClickOrAttemptEvidence || !hasPositiveStatus)) {
+        falseConfirmReason = !hasClickOrAttemptEvidence
+          ? 'Execução moderna reportou publicação sem evidência de tentativa/clique; resultado preservado como incerto.'
+          : 'Ausência de evidência externa positiva suficiente (confirmationStatus válido obrigatório nas execuções modernas); resultado preservado como incerto.'
+        overrideConfirmationStatus = 'uncertain_insufficient_evidence'
+      } else if (hasModernProtocol && !resolvedExternalId && !hasPositiveStatus) {
+        falseConfirmReason =
+          'Resultado reportado como publicado sem URL/identificador de anúncio nem confirmação externa positiva; resultado preservado como incerto.'
+        overrideConfirmationStatus = 'uncertain_insufficient_evidence'
+      } else if (resolvedExternalId) {
         const ownerRow = db
           .prepare(
             `SELECT publication_job_id jobId FROM publication_listing_ledger
              WHERE organization_id=? AND platform='facebook_marketplace' AND external_listing_id=?`,
           )
-          .get(auth.organizationId, incomingCanonical.externalListingId) as
-          { jobId: number } | undefined
+          .get(auth.organizationId, resolvedExternalId) as { jobId: number } | undefined
         if (ownerRow && ownerRow.jobId !== job.id) {
-          falseConfirmReason = `URL do anúncio (${incomingCanonical.externalListingId}) já pertence ao trabalho #${ownerRow.jobId}; confirmação recusada para reconciliação.`
-          ;(report as Record<string, unknown>).confirmationStatus = 'unrelated_listing_rejected'
+          falseConfirmReason = `URL do anúncio (${resolvedExternalId}) já pertence ao trabalho #${ownerRow.jobId}; confirmação recusada para reconciliação.`
+          overrideConfirmationStatus = 'unrelated_listing_rejected'
         }
       }
 
       if (falseConfirmReason) {
         report.published = false
         report.publishAttempted = true
-        ;(report as Record<string, unknown>).publishPhase = 'result_unknown'
-        ;(report as Record<string, unknown>).listingState = 'uncertain'
+        reportRecord.publishPhase = 'result_unknown'
+        reportRecord.listingState = 'uncertain'
+        if (overrideConfirmationStatus) {
+          reportRecord.confirmationStatus = overrideConfirmationStatus
+        }
         report.terminalStage = 'publication_uncertain'
         if (!report.flowIssues.includes(falseConfirmReason)) {
           report.flowIssues = [...report.flowIssues, falseConfirmReason].slice(0, 10)

@@ -53,6 +53,7 @@ function createContentPublishHarness({
   onClickSetErrorBanner = false,
   onClickSetChallenge = false,
   onClickSetUnderReview = false,
+  onClickBodyText = '',
   onClickSellingLinks = [],
   onClickThrow = false,
   runtimeMessageHandler = null,
@@ -62,6 +63,7 @@ function createContentPublishHarness({
   let hasErrorBanner = errorBanner
   let hasChallenge = challenge
   let hasUnderReview = false
+  let extraBodyText = ''
   let activeSellingLinks = []
   let clickCount = 0
   const runtimeMessages = []
@@ -110,6 +112,7 @@ function createContentPublishHarness({
         if (onClickSetErrorBanner) hasErrorBanner = true
         if (onClickSetChallenge) hasChallenge = true
         if (onClickSetUnderReview) hasUnderReview = true
+        if (onClickBodyText) extraBodyText = onClickBodyText
         if (onClickSellingLinks.length) activeSellingLinks = onClickSellingLinks
         if (onClickNavigate) {
           currentUrl = onClickNavigate
@@ -152,7 +155,8 @@ function createContentPublishHarness({
           stageText +
           (hasChallenge ? ' Confirme que você é humano' : '') +
           (hasErrorBanner ? ' Não foi possível publicar o anúncio.' : '') +
-          (hasUnderReview ? ' Seu anúncio está em análise no Marketplace.' : '')
+          (hasUnderReview ? ' Seu anúncio está em análise no Marketplace.' : '') +
+          (extraBodyText ? ' ' + extraBodyText : '')
         )
       },
       get textContent() {
@@ -718,8 +722,225 @@ function createContentPublishHarness({
   assert.ok(h.runtimeMessages.some((m) => m.type === 'AUTOFLOW_PUBLISH_ABORTED'))
 }
 
+// 1.18 Final Contract Scenario 1: Navigation to unknown /marketplace/item/<id> belonging to ANOTHER vehicle -> NOT confirmed
+{
+  const h = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/item/777111222/',
+    onClickBodyText: 'Honda Civic 2019 Touring R$ 112.000 68.000 km Ativo',
+  })
+  const res = await h.exports.publishListing(
+    async () => {},
+    async () => {},
+    118,
+    'doc_118',
+    {
+      expectedListing: {
+        make: 'Volkswagen',
+        model: 'Nivus',
+        year: '2022',
+        price: 119900,
+        mileage: 42000,
+      },
+      expectedListingTokens: ['Nivus', 'Volkswagen', '2022'],
+    },
+  )
+  assert.equal(res.clicked, true)
+  assert.equal(res.confirmed, false)
+  assert.equal(res.confirmationStatus, 'uncertain_unrelated_listing')
+  assert.equal(res.listingState, 'uncertain')
+}
+
+// 1.19 Final Contract Scenario 2: Same make + year, DIFFERENT model (Volkswagen Nivus 2022 vs Volkswagen Polo 2022)
+{
+  // (a) /marketplace/you/selling card with Volkswagen Polo 2022
+  const hSelling = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/you/selling',
+    onClickSellingLinks: [
+      {
+        href: '/marketplace/item/777222333',
+        text: 'Volkswagen Polo 2022 Highline',
+        cardText: 'Volkswagen Polo 2022 Highline R$ 94.000 35.000 km Ativo',
+      },
+    ],
+  })
+  const resSelling = await hSelling.exports.publishListing(
+    async () => {},
+    async () => {},
+    119,
+    'doc_119',
+    {
+      expectedListing: {
+        make: 'Volkswagen',
+        model: 'Nivus',
+        year: '2022',
+        price: 119900,
+        mileage: 42000,
+      },
+      expectedListingTokens: ['Nivus', 'Volkswagen', '2022'],
+    },
+  )
+  assert.equal(resSelling.clicked, true)
+  assert.equal(resSelling.confirmed, false)
+  assert.equal(resSelling.confirmationStatus, 'uncertain_generic_navigation')
+  assert.equal(resSelling.listingState, 'uncertain')
+
+  // (b) Even with flat expectedListingTokens ONLY (no structured expectedListing), Polo 2022 MUST NOT match Nivus 2022!
+  const hFlat = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/you/selling',
+    onClickSellingLinks: [
+      {
+        href: '/marketplace/item/777222334',
+        text: 'Volkswagen Polo 2022',
+        cardText: 'Volkswagen Polo 2022 - Ativo',
+      },
+    ],
+  })
+  const resFlat = await hFlat.exports.publishListing(
+    async () => {},
+    async () => {},
+    1190,
+    'doc_1190',
+    { expectedListingTokens: ['Volkswagen', 'Nivus', '2022'] },
+  )
+  assert.equal(resFlat.clicked, true)
+  assert.equal(resFlat.confirmed, false)
+  assert.equal(resFlat.confirmationStatus, 'uncertain_generic_navigation')
+}
+
+// 1.20 Final Contract Scenario 3: Multiple candidate listings -> ambiguous rejected; complementary price/km disambiguates!
+{
+  // (a) Two equally plausible Volkswagen Nivus 2022 listings -> MUST reject as uncertain_ambiguous_listing
+  const hAmb = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/you/selling',
+    onClickSellingLinks: [
+      {
+        href: '/marketplace/item/888000111',
+        text: 'Volkswagen Nivus 2022',
+        cardText: 'Volkswagen Nivus 2022 Ativo',
+      },
+      {
+        href: '/marketplace/item/888000222',
+        text: 'Volkswagen Nivus 2022',
+        cardText: 'Volkswagen Nivus 2022 Ativo',
+      },
+    ],
+  })
+  const resAmb = await hAmb.exports.publishListing(
+    async () => {},
+    async () => {},
+    120,
+    'doc_120',
+    {
+      expectedListing: {
+        make: 'Volkswagen',
+        model: 'Nivus',
+        year: '2022',
+        price: 119900,
+        mileage: 42000,
+      },
+    },
+  )
+  assert.equal(resAmb.clicked, true)
+  assert.equal(resAmb.confirmed, false)
+  assert.equal(resAmb.confirmationStatus, 'uncertain_ambiguous_listing')
+  assert.equal(resAmb.listingState, 'uncertain')
+
+  // (b) Two Volkswagen Nivus 2022 cards where ONLY the second has matching complementary price & mileage -> picks second!
+  const hDisamb = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/you/selling',
+    onClickSellingLinks: [
+      {
+        href: '/marketplace/item/888000333',
+        text: 'Volkswagen Nivus 2022',
+        cardText: 'Volkswagen Nivus 2022 Ativo',
+      },
+      {
+        href: '/marketplace/item/888000444',
+        text: 'Volkswagen Nivus 2022 Highline',
+        cardText: 'Volkswagen Nivus 2022 Highline R$ 119.900 42.000 km Ativo',
+      },
+    ],
+  })
+  const resDisamb = await hDisamb.exports.publishListing(
+    async () => {},
+    async () => {},
+    1201,
+    'doc_1201',
+    {
+      expectedListing: {
+        make: 'Volkswagen',
+        model: 'Nivus',
+        year: '2022',
+        price: 119900,
+        mileage: 42000,
+      },
+    },
+  )
+  assert.equal(resDisamb.clicked, true)
+  assert.equal(resDisamb.confirmed, true)
+  assert.equal(resDisamb.externalListingId, '888000444')
+  assert.equal(resDisamb.listingState, 'active')
+}
+
+// 1.21 Final Contract Scenario 4: Redirect to /marketplace/item/<id> differentiates under_review vs submitted vs active!
+{
+  // (a) Under review after redirect
+  const hReview = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/item/777555666/',
+    onClickBodyText:
+      'Volkswagen Nivus 2022 R$ 119.900 — Seu anúncio está em análise no Marketplace.',
+  })
+  const resReview = await hReview.exports.publishListing(
+    async () => {},
+    async () => {},
+    121,
+    'doc_121',
+    {
+      expectedListing: { make: 'Volkswagen', model: 'Nivus', year: '2022', price: 119900 },
+    },
+  )
+  assert.equal(resReview.clicked, true)
+  assert.equal(resReview.confirmed, true)
+  assert.equal(resReview.confirmationStatus, 'confirmed_under_review')
+  assert.equal(resReview.listingState, 'under_review')
+  assert.equal(resReview.externalListingId, '777555666')
+
+  // (b) Correlated /marketplace/item/<id> WITHOUT explicit "active" indicator -> classified as 'submitted', NOT blindly 'active'!
+  const hSubmitted = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/item/777555777/',
+    onClickBodyText: 'Volkswagen Nivus 2022 R$ 119.900 42.000 km',
+  })
+  const resSub = await hSubmitted.exports.publishListing(
+    async () => {},
+    async () => {},
+    1210,
+    'doc_1210',
+    {
+      expectedListing: {
+        make: 'Volkswagen',
+        model: 'Nivus',
+        year: '2022',
+        price: 119900,
+        mileage: 42000,
+      },
+    },
+  )
+  assert.equal(resSub.clicked, true)
+  assert.equal(resSub.confirmed, true)
+  assert.equal(resSub.confirmationStatus, 'confirmed_listing_url')
+  assert.equal(resSub.listingState, 'submitted')
+  assert.equal(resSub.externalListingId, '777555777')
+}
+
 console.log(
-  '✓ Part 1 (17 content.js publishListing/button/gate/audience-revalidation/confirmation tests): all assertions passed.',
+  '✓ Part 1 (21 content.js publishListing/button/gate/audience-revalidation/discriminating-correlation tests): all assertions passed.',
 )
 
 // ============================================================================
@@ -732,6 +953,7 @@ function createBackgroundHarness({
   initialStorage = {},
   removeTabFails = false,
   fetchHandler = null,
+  tabMessageHandler = null,
 } = {}) {
   const stored = structuredClone(initialStorage)
   const listeners = { message: null, tabRemoved: null, tabUpdated: null }
@@ -795,9 +1017,17 @@ function createBackgroundHarness({
           discarded: false,
         })
       },
-      sendMessage: (_tabId, _msg, _opts, cb) => {
-        if (typeof _opts === 'function') _opts({ active: false })
-        else cb?.({ active: false })
+      sendMessage: (tabId, msg, opts, cb) => {
+        const callback = typeof opts === 'function' ? opts : cb
+        const reply =
+          typeof tabMessageHandler === 'function'
+            ? tabMessageHandler(tabId, msg)
+            : { active: false }
+        if (callback) {
+          callback(reply)
+          return
+        }
+        return Promise.resolve(reply)
       },
       remove: async (tabId) => {
         removedTabs.push(tabId)
@@ -1025,17 +1255,27 @@ function createBackgroundHarness({
     'Persisted intent without click_dispatched MUST NEVER emit fill-result published=true on navigation',
   )
 
-  // Mark click dispatched -> AUTOFLOW_PUBLISH_CHECK must also block duplicate click
+  // Mark click dispatched (sharing knownPreexistingItemIds & expectedListing with background)
   await restarted.sendMessage(
     {
       type: 'AUTOFLOW_PUBLISH_CLICK_DISPATCHED',
       jobId: 20,
       document: '/marketplace/create/vehicle',
       documentId: 'doc_pub_20',
+      knownPreexistingItemIds: ['111222333'],
+      expectedListing: {
+        make: 'Volkswagen',
+        model: 'Nivus',
+        year: '2022',
+        price: 119900,
+        mileage: 42000,
+      },
+      expectedListingTokens: ['Nivus', 'Volkswagen', '2022'],
     },
     sender,
   )
   assert.equal(restarted.stored.pendingPublishes['20'].phase, 'click_dispatched')
+  assert.ok(restarted.stored.pendingPublishes['20'].knownPreexistingItemIds.includes('111222333'))
   const dupCheck = await restarted.sendMessage(
     {
       type: 'AUTOFLOW_PUBLISH_CHECK',
@@ -1056,7 +1296,7 @@ function createBackgroundHarness({
   )
 
   // P0.2 Scenario 2 (Background): Click dispatched followed by GENERIC navigation to /marketplace/you/selling
-  // MUST NOT confirm published=true; MUST preserve uncertainty and fence!
+  // MUST NOT confirm published=true; MUST preserve uncertainty and keep pendingPublishes for late confirmation!
   restarted.listeners.tabUpdated(91, {
     url: 'https://www.facebook.com/marketplace/you/selling',
   })
@@ -1071,23 +1311,170 @@ function createBackgroundHarness({
   assert.equal(genericBody.listingState, 'uncertain')
   assert.equal(genericBody.resultUrl, '')
   assert.equal(genericBody.commandUid, 'cmd_pub_20')
+  assert.ok(
+    restarted.stored.pendingPublishes['20'],
+    'Intermediate uncertain navigation MUST keep pendingPublishes for subsequent reconciliation',
+  )
 
-  // P0.2 Scenario 4 (Background): Click dispatched followed by verified listing URL (/marketplace/item/9988771122)
-  // confirms publication with correlated externalListingId and command identity!
+  // Final Contract Scenario 1 (Background): Navigation to a DIFFERENT itemId WITHOUT positive DOM
+  // correlation MUST NOT mark published=true or listingState='active'!
   restarted.listeners.tabUpdated(91, {
     url: 'https://www.facebook.com/marketplace/item/9988771122/',
   })
   await new Promise((r) => setTimeout(r, 40))
-  const itemCalls = restarted.fetchCalls.filter((c) => c.url.includes('/fill-result'))
-  const itemBody = JSON.parse(itemCalls.at(-1).init.body)
+  const uncorrBody = JSON.parse(
+    restarted.fetchCalls.filter((c) => c.url.includes('/fill-result')).at(-1).init.body,
+  )
+  assert.equal(
+    uncorrBody.published,
+    false,
+    'Uncorrelated /marketplace/item/<id> navigation MUST NOT confirm published=true',
+  )
+  assert.equal(uncorrBody.confirmationStatus, 'uncertain_uncorrelated_listing')
+  assert.equal(uncorrBody.listingState, 'uncertain')
+
+  // Final Contract Scenario 1b: Navigation to known preexisting itemId shared from content.js -> rejected!
+  restarted.listeners.tabUpdated(91, {
+    url: 'https://www.facebook.com/marketplace/item/111222333/',
+  })
+  await new Promise((r) => setTimeout(r, 40))
+  const preBody = JSON.parse(
+    restarted.fetchCalls.filter((c) => c.url.includes('/fill-result')).at(-1).init.body,
+  )
+  assert.equal(preBody.published, false)
+  assert.equal(preBody.confirmationStatus, 'uncertain_preexisting_listing')
+
+  // Final Contract Scenarios 4 & 5 (Background): Uncertain intermediate navigation followed by
+  // POSITIVE verified DOM confirmation (under_review) after SW restart -> upgrades cleanly!
+  const verifiedSw = createBackgroundHarness({
+    initialStorage: restarted.stored,
+    tabMessageHandler: (_tabId, msg) => {
+      if (msg.type === 'AUTOFLOW_VERIFY_PUBLICATION_TARGET') {
+        assert.ok(msg.knownPreexistingItemIds.includes('111222333'))
+        assert.equal(msg.expectedListing?.model, 'Nivus')
+        return {
+          ok: true,
+          confirmed: true,
+          identityVerified: true,
+          confirmationKind: 1,
+          confirmationStatus: 'confirmed_under_review',
+          listingState: 'under_review',
+          externalListingId: '9988771122',
+          resultUrl: 'https://www.facebook.com/marketplace/item/9988771122',
+          matchedAttributes: ['model', 'make', 'year', 'price'],
+        }
+      }
+      return { active: false }
+    },
+  })
+  verifiedSw.listeners.tabUpdated(
+    91,
+    { status: 'complete' },
+    { id: 91, url: 'https://www.facebook.com/marketplace/item/9988771122/' },
+  )
+  await new Promise((r) => setTimeout(r, 40))
+  const verifiedCalls = verifiedSw.fetchCalls.filter((c) => c.url.includes('/fill-result'))
+  assert.equal(verifiedCalls.length, 1)
+  const itemBody = JSON.parse(verifiedCalls[0].init.body)
   assert.equal(itemBody.published, true)
   assert.equal(itemBody.clickDispatched, true)
   assert.equal(itemBody.externalListingId, '9988771122')
-  assert.equal(itemBody.confirmationStatus, 'confirmed_listing_url_navigation')
+  assert.equal(itemBody.confirmationStatus, 'confirmed_under_review')
+  assert.equal(
+    itemBody.listingState,
+    'under_review',
+    'Background MUST preserve under_review instead of forcing active',
+  )
+  assert.equal(itemBody.externalConfirmationOrigin, 'background_tab_verified')
   assert.equal(itemBody.commandUid, 'cmd_pub_20')
   assert.equal(itemBody.instanceId, 'inst_daniel_001')
   assert.equal(itemBody.policyRevision, 6)
-  assert.equal(restarted.removedTabs.length, 0, 'Authorized publish tab must never be auto-closed')
+  assert.equal(verifiedSw.removedTabs.length, 0, 'Authorized publish tab must never be auto-closed')
+
+  // Final Contract Scenario 6 (Background): Definitive confirmation followed by delayed uncertain
+  // navigation/result (even after another SW restart!) MUST NOT overwrite or re-POST published=false!
+  const postConfirmSw = createBackgroundHarness({ initialStorage: verifiedSw.stored })
+  assert.ok(
+    postConfirmSw.stored.confirmedPublishes['20:lease_pub_20'],
+    'Definitive confirmation must persist in confirmedPublishes across SW restart',
+  )
+  postConfirmSw.listeners.tabUpdated(91, {
+    url: 'https://www.facebook.com/marketplace/you/selling',
+  })
+  const lateUncertainRes = await postConfirmSw.exports.queueFillResult(20, 'tok-bg-2', {
+    leaseToken: 'lease_pub_20',
+    published: false,
+    publishAttempted: true,
+    confirmationStatus: 'uncertain_generic_navigation',
+    listingState: 'uncertain',
+  })
+  assert.equal(lateUncertainRes.preservedConfirmed, true)
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(
+    postConfirmSw.fetchCalls.filter((c) => c.url.includes('/fill-result')).length,
+    0,
+    'Delayed uncertain result after definitive confirmation MUST NEVER POST published=false',
+  )
+}
+
+// 2.3b Final Contract Scenario 5b (Background): Late AUTOFLOW_FILL_RESULT (published:true) succeeds
+//      via durable pendingPublishes even if pendingJob was already cleared after SW restart!
+{
+  const h = createBackgroundHarness({
+    initialStorage: {
+      token: 'tok-bg-late-fill',
+      pendingPublishes: {
+        25: {
+          tabId: 95,
+          jobId: 25,
+          accountId: 1,
+          leaseToken: 'lease_pub_25',
+          document: '/marketplace/create/vehicle',
+          documentId: 'doc_pub_25',
+          commandUid: 'cmd_pub_25',
+          instanceId: 'inst_daniel_001',
+          policyRevision: 6,
+          phase: 'click_dispatched',
+        },
+      },
+    },
+  })
+  const lateResp = await h.sendMessage(
+    {
+      type: 'AUTOFLOW_FILL_RESULT',
+      jobId: 25,
+      document: '/marketplace/create/vehicle',
+      documentId: 'doc_pub_25',
+      executionStage: 'published',
+      terminalStage: 'published',
+      report: {
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 8,
+        published: true,
+        publishAttempted: true,
+        clickDispatched: true,
+        confirmationStatus: 'confirmed_correlated_selling_list',
+        listingState: 'submitted',
+        externalListingId: '777999555',
+        resultUrl: 'https://www.facebook.com/marketplace/item/777999555',
+      },
+    },
+    {
+      tab: { id: 95, url: 'https://www.facebook.com/marketplace/you/selling' },
+      frameId: 0,
+      url: 'https://www.facebook.com/marketplace/you/selling',
+      documentId: 'doc_pub_25',
+    },
+  )
+  assert.equal(lateResp.ok, true)
+  const sent = h.fetchCalls.find((c) => c.url.includes('/fill-result'))
+  assert.ok(sent)
+  const sentBody = JSON.parse(sent.init.body)
+  assert.equal(sentBody.published, true)
+  assert.equal(sentBody.externalListingId, '777999555')
+  assert.equal(sentBody.listingState, 'submitted')
+  assert.equal(sentBody.externalConfirmationOrigin, 'content_dom_correlated')
 }
 
 // 2.4 Premature tab closure during publish -> records lastPublishTabClosure and preserves pendingPublishes
@@ -2471,8 +2858,194 @@ try {
     assert.equal(blockedUncertain.decision, 'blocked_unresolved_work')
   }
 
+  // 3.11 Final External Confirmation Contract (Server E2E):
+  //   - Rejects published=true without positive external evidence (absence of uncertainty != proof)
+  //   - Rejects bare navigation (confirmed_listing_url_navigation) and contradictory attempt/state/ID
+  //   - Uncertain result followed by legitimate late positive confirmation -> reconciles to completed
+  //   - Definitive confirmation followed by delayed uncertain result -> preserves completed idempotently
+  {
+    db.prepare(
+      `UPDATE publication_jobs SET status='canceled' WHERE social_account_id=? AND status IN ('pending','filling','awaiting_confirmation')`,
+    ).run(danielAcc.id)
+    db.prepare(`UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=?`).run(
+      danielAcc.id,
+    )
+
+    const runFreshJob = async (name, tabId, docId, payloadOverrides) => {
+      const vId = await createVehicleWithPhoto(name)
+      const jId = enqueue(vId, danielAcc.id, 1)
+      db.prepare(`UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=?`).run(
+        danielAcc.id,
+      )
+      const polled = await poll(danielAcc.id, 'inst_daniel_pub_01')
+      assert.equal(polled.decision, 'dispatched')
+      assert.equal(polled.command.jobId, jId)
+      const started = await startAndBind(polled.command, 'inst_daniel_pub_01', tabId, docId)
+      await api(`/api/extension/jobs/${jId}/publish-started`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          leaseToken: started.leaseToken,
+          tabId,
+          document: '/marketplace/create/vehicle',
+          documentId: docId,
+          commandUid: polled.command.commandUid,
+          instanceId: 'inst_daniel_pub_01',
+          policyRevision,
+        }),
+      })
+      const base = {
+        leaseToken: started.leaseToken,
+        tabId,
+        document: '/marketplace/create/vehicle',
+        documentId: docId,
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+        extensionVersion: '0.14.0',
+        selectorConfigVersion: expectedBuild.selectorConfigVersion,
+        executionEngineVersion: expectedBuild.executionEngineVersion,
+        evidenceContractVersion: expectedBuild.evidenceContractVersion,
+        buildFingerprint: expectedBuild.buildFingerprint,
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 1,
+        advanced: true,
+        published: true,
+        publishAttempted: true,
+        clickDispatched: true,
+      }
+      const res = await api(`/api/extension/jobs/${jId}/fill-result`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ ...base, ...payloadOverrides }),
+      })
+      return { jId, started, polled, res, base }
+    }
+
+    // (a) Modern build sends published=true WITHOUT URL, listingId or confirmationStatus -> downgraded!
+    const noEvidence = await runFreshJob('Kicks No Evidence', 520, 'doc_fc_01', {})
+    assert.equal(noEvidence.res.status, 'awaiting_confirmation')
+    assert.equal(
+      JSON.parse(
+        db.prepare('SELECT fill_report FROM publication_jobs WHERE id=?').get(noEvidence.jId)
+          .fill_report,
+      ).confirmationStatus,
+      'uncertain_insufficient_evidence',
+    )
+    db.prepare(`UPDATE publication_jobs SET status='canceled' WHERE id=?`).run(noEvidence.jId)
+
+    // (b) Bare navigation confirmationStatus='confirmed_listing_url_navigation' -> downgraded!
+    const bareNav = await runFreshJob('Kicks Bare Nav', 521, 'doc_fc_02', {
+      confirmationStatus: 'confirmed_listing_url_navigation',
+      listingState: 'active',
+      resultUrl: 'https://www.facebook.com/marketplace/item/666111222/',
+    })
+    assert.equal(bareNav.res.status, 'awaiting_confirmation')
+    assert.equal(
+      JSON.parse(
+        db.prepare('SELECT fill_report FROM publication_jobs WHERE id=?').get(bareNav.jId)
+          .fill_report,
+      ).confirmationStatus,
+      'uncertain_uncorrelated_navigation',
+    )
+    db.prepare(`UPDATE publication_jobs SET status='canceled' WHERE id=?`).run(bareNav.jId)
+
+    // (c) Contradictory under_review + listingState='active' -> downgraded!
+    const contraState = await runFreshJob('Kicks Contra State', 522, 'doc_fc_03', {
+      confirmationStatus: 'confirmed_under_review',
+      listingState: 'active',
+      externalListingId: '666111333',
+      resultUrl: 'https://www.facebook.com/marketplace/item/666111333/',
+    })
+    assert.equal(contraState.res.status, 'awaiting_confirmation')
+    assert.equal(
+      JSON.parse(
+        db.prepare('SELECT fill_report FROM publication_jobs WHERE id=?').get(contraState.jId)
+          .fill_report,
+      ).confirmationStatus,
+      'uncertain_contradictory_state',
+    )
+    db.prepare(`UPDATE publication_jobs SET status='canceled' WHERE id=?`).run(contraState.jId)
+
+    // (d) Conflicting externalListingId vs resultUrl -> downgraded!
+    const conflictId = await runFreshJob('Kicks Conflict Id', 523, 'doc_fc_04', {
+      confirmationStatus: 'confirmed_listing_url',
+      listingState: 'submitted',
+      externalListingId: '666111444',
+      resultUrl: 'https://www.facebook.com/marketplace/item/666111555/',
+    })
+    assert.equal(conflictId.res.status, 'awaiting_confirmation')
+    assert.equal(
+      JSON.parse(
+        db.prepare('SELECT fill_report FROM publication_jobs WHERE id=?').get(conflictId.jId)
+          .fill_report,
+      ).confirmationStatus,
+      'uncertain_conflicting_listing_id',
+    )
+    db.prepare(`UPDATE publication_jobs SET status='canceled' WHERE id=?`).run(conflictId.jId)
+
+    // (e) Uncertain intermediate result followed by legitimate late positive confirmation (under_review)
+    //     -> reconciles cleanly to completed; THEN delayed uncertain result -> preserves completed!
+    const uncFirst = await runFreshJob('Nivus Late Reconcile', 524, 'doc_fc_05', {
+      published: false,
+      publishAttempted: true,
+      clickDispatched: true,
+      confirmationStatus: 'uncertain_generic_navigation',
+      listingState: 'uncertain',
+    })
+    assert.equal(uncFirst.res.status, 'awaiting_confirmation')
+
+    const lateConfirmed = await api(`/api/extension/jobs/${uncFirst.jId}/fill-result`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        ...uncFirst.base,
+        published: true,
+        publishAttempted: true,
+        clickDispatched: true,
+        confirmationStatus: 'confirmed_under_review',
+        listingState: 'under_review',
+        externalListingId: '666222888',
+        externalConfirmationOrigin: 'background_tab_verified',
+        resultUrl: 'https://www.facebook.com/marketplace/item/666222888',
+      }),
+    })
+    assert.equal(lateConfirmed.status, 'completed')
+    const afterLateRow = db
+      .prepare('SELECT status, result_url, fill_report FROM publication_jobs WHERE id=?')
+      .get(uncFirst.jId)
+    assert.equal(afterLateRow.status, 'completed')
+    assert.equal(afterLateRow.result_url, 'https://www.facebook.com/marketplace/item/666222888')
+    assert.equal(JSON.parse(afterLateRow.fill_report).listingState, 'under_review')
+
+    // Delayed uncertain result arriving AFTER definitive confirmation MUST NOT overwrite completed!
+    const delayedUnc = await api(`/api/extension/jobs/${uncFirst.jId}/fill-result`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        ...uncFirst.base,
+        published: false,
+        publishAttempted: true,
+        clickDispatched: true,
+        confirmationStatus: 'uncertain_generic_navigation',
+        listingState: 'uncertain',
+        resultUrl: '',
+      }),
+    })
+    assert.equal(delayedUnc.ok, true)
+    assert.equal(delayedUnc.status, 'completed')
+    assert.equal(delayedUnc.preservedConfirmedPublication, true)
+    const afterDelayedRow = db
+      .prepare('SELECT status, result_url, fill_report FROM publication_jobs WHERE id=?')
+      .get(uncFirst.jId)
+    assert.equal(afterDelayedRow.status, 'completed')
+    assert.equal(afterDelayedRow.result_url, 'https://www.facebook.com/marketplace/item/666222888')
+    assert.equal(JSON.parse(afterDelayedRow.fill_report).published, true)
+  }
+
   console.log(
-    '✓ Part 3 (Full Server + Orchestrator E2E, P0.1/P0.2/P0.3/P1.1/P1.2/P1.3 & Manual vs Automatic Classification): all assertions passed.',
+    '✓ Part 3 (Full Server + Orchestrator E2E, P0.1/P0.2/P0.3/P1.1/P1.2/P1.3 & Final External Confirmation Contract): all assertions passed.',
   )
   console.log('ALL FINAL PUBLICATION CYCLE TESTS PASSED!')
 } finally {

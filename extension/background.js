@@ -2717,43 +2717,255 @@ function extractMarketplaceItemId(url) {
   }
 }
 
+function collectBackgroundPreexistingItemIds(initialUrl, knownIds) {
+  const ids = new Set()
+  const fromPath = extractMarketplaceItemId(initialUrl)
+  if (fromPath) ids.add(fromPath)
+  try {
+    const parsed = new URL(String(initialUrl || ''))
+    for (const param of ['item_id', 'listing_id', 'draft_id']) {
+      const val = String(parsed.searchParams.get(param) || '').trim()
+      if (val && /^[A-Za-z0-9_-]{3,200}$/.test(val)) ids.add(val)
+    }
+  } catch {
+    /* ignore invalid initialUrl */
+  }
+  if (Array.isArray(knownIds)) {
+    for (const raw of knownIds) {
+      const clean = String(raw || '').trim()
+      if (clean && /^[A-Za-z0-9_-]{1,200}$/.test(clean)) ids.add(clean)
+      if (ids.size >= 200) break
+    }
+  }
+  return [...ids]
+}
+
+function sanitizeExpectedListingForBackground(raw, fallbackVehicle) {
+  const src =
+    raw && typeof raw === 'object'
+      ? raw
+      : fallbackVehicle && typeof fallbackVehicle === 'object'
+        ? fallbackVehicle
+        : null
+  if (!src) return null
+  const make = String(src.make || '')
+    .trim()
+    .slice(0, 80)
+  const model = String(src.model || '')
+    .trim()
+    .slice(0, 120)
+  const year = src.year ? String(src.year).trim().slice(0, 12) : ''
+  const price = Number(src.price) > 0 ? Math.round(Number(src.price)) : null
+  const rawMileage = src.mileage ?? src.km
+  const mileage = Number(rawMileage) > 0 ? Math.round(Number(rawMileage)) : null
+  const title = String(src.title || [year, make, model].filter(Boolean).join(' '))
+    .trim()
+    .slice(0, 180)
+  if (!make && !model && !year && !price && !mileage && !title) return null
+  return { make, model, year, price, mileage, title }
+}
+
 function isGenericMarketplaceDestination(url) {
   return /^https:\/\/(?:www\.)?facebook\.com\/marketplace\/you\/(?:selling|dashboard)(?:\/|$|\?)/.test(
     String(url || ''),
   )
 }
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (!changeInfo.url) return
-  const itemId = extractMarketplaceItemId(changeInfo.url)
-  const isGenericNav = !itemId && isGenericMarketplaceDestination(changeInfo.url)
+const POSITIVE_TAB_CONFIRMATION_STATUSES = new Set([
+  'confirmed_listing_url',
+  'confirmed_correlated_selling_list',
+  'confirmed_under_review',
+  'confirmed_published_dom',
+])
+const VALID_CONFIRMED_LISTING_STATES = new Set(['active', 'under_review', 'submitted'])
+
+function verifyTabPublicationTarget(tabId, pending) {
+  if (!Number.isInteger(tabId) || typeof chrome.tabs?.sendMessage !== 'function') {
+    return Promise.resolve(null)
+  }
+  return new Promise((resolve) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      resolve(null)
+    }, 2500)
+    const finish = (val) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(val)
+    }
+    try {
+      const maybePromise = chrome.tabs.sendMessage(
+        tabId,
+        {
+          type: 'AUTOFLOW_VERIFY_PUBLICATION_TARGET',
+          jobId: pending.jobId,
+          accountId: pending.accountId || null,
+          initialUrl: pending.initialUrl || '',
+          expectedListing: pending.expectedListing || null,
+          expectedListingTokens: Array.isArray(pending.expectedListingTokens)
+            ? pending.expectedListingTokens
+            : [],
+          knownPreexistingItemIds: collectBackgroundPreexistingItemIds(
+            pending.initialUrl,
+            pending.knownPreexistingItemIds,
+          ),
+        },
+        (response) => {
+          if (chrome.runtime?.lastError) {
+            finish(null)
+            return
+          }
+          finish(response && typeof response === 'object' ? response : null)
+        },
+      )
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise
+          .then((response) => finish(response && typeof response === 'object' ? response : null))
+          .catch(() => finish(null))
+      }
+    } catch {
+      finish(null)
+    }
+  })
+}
+
+async function handlePendingTabNavigation(tabId, observedUrl, status, pending, token) {
+  // Intenção persistida sem clique comprovadamente disparado NUNCA pode confirmar publicação.
+  if (!pending || pending.phase !== 'click_dispatched') return
+  const key = `${pending.jobId}:${pending.leaseToken}`
+  const storedState = await chrome.storage.local.get([
+    'confirmedPublishes',
+    'pendingResults',
+    'pendingPublishes',
+    'pendingPublish',
+  ])
+  if (
+    storedState.confirmedPublishes?.[key] ||
+    storedState.pendingResults?.[key]?.payload?.published === true
+  ) {
+    // Confirmação definitiva já registrada: navegação intermediária posterior nunca sobrescreve.
+    return
+  }
+
+  const itemId = extractMarketplaceItemId(observedUrl)
+  const isGenericNav = !itemId && isGenericMarketplaceDestination(observedUrl)
+  if (!itemId && !isGenericNav) return
+
+  const preexistingIds = new Set(
+    collectBackgroundPreexistingItemIds(pending.initialUrl, pending.knownPreexistingItemIds),
+  )
+
+  // Registra a navegação como evidência intermediária durável (sobrevive a restart do SW).
+  const currentEntries = pendingPublishes(storedState)
+  if (currentEntries[pending.jobId]?.leaseToken === pending.leaseToken) {
+    currentEntries[pending.jobId] = {
+      ...currentEntries[pending.jobId],
+      observedNavigation: {
+        url: String(observedUrl).slice(0, 500),
+        itemId: itemId || '',
+        status: String(status || ''),
+        observedAt: Date.now(),
+      },
+    }
+    await chrome.storage.local.set({ pendingPublishes: currentEntries })
+  }
+
+  if (itemId && preexistingIds.has(itemId)) {
+    reconcileUncertainTabNavigation(pending, token, 'uncertain_preexisting_listing', {
+      intermediateNavigation: true,
+    })
+    return
+  }
+
+  // Navegação isolada (mesmo para /marketplace/item/<id> diferente do inicial) NUNCA comprova
+  // que o anúncio pertence ao veículo executado nem que está 'active'. Exige verificação positiva
+  // correlacionada do DOM da aba de destino.
+  const verification = await verifyTabPublicationTarget(tabId, pending)
+  const verifiedId =
+    String(verification?.externalListingId || '').trim() ||
+    extractMarketplaceItemId(verification?.resultUrl || '')
+  const verifiedNotPreexisting = !verifiedId || !preexistingIds.has(verifiedId)
+  const isPositiveCorrelated = Boolean(
+    verification?.ok === true &&
+    verification.confirmed === true &&
+    verification.identityVerified === true &&
+    !verification.blocked &&
+    !verification.errorBanner &&
+    verifiedNotPreexisting &&
+    POSITIVE_TAB_CONFIRMATION_STATUSES.has(String(verification.confirmationStatus || '')) &&
+    VALID_CONFIRMED_LISTING_STATES.has(String(verification.listingState || '')),
+  )
+
+  if (isPositiveCorrelated) {
+    reconcilePublishedTab(verification.resultUrl || observedUrl, pending, token, verification)
+    return
+  }
+
+  const uncertainStatus =
+    verification?.ok === true &&
+    typeof verification.confirmationStatus === 'string' &&
+    verification.confirmationStatus.startsWith('uncertain_')
+      ? verification.confirmationStatus
+      : itemId
+        ? 'uncertain_uncorrelated_listing'
+        : 'uncertain_generic_navigation'
+
+  reconcileUncertainTabNavigation(pending, token, uncertainStatus, {
+    intermediateNavigation: true,
+    observedUrl,
+    observedItemId: itemId || '',
+  })
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const observedUrl = changeInfo.url || (changeInfo.status === 'complete' ? tab?.url || '' : '')
+  if (!observedUrl) return
+  const itemId = extractMarketplaceItemId(observedUrl)
+  const isGenericNav = !itemId && isGenericMarketplaceDestination(observedUrl)
   if (!itemId && !isGenericNav) return
   chrome.storage.local.get(['pendingPublishes', 'pendingPublish', 'token'], (data) => {
     const matches = Object.values(pendingPublishes(data)).filter(
       (pending) => pending.tabId === tabId,
     )
     for (const pending of matches) {
-      // Intenção persistida sem clique comprovadamente disparado NUNCA pode confirmar publicação.
       if (pending.phase !== 'click_dispatched') continue
-      const initialItemId = extractMarketplaceItemId(pending.initialUrl)
-      if (itemId && itemId !== initialItemId) {
-        reconcilePublishedTab(changeInfo.url, pending, data.token, itemId)
-      } else {
-        // Navegação genérica (/marketplace/you/selling|dashboard) ou redirecionamento para
-        // anúncio preexistente NUNCA constitui confirmação externa: preserva incerteza e fence.
-        reconcileUncertainTabNavigation(
-          pending,
-          data.token,
-          itemId ? 'uncertain_preexisting_listing' : 'uncertain_generic_navigation',
-        )
-      }
+      void handlePendingTabNavigation(
+        tabId,
+        observedUrl,
+        changeInfo.status || '',
+        pending,
+        data.token,
+      ).catch(() => {})
     }
   })
 })
-function reconcilePublishedTab(resultUrl, pending, token, externalListingId = '') {
+function reconcilePublishedTab(resultUrl, pending, token, verification) {
   if (!pending || pending.phase !== 'click_dispatched') return
-  const verifiedItemId = externalListingId || extractMarketplaceItemId(resultUrl)
-  if (!verifiedItemId) return
+  if (
+    !verification ||
+    verification.confirmed !== true ||
+    verification.identityVerified !== true ||
+    !POSITIVE_TAB_CONFIRMATION_STATUSES.has(String(verification.confirmationStatus || '')) ||
+    !VALID_CONFIRMED_LISTING_STATES.has(String(verification.listingState || ''))
+  ) {
+    return
+  }
+  const verifiedItemId =
+    String(verification.externalListingId || '').trim() || extractMarketplaceItemId(resultUrl)
+  if (
+    !verifiedItemId &&
+    ['confirmed_listing_url', 'confirmed_correlated_selling_list'].includes(
+      verification.confirmationStatus,
+    )
+  ) {
+    return
+  }
+  const canonicalUrl = verifiedItemId
+    ? `https://www.facebook.com/marketplace/item/${verifiedItemId}`
+    : ''
   const buildFields = runtimeBuildPayload()
   const payload = {
     ...buildFields,
@@ -2770,24 +2982,42 @@ function reconcilePublishedTab(resultUrl, pending, token, externalListingId = ''
     published: true,
     publishAttempted: true,
     clickDispatched: true,
-    externalListingId: verifiedItemId,
-    listingState: 'active',
+    ...(verifiedItemId ? { externalListingId: verifiedItemId } : {}),
+    listingState: verification.listingState,
     executionStage: 'published',
     terminalStage: 'published',
-    confirmationStatus: 'confirmed_listing_url_navigation',
-    resultUrl,
+    confirmationStatus: verification.confirmationStatus,
+    externalConfirmationOrigin: 'background_tab_verified',
+    ...(Array.isArray(verification.matchedAttributes) && verification.matchedAttributes.length
+      ? { matchedListingAttributes: verification.matchedAttributes.slice(0, 8) }
+      : {}),
+    ...(canonicalUrl ? { resultUrl: canonicalUrl } : {}),
     extensionVersion: chrome.runtime.getManifest().version,
   }
   void queueFillResult(pending.jobId, token, payload).catch(() => {})
 }
-function reconcileUncertainTabNavigation(pending, token, confirmationStatus) {
+function reconcileUncertainTabNavigation(pending, token, confirmationStatus, meta = {}) {
   if (!pending || pending.phase !== 'click_dispatched') return
   const buildFields = runtimeBuildPayload()
   const existingIssues = Array.isArray(pending.report?.flowIssues) ? pending.report.flowIssues : []
+  const issueMessageByStatus = {
+    uncertain_preexisting_listing:
+      'A aba navegou para um anúncio preexistente após o clique; confirmação recusada para reconciliação.',
+    uncertain_unrelated_listing:
+      'A aba navegou para um anúncio de outro veículo após o clique; confirmação recusada para reconciliação.',
+    uncertain_uncorrelated_listing:
+      'A aba navegou para uma URL de anúncio sem correlação comprovada com o veículo executado; resultado preservado como incerto.',
+    uncertain_ambiguous_listing:
+      'Foram encontrados múltiplos anúncios candidatos na lista do Marketplace após o clique; confirmação recusada por ambiguidade.',
+    uncertain_error_banner:
+      'Banner de erro detectado no Marketplace após o clique; resultado preservado como incerto.',
+    uncertain_challenge:
+      'Desafio de segurança detectado no Marketplace após o clique; resultado preservado como incerto.',
+    uncertain_generic_navigation:
+      'A aba navegou para uma página genérica do Marketplace após o clique sem comprovar o anúncio específico; resultado preservado como incerto.',
+  }
   const issueMessage =
-    confirmationStatus === 'uncertain_preexisting_listing'
-      ? 'A aba navegou para um anúncio preexistente após o clique; confirmação recusada para reconciliação.'
-      : 'A aba navegou para uma página genérica do Marketplace após o clique sem comprovar o anúncio específico; resultado preservado como incerto.'
+    issueMessageByStatus[confirmationStatus] || issueMessageByStatus.uncertain_generic_navigation
   const payload = {
     ...buildFields,
     ...pending.report,
@@ -2808,6 +3038,7 @@ function reconcileUncertainTabNavigation(pending, token, confirmationStatus) {
     executionStage: 'publication_uncertain',
     terminalStage: 'publication_uncertain',
     confirmationStatus,
+    ...(meta.intermediateNavigation ? { intermediateNavigation: true } : {}),
     resultUrl: '',
     flowIssues: [...existingIssues, issueMessage].slice(0, 10),
     extensionVersion: chrome.runtime.getManifest().version,
@@ -2880,6 +3111,29 @@ async function quarantineResult(entry, error) {
   }
   // Retain pendingPublishes and all evidence; do not retry the rejected lease.
 }
+async function recordConfirmedPublish(entry) {
+  if (!entry?.jobId || !entry?.leaseToken || entry?.payload?.published !== true) return
+  const key = `${entry.jobId}:${entry.leaseToken}`
+  const { confirmedPublishes } = await chrome.storage.local.get('confirmedPublishes')
+  const next = { ...(confirmedPublishes || {}) }
+  next[key] = {
+    jobId: entry.jobId,
+    leaseToken: entry.leaseToken,
+    externalListingId: String(entry.payload.externalListingId || ''),
+    listingState: String(entry.payload.listingState || ''),
+    confirmationStatus: String(entry.payload.confirmationStatus || ''),
+    resultUrl: String(entry.payload.resultUrl || ''),
+    confirmedAt: Date.now(),
+  }
+  const keys = Object.keys(next)
+  if (keys.length > 50) {
+    keys
+      .sort((a, b) => Number(next[a]?.confirmedAt || 0) - Number(next[b]?.confirmedAt || 0))
+      .slice(0, keys.length - 50)
+      .forEach((oldKey) => delete next[oldKey])
+  }
+  await chrome.storage.local.set({ confirmedPublishes: next })
+}
 async function acknowledgeResult(entry) {
   const key = `${entry.jobId}:${entry.leaseToken}`
   const acknowledged = await changePendingResults((entries) => {
@@ -2888,8 +3142,17 @@ async function acknowledgeResult(entry) {
     return true
   })
   if (!acknowledged) return
+  if (entry.payload.published === true) {
+    await recordConfirmedPublish(entry)
+  }
   const { pendingJob } = await chrome.storage.local.get('pendingJob')
-  if (pendingJob?.jobId === entry.jobId && pendingJob.leaseToken === entry.leaseToken) {
+  const isIntermediateNavigation =
+    entry.payload.intermediateNavigation === true && entry.payload.published !== true
+  if (
+    !isIntermediateNavigation &&
+    pendingJob?.jobId === entry.jobId &&
+    pendingJob.leaseToken === entry.leaseToken
+  ) {
     const isDraftValidation = pendingJob.commandPurpose === 'draft_validation'
     const closeValidationTab =
       isDraftValidation &&
@@ -2939,7 +3202,7 @@ async function acknowledgeResult(entry) {
   }
   if (entry.payload.published || entry.payload.publishNotClicked === true)
     removePendingPublish(entry.jobId, undefined, entry.leaseToken)
-  if (!recoveryInFlight) void consumeQueue()
+  if (!recoveryInFlight && !isIntermediateNavigation) void consumeQueue()
 }
 async function deliverResult(entry, token) {
   const key = `${entry.jobId}:${entry.leaseToken}`
@@ -2956,16 +3219,22 @@ async function deliverResult(entry, token) {
   }
 }
 async function queueFillResult(jobId, token, payload) {
-  const { pendingJob, activeAccountId } = await chrome.storage.local.get([
+  const key = `${jobId}:${payload.leaseToken}`
+  const { pendingJob, activeAccountId, confirmedPublishes } = await chrome.storage.local.get([
     'pendingJob',
     'activeAccountId',
+    'confirmedPublishes',
   ])
+  // Um resultado intermediário ou incerto atrasado NUNCA sobrescreve uma confirmação definitiva já persistida.
+  if (confirmedPublishes?.[key] && payload.published !== true) {
+    return { ok: true, status: 'completed', preservedConfirmed: true }
+  }
   const accountId =
     pendingJob?.jobId === jobId && pendingJob.leaseToken === payload.leaseToken
       ? Number(pendingJob.accountId || activeAccountId) || null
       : null
+  let skippedDowngrade = false
   const entry = await changePendingResults((entries) => {
-    const key = `${jobId}:${payload.leaseToken}`
     const previous = entries[key]
     if (previous?.rejectedAt) {
       if (payload.published === true && previous.payload.published !== true)
@@ -2978,7 +3247,10 @@ async function queueFillResult(jobId, token, payload) {
         }
       return entries[key]
     }
-    if (previous?.payload.published && !payload.published) return previous
+    if (previous?.payload.published && !payload.published) {
+      skippedDowngrade = true
+      return previous
+    }
     const next = {
       jobId,
       accountId: accountId || previous?.accountId || null,
@@ -2992,6 +3264,9 @@ async function queueFillResult(jobId, token, payload) {
     entries[key] = next
     return next
   })
+  if (skippedDowngrade) {
+    return { ok: true, preservedConfirmed: true, entry }
+  }
   if (!token) {
     // Preserve durably in pendingResults outbox when session/network is transiently unavailable
     // so recoverConsumer() / alarm flushes it once auth returns without losing publish evidence.
@@ -3411,10 +3686,29 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const entries = pendingPublishes({ pendingPublishes: storedPublishes, pendingPublish })
         const current = entries[message.jobId]
         if (current) {
+          const mergedPreexisting = collectBackgroundPreexistingItemIds(current.initialUrl, [
+            ...(Array.isArray(current.knownPreexistingItemIds)
+              ? current.knownPreexistingItemIds
+              : []),
+            ...(Array.isArray(message.knownPreexistingItemIds)
+              ? message.knownPreexistingItemIds
+              : []),
+          ])
+          const expectedListing =
+            sanitizeExpectedListingForBackground(message.expectedListing, pendingJob?.vehicle) ||
+            current.expectedListing ||
+            null
+          const expectedListingTokens =
+            Array.isArray(message.expectedListingTokens) && message.expectedListingTokens.length
+              ? message.expectedListingTokens.map(String).slice(0, 12)
+              : current.expectedListingTokens || []
           entries[message.jobId] = {
             ...current,
             phase: 'click_dispatched',
             clickDispatchedAt: Date.now(),
+            knownPreexistingItemIds: mergedPreexisting,
+            ...(expectedListing ? { expectedListing } : {}),
+            ...(expectedListingTokens.length ? { expectedListingTokens } : {}),
           }
           chrome.storage.local.set({ pendingPublishes: entries }, () => sendResponse({ ok: true }))
         } else {
@@ -3473,13 +3767,31 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             })
             return
           }
+          const initialUrl = String(_sender.tab?.url || _sender.url || '')
+          const expectedListing = sanitizeExpectedListingForBackground(
+            message.expectedListing,
+            pendingJob?.vehicle,
+          )
+          const expectedListingTokens = Array.isArray(message.expectedListingTokens)
+            ? message.expectedListingTokens.map(String).slice(0, 12)
+            : expectedListing
+              ? [expectedListing.model, expectedListing.make, expectedListing.year].filter(Boolean)
+              : []
+          const knownPreexistingItemIds = collectBackgroundPreexistingItemIds(
+            initialUrl,
+            message.knownPreexistingItemIds,
+          )
           entries[message.jobId] = {
             tabId,
             jobId: message.jobId,
+            accountId: Number(pendingJob.accountId) || null,
             leaseToken,
             document: pendingJob.document,
             documentId: pendingJob.documentId,
-            initialUrl: String(_sender.tab?.url || _sender.url || ''),
+            initialUrl,
+            knownPreexistingItemIds,
+            ...(expectedListing ? { expectedListing } : {}),
+            ...(expectedListingTokens.length ? { expectedListingTokens } : {}),
             ...(commandUid ? { commandUid } : {}),
             ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
             ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),
@@ -3647,9 +3959,46 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message.type !== 'AUTOFLOW_FILL_RESULT' && message.type !== 'AUTOFLOW_FILL_ERROR') return
   chrome.storage.local.get(
-    ['token', 'refreshToken', 'pendingJob', 'instanceId'],
-    async ({ token, refreshToken, pendingJob, instanceId }) => {
-      if (!pendingJob || pendingJob.jobId !== message.jobId || !pendingJob.leaseToken) {
+    ['token', 'refreshToken', 'pendingJob', 'pendingPublishes', 'pendingPublish', 'instanceId'],
+    async ({
+      token,
+      refreshToken,
+      pendingJob,
+      pendingPublishes: storedPublishes,
+      pendingPublish,
+      instanceId,
+    }) => {
+      let executionContext =
+        pendingJob && pendingJob.jobId === message.jobId && pendingJob.leaseToken
+          ? pendingJob
+          : null
+      // Permite reconciliação tardia de confirmação definitiva mesmo após clearPendingExecution
+      // (por exemplo, após resultado intermediário incerto ou reinicialização do Service Worker),
+      // desde que exista pendingPublish durável com clique disparado na mesma aba e documento.
+      if (
+        !executionContext &&
+        message.type === 'AUTOFLOW_FILL_RESULT' &&
+        message.report?.published === true
+      ) {
+        const pendingPub = pendingPublishes({
+          pendingPublishes: storedPublishes,
+          pendingPublish,
+        })[message.jobId]
+        if (
+          pendingPub &&
+          pendingPub.leaseToken &&
+          pendingPub.phase === 'click_dispatched' &&
+          pendingPub.tabId === _sender.tab?.id &&
+          pendingPub.document === message.document
+        ) {
+          executionContext = pendingPub
+        }
+      }
+      if (
+        !executionContext ||
+        executionContext.jobId !== message.jobId ||
+        !executionContext.leaseToken
+      ) {
         sendResponse({
           ok: false,
           error: 'O bloqueio exclusivo deste trabalho não foi encontrado.',
@@ -3665,8 +4014,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           message.report?.resultUrl,
         )
       if (
-        !senderMatchesExecution(_sender, pendingJob, true, allowPostPublishPath) ||
-        message.document !== pendingJob.document
+        !senderMatchesExecution(_sender, executionContext, true, allowPostPublishPath) ||
+        message.document !== executionContext.document
       ) {
         sendResponse({ ok: false, error: 'O resultado veio de outra aba ou documento.' })
         return
@@ -3683,24 +4032,30 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               diagnostics: message.diagnostics,
             }
           : message.report
-      const commandUid = pendingJob.commandUid || pendingJob.centralReservation?.commandUid
-      const resolvedInstanceId = commandUid ? pendingJob.instanceId || instanceId : undefined
-      const policyRevision = Number.isSafeInteger(pendingJob.policyRevision)
-        ? pendingJob.policyRevision
-        : pendingJob.centralReservation?.revision
+      const commandUid =
+        executionContext.commandUid || executionContext.centralReservation?.commandUid
+      const resolvedInstanceId = commandUid ? executionContext.instanceId || instanceId : undefined
+      const policyRevision = Number.isSafeInteger(executionContext.policyRevision)
+        ? executionContext.policyRevision
+        : executionContext.centralReservation?.revision
       const runtime = loadedRuntimeVersions()
       const resolvedExecutionStage = String(
-        message.executionStage || report?.executionStage || pendingJob.executionStage || '',
+        message.executionStage || report?.executionStage || executionContext.executionStage || '',
       ).slice(0, 40)
       const resolvedTerminalStage = String(
         message.terminalStage || report?.terminalStage || resolvedExecutionStage || '',
       ).slice(0, 40)
       const payload = {
         ...report,
-        leaseToken: pendingJob.leaseToken,
-        tabId: pendingJob.tabId,
-        document: pendingJob.document,
-        documentId: pendingJob.documentId,
+        leaseToken: executionContext.leaseToken,
+        tabId: executionContext.tabId,
+        document: executionContext.document,
+        documentId: executionContext.documentId,
+        ...(message.type === 'AUTOFLOW_FILL_RESULT' &&
+        report?.published === true &&
+        !report?.externalConfirmationOrigin
+          ? { externalConfirmationOrigin: 'content_dom_correlated' }
+          : {}),
         ...(resolvedExecutionStage ? { executionStage: resolvedExecutionStage } : {}),
         ...(resolvedTerminalStage ? { terminalStage: resolvedTerminalStage } : {}),
         ...(commandUid ? { commandUid } : {}),

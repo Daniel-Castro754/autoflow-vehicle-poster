@@ -5281,6 +5281,327 @@
     return ids
   }
 
+  function escapeRegExp(value) {
+    return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  }
+
+  function hasWordToken(normalizedText, rawToken) {
+    const token = normalize(rawToken)
+    if (!token) return false
+    const pattern = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(token)}(?:[^a-z0-9]|$)`)
+    return pattern.test(normalizedText)
+  }
+
+  const MAKE_SYNONYM_GROUPS = [
+    ['volkswagen', 'vw'],
+    ['chevrolet', 'gm'],
+    ['mercedes benz', 'mercedes-benz', 'mercedes'],
+    ['land rover', 'landrover'],
+    ['caoa chery', 'chery'],
+  ]
+  const KNOWN_AUTOMAKER_TOKENS = [
+    'volkswagen',
+    'chevrolet',
+    'toyota',
+    'honda',
+    'fiat',
+    'hyundai',
+    'ford',
+    'renault',
+    'jeep',
+    'nissan',
+    'peugeot',
+    'citroen',
+    'bmw',
+    'audi',
+    'mercedes',
+    'kia',
+    'mitsubishi',
+    'byd',
+    'chery',
+    'suzuki',
+    'subaru',
+    'volvo',
+    'ram',
+    'dodge',
+    'mini',
+    'porsche',
+  ]
+
+  function makeSynonyms(rawMake) {
+    const normMake = normalize(rawMake)
+    if (!normMake) return []
+    const group = MAKE_SYNONYM_GROUPS.find((items) => items.some((m) => normalize(m) === normMake))
+    return group ? [...new Set(group.map((m) => normalize(m)))] : [normMake]
+  }
+
+  function extractObservedPrices(rawText) {
+    const text = String(rawText || '')
+    const prices = []
+    const regex = /(?:r\$|brl|\$)\s*(\d{1,3}(?:[.\s]\d{3})+|\d{4,7})(?:,\d{2})?/gi
+    let m
+    while ((m = regex.exec(text)) !== null) {
+      const digits = m[1].replace(/[.\s]/g, '')
+      const num = Number(digits)
+      if (Number.isFinite(num) && num >= 1000 && num <= 50_000_000) prices.push(Math.round(num))
+    }
+    return [...new Set(prices)]
+  }
+
+  function extractObservedMileages(rawText) {
+    const text = String(rawText || '')
+    const kms = []
+    const regex =
+      /(\d{1,3}(?:[.,\s]\d{3})+|\d{1,6})\s*(?:mil\s*)?(?:km|quilometros|quilômetros)\b/gi
+    let m
+    while ((m = regex.exec(text)) !== null) {
+      const rawMatch = m[0].toLowerCase()
+      const digits = m[1].replace(/[.,\s]/g, '')
+      let num = Number(digits)
+      if (rawMatch.includes('mil') && num < 1000) num *= 1000
+      if (Number.isFinite(num) && num >= 0 && num <= 3_000_000) kms.push(Math.round(num))
+    }
+    const kRegex = /\b(\d{1,3})\s*k\s*km\b/gi
+    while ((m = kRegex.exec(text)) !== null) {
+      const num = Number(m[1]) * 1000
+      if (Number.isFinite(num) && num > 0) kms.push(Math.round(num))
+    }
+    return [...new Set(kms)]
+  }
+
+  function extractObservedYears(normalizedText) {
+    const years = []
+    const regex = /(?:^|[^0-9])(19[5-9]\d|20[0-3]\d)(?:[^0-9]|$)/g
+    let m
+    while ((m = regex.exec(normalizedText)) !== null) years.push(m[1])
+    return [...new Set(years)]
+  }
+
+  function buildExpectedListingFingerprint(vehicle) {
+    if (!vehicle || typeof vehicle !== 'object') return null
+    const make = String(vehicle.make || '').trim()
+    const model = String(vehicle.model || '').trim()
+    const year = vehicle.year ? String(vehicle.year).trim() : ''
+    const price = Number(vehicle.price) > 0 ? Math.round(Number(vehicle.price)) : null
+    const rawMileage = vehicle.mileage ?? vehicle.km
+    const mileage = Number(rawMileage) > 0 ? Math.round(Number(rawMileage)) : null
+    const title = String(vehicle.title || [year, make, model].filter(Boolean).join(' ')).trim()
+    if (!make && !model && !year && !price && !mileage && !title) return null
+    return { make, model, year, price, mileage, title }
+  }
+
+  function matchVehicleListingEvidence(rawText, expectedListing, expectedTokens) {
+    const normText = normalize(rawText)
+    if (!normText) {
+      return {
+        matched: false,
+        contradicted: false,
+        score: 0,
+        matchedAttributes: [],
+        reason: 'empty_text',
+      }
+    }
+    const listing = expectedListing && typeof expectedListing === 'object' ? expectedListing : null
+    if (
+      listing &&
+      (listing.make || listing.model || listing.year || listing.price || listing.mileage)
+    ) {
+      const matchedAttributes = []
+      let score = 0
+      const expectedMake = normalize(listing.make || '')
+      const expectedModel = normalize(listing.model || '')
+      const expectedYear = String(listing.year || '').trim()
+      const expectedPrice = Number(listing.price) > 0 ? Math.round(Number(listing.price)) : null
+      const expectedMileage =
+        Number(listing.mileage) > 0 ? Math.round(Number(listing.mileage)) : null
+
+      // 1. Model (discriminating primary identity): MUST match when expected!
+      const modelTokens = expectedModel
+        .split(/[\s/-]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2)
+      let modelMatched = false
+      let extraModelMatches = 0
+      if (modelTokens.length > 0) {
+        const primaryModelToken = modelTokens[0]
+        if (hasWordToken(normText, primaryModelToken)) {
+          modelMatched = true
+          matchedAttributes.push('model')
+          score += 4
+          for (const extraTok of modelTokens.slice(1)) {
+            if (hasWordToken(normText, extraTok)) {
+              extraModelMatches++
+              score += 1
+            }
+          }
+        } else {
+          return {
+            matched: false,
+            contradicted: true,
+            score: 0,
+            matchedAttributes,
+            reason: 'model_mismatch',
+          }
+        }
+      }
+
+      // 2. Make
+      let makeMatched = false
+      if (expectedMake) {
+        const synonyms = makeSynonyms(expectedMake)
+        makeMatched = synonyms.some((syn) => hasWordToken(normText, syn))
+        if (makeMatched) {
+          matchedAttributes.push('make')
+          score += 2
+        } else {
+          const conflictingMake = KNOWN_AUTOMAKER_TOKENS.find(
+            (maker) => !synonyms.includes(maker) && hasWordToken(normText, maker),
+          )
+          if (conflictingMake) {
+            return {
+              matched: false,
+              contradicted: true,
+              score: 0,
+              matchedAttributes,
+              reason: 'make_mismatch',
+            }
+          }
+        }
+      }
+
+      // 3. Year
+      let yearMatched = false
+      if (/^(19[5-9]\d|20[0-3]\d)$/.test(expectedYear)) {
+        const observedYears = extractObservedYears(normText)
+        if (observedYears.includes(expectedYear)) {
+          yearMatched = true
+          matchedAttributes.push('year')
+          score += 2
+        } else if (observedYears.length > 0) {
+          return {
+            matched: false,
+            contradicted: true,
+            score: 0,
+            matchedAttributes,
+            reason: 'year_mismatch',
+          }
+        }
+      }
+
+      // 4. Price (complementary disambiguator)
+      let priceMatched = false
+      if (expectedPrice) {
+        const observedPrices = extractObservedPrices(rawText)
+        if (observedPrices.length > 0) {
+          const tol = Math.max(500, Math.round(expectedPrice * 0.02))
+          const hardTol = Math.max(1500, Math.round(expectedPrice * 0.05))
+          if (observedPrices.some((p) => Math.abs(p - expectedPrice) <= tol)) {
+            priceMatched = true
+            matchedAttributes.push('price')
+            score += 3
+          } else if (!observedPrices.some((p) => Math.abs(p - expectedPrice) <= hardTol)) {
+            return {
+              matched: false,
+              contradicted: true,
+              score: 0,
+              matchedAttributes,
+              reason: 'price_mismatch',
+            }
+          }
+        }
+      }
+
+      // 5. Mileage (complementary disambiguator)
+      let mileageMatched = false
+      if (expectedMileage) {
+        const observedMileages = extractObservedMileages(rawText)
+        if (observedMileages.length > 0) {
+          const tol = Math.max(500, Math.round(expectedMileage * 0.03))
+          const hardTol = Math.max(2500, Math.round(expectedMileage * 0.12))
+          if (observedMileages.some((km) => Math.abs(km - expectedMileage) <= tol)) {
+            mileageMatched = true
+            matchedAttributes.push('mileage')
+            score += 3
+          } else if (!observedMileages.some((km) => Math.abs(km - expectedMileage) <= hardTol)) {
+            return {
+              matched: false,
+              contradicted: true,
+              score: 0,
+              matchedAttributes,
+              reason: 'mileage_mismatch',
+            }
+          }
+        }
+      }
+
+      const expectedAttributeCount = [
+        Boolean(expectedModel),
+        Boolean(expectedMake),
+        /^(19[5-9]\d|20[0-3]\d)$/.test(expectedYear),
+        Boolean(expectedPrice),
+        Boolean(expectedMileage),
+      ].filter(Boolean).length
+      const minRequiredAttributes = Math.min(2, expectedAttributeCount)
+      const matched =
+        (!expectedModel || modelMatched) &&
+        matchedAttributes.length >= minRequiredAttributes &&
+        (modelMatched || makeMatched || yearMatched)
+      return {
+        matched,
+        contradicted:
+          !matched &&
+          (extractObservedYears(normText).length > 0 || extractObservedPrices(rawText).length > 0),
+        score,
+        matchedAttributes,
+        complementaryCount: (priceMatched ? 1 : 0) + (mileageMatched ? 1 : 0) + extraModelMatches,
+        reason: matched ? 'matched' : 'insufficient_attributes',
+      }
+    }
+
+    // Fallback for callers that only pass flat expectedListingTokens:
+    // Require ALL non-year discriminating tokens (e.g. BOTH make and model) so "Volkswagen Polo 2022"
+    // can never match ["Volkswagen", "Nivus", "2022"].
+    const cleanTokens = Array.isArray(expectedTokens)
+      ? [...new Set(expectedTokens.map((t) => normalize(t)).filter((t) => t.length >= 2))]
+      : []
+    if (cleanTokens.length === 0) {
+      return {
+        matched: false,
+        contradicted: false,
+        score: 0,
+        matchedAttributes: [],
+        reason: 'no_expected_tokens',
+      }
+    }
+    const yearTokens = cleanTokens.filter((t) => /^(19[5-9]\d|20[0-3]\d)$/.test(t))
+    const textTokens = cleanTokens.filter((t) => !/^(19[5-9]\d|20[0-3]\d)$/.test(t))
+    const matchedTextTokens = textTokens.filter((tok) => hasWordToken(normText, tok))
+    const observedYears = extractObservedYears(normText)
+    const matchedYearTokens = yearTokens.filter((y) => observedYears.includes(y))
+    if (yearTokens.length > 0 && observedYears.length > 0 && matchedYearTokens.length === 0) {
+      return {
+        matched: false,
+        contradicted: true,
+        score: 0,
+        matchedAttributes: [],
+        reason: 'year_mismatch',
+      }
+    }
+    const allTextTokensMatched =
+      textTokens.length > 0 && matchedTextTokens.length === textTokens.length
+    const totalMatched = matchedTextTokens.length + matchedYearTokens.length
+    const minRequired = Math.min(2, cleanTokens.length)
+    const matched = allTextTokensMatched && totalMatched >= minRequired
+    return {
+      matched,
+      contradicted: !matched && textTokens.length > 0 && matchedTextTokens.length > 0,
+      score: matchedTextTokens.length * 3 + matchedYearTokens.length * 2,
+      matchedAttributes: [...matchedTextTokens, ...matchedYearTokens],
+      complementaryCount: 0,
+      reason: matched ? 'matched_tokens' : 'tokens_mismatch',
+    }
+  }
+
   function detectUnderReviewText(rawText) {
     const normalized = normalize(rawText)
     return (
@@ -5293,42 +5614,104 @@
     )
   }
 
-  function findCorrelatedListingInSellingDom(preexistingItemIds, expectedTokens) {
+  function detectActiveListingText(rawText) {
+    const normalized = normalize(rawText)
+    if (!normalized) return false
+    return (
+      normalized.includes('anuncio publicado') ||
+      normalized.includes('classificado publicado') ||
+      normalized.includes('seu classificado foi publicado') ||
+      normalized.includes('your listing is live') ||
+      normalized.includes('listing published') ||
+      normalized.includes('marcar como vendido') ||
+      normalized.includes('mark as sold') ||
+      normalized.includes('marcar como pendente') ||
+      normalized.includes('mark as pending') ||
+      normalized.includes('turbinar classificado') ||
+      normalized.includes('boost listing') ||
+      normalized.includes('ativo no marketplace') ||
+      normalized.includes('active on marketplace') ||
+      hasWordToken(normalized, 'ativo') ||
+      hasWordToken(normalized, 'disponivel') ||
+      hasWordToken(normalized, 'active') ||
+      hasWordToken(normalized, 'available')
+    )
+  }
+
+  function findCorrelatedListingInSellingDom(preexistingItemIds, expectedListing, expectedTokens) {
     const links = [...(document.querySelectorAll?.('a[href*="/marketplace/item/"]') || [])]
-    const cleanTokens = Array.isArray(expectedTokens)
-      ? [...new Set(expectedTokens.map((t) => normalize(t)).filter((t) => t.length >= 2))]
-      : []
-    // Sem tokens identificadores do veículo, nunca é seguro assumir que um anúncio listado em
+    const hasExpected =
+      Boolean(
+        expectedListing &&
+        typeof expectedListing === 'object' &&
+        (expectedListing.make ||
+          expectedListing.model ||
+          expectedListing.year ||
+          expectedListing.price ||
+          expectedListing.mileage),
+      ) ||
+      (Array.isArray(expectedTokens) && expectedTokens.some((t) => normalize(t).length >= 2))
+    // Sem identidade esperada do veículo, nunca é seguro assumir que um anúncio listado em
     // /marketplace/you/selling corresponde ao anúncio recém-enviado.
-    if (cleanTokens.length === 0) return null
-    const minTokenMatches = Math.min(2, cleanTokens.length)
+    if (!hasExpected) return { match: null, ambiguous: false, candidateCount: 0 }
+
+    const byItemId = new Map()
     for (const link of links) {
       const href = String(link.getAttribute?.('href') || '')
       const itemId = extractItemIdFromUrl(href)
       if (!itemId || preexistingItemIds?.has?.(itemId)) continue
       const card =
         link.closest?.('[role="article"],[role="listitem"],li,article,section,div') || link
-      const cardText = normalize(
-        [
-          link.innerText,
-          link.textContent,
-          link.getAttribute?.('aria-label'),
-          card?.innerText,
-          card?.textContent,
-        ]
-          .filter(Boolean)
-          .join(' '),
-      )
-      const matchedCount = cleanTokens.filter((tok) => cardText.includes(tok)).length
-      if (matchedCount < minTokenMatches) continue
+      const textPiece = [
+        link.innerText,
+        link.textContent,
+        link.getAttribute?.('aria-label'),
+        card?.innerText,
+        card?.textContent,
+      ]
+        .filter(Boolean)
+        .join(' ')
+      const prev = byItemId.get(itemId) || ''
+      byItemId.set(itemId, prev ? `${prev} ${textPiece}` : textPiece)
+    }
+
+    const candidates = []
+    for (const [itemId, cardText] of byItemId.entries()) {
+      const evalRes = matchVehicleListingEvidence(cardText, expectedListing, expectedTokens)
+      if (!evalRes.matched) continue
       const underReview = detectUnderReviewText(cardText)
-      return {
+      const active = !underReview && detectActiveListingText(cardText)
+      candidates.push({
         itemId,
         canonicalUrl: `https://www.facebook.com/marketplace/item/${itemId}`,
         underReview,
-      }
+        listingState: underReview ? 'under_review' : active ? 'active' : 'submitted',
+        score: evalRes.score,
+        complementaryCount: evalRes.complementaryCount || 0,
+        matchedAttributes: evalRes.matchedAttributes,
+      })
     }
-    return null
+
+    if (candidates.length === 0) return { match: null, ambiguous: false, candidateCount: 0 }
+    if (candidates.length === 1) {
+      return { match: candidates[0], ambiguous: false, candidateCount: 1 }
+    }
+
+    // Múltiplos candidatos compatíveis: NÃO selecionar automaticamente o primeiro quando houver
+    // ambiguidade. Somente desempata se o líder possuir atributos complementares discriminantes
+    // (ex.: preço/quilometragem/submodelo) ausentes nos demais.
+    candidates.sort((a, b) => b.score - a.score || b.complementaryCount - a.complementaryCount)
+    const [top, second] = candidates
+    const strictlyDominates =
+      top.score > second.score && top.complementaryCount > second.complementaryCount
+    if (strictlyDominates) {
+      return { match: top, ambiguous: false, candidateCount: candidates.length }
+    }
+    return {
+      match: null,
+      ambiguous: true,
+      candidateCount: candidates.length,
+    }
   }
 
   function detectPublicationConfirmation(initialUrl, options = {}) {
@@ -5351,6 +5734,21 @@
     const pathname = String(location?.pathname || '').replace(/\/+$/, '')
     const preexistingItemIds = collectPreexistingItemIds(initialUrl, options)
     const currentItemId = extractItemIdFromUrl(location?.href || pathname)
+    const expectedListing =
+      options?.expectedListing && typeof options.expectedListing === 'object'
+        ? options.expectedListing
+        : null
+    const expectedTokens = options?.expectedListingTokens
+    const hasExpectedIdentity = Boolean(
+      (expectedListing &&
+        (expectedListing.make ||
+          expectedListing.model ||
+          expectedListing.year ||
+          expectedListing.price ||
+          expectedListing.mileage)) ||
+      (Array.isArray(expectedTokens) && expectedTokens.some((t) => normalize(t).length >= 2)),
+    )
+
     if (location.href !== initialUrl && currentItemId) {
       if (preexistingItemIds.has(currentItemId)) {
         return {
@@ -5362,14 +5760,43 @@
           listingState: 'uncertain',
         }
       }
-      const bodyText = String(document.body?.innerText || document.body?.textContent || '')
-      const underReview = detectUnderReviewText(bodyText)
+      const pageText = [
+        String(document.title || ''),
+        String(document.body?.innerText || document.body?.textContent || ''),
+      ]
+        .filter(Boolean)
+        .join(' ')
+      let identityVerified = false
+      let matchedAttributes = []
+      if (hasExpectedIdentity) {
+        const correlation = matchVehicleListingEvidence(pageText, expectedListing, expectedTokens)
+        if (!correlation.matched) {
+          return {
+            blocked: false,
+            errorBanner: false,
+            uncorrelatedListing: true,
+            confirmationKind: 0,
+            status: correlation.contradicted
+              ? 'uncertain_unrelated_listing'
+              : 'uncertain_uncorrelated_listing',
+            listingState: 'uncertain',
+            observedItemId: currentItemId,
+          }
+        }
+        identityVerified = true
+        matchedAttributes = correlation.matchedAttributes
+      }
+      const underReview = detectUnderReviewText(pageText)
+      const active = !underReview && detectActiveListingText(pageText)
+      const listingState = underReview ? 'under_review' : active ? 'active' : 'submitted'
       return {
         blocked: false,
         errorBanner: false,
         confirmationKind: 1,
+        identityVerified,
+        matchedAttributes,
         status: underReview ? 'confirmed_under_review' : 'confirmed_listing_url',
-        listingState: underReview ? 'under_review' : 'active',
+        listingState,
         externalListingId: currentItemId,
         resultUrl: `https://www.facebook.com/marketplace/item/${currentItemId}`,
       }
@@ -5378,20 +5805,36 @@
       location.href !== initialUrl &&
       /\/marketplace\/you\/(?:selling|dashboard)$/.test(pathname)
     ) {
-      // Navegação genérica sem evidência do anúncio específico NUNCA comprova publicação.
-      const correlated = findCorrelatedListingInSellingDom(
+      // Navegação genérica sem evidência discriminante e não ambígua do anúncio específico NUNCA comprova publicação.
+      const sellingMatch = findCorrelatedListingInSellingDom(
         preexistingItemIds,
-        options?.expectedListingTokens,
+        expectedListing,
+        expectedTokens,
       )
-      if (correlated) {
+      if (sellingMatch.ambiguous) {
+        return {
+          blocked: false,
+          errorBanner: false,
+          ambiguousListing: true,
+          candidateCount: sellingMatch.candidateCount,
+          confirmationKind: 0,
+          status: 'uncertain_ambiguous_listing',
+          listingState: 'uncertain',
+        }
+      }
+      if (sellingMatch.match) {
+        const correlated = sellingMatch.match
         return {
           blocked: false,
           errorBanner: false,
           confirmationKind: 2,
+          identityVerified: true,
+          matchedAttributes: correlated.matchedAttributes,
+          candidateCount: sellingMatch.candidateCount,
           status: correlated.underReview
             ? 'confirmed_under_review'
             : 'confirmed_correlated_selling_list',
-          listingState: correlated.underReview ? 'under_review' : 'active',
+          listingState: correlated.listingState,
           externalListingId: correlated.itemId,
           resultUrl: correlated.canonicalUrl,
         }
@@ -5413,6 +5856,7 @@
         blocked: false,
         errorBanner: false,
         confirmationKind: stageInfo.confirmationKind || 3,
+        identityVerified: false,
         status: underReview ? 'confirmed_under_review' : 'confirmed_published_dom',
         listingState: underReview ? 'under_review' : 'submitted',
       }
@@ -5428,6 +5872,7 @@
         blocked: false,
         errorBanner: false,
         confirmationKind: 3,
+        identityVerified: false,
         status: 'confirmed_under_review',
         listingState: 'under_review',
       }
@@ -5878,6 +6323,11 @@
       jobId,
       document: executionDocument,
       documentId,
+      knownPreexistingItemIds: [...preClickItemIds],
+      ...(options?.expectedListing ? { expectedListing: options.expectedListing } : {}),
+      ...(Array.isArray(options?.expectedListingTokens)
+        ? { expectedListingTokens: options.expectedListingTokens }
+        : {}),
     }).catch(() => {})
 
     let confirmationKind = 0
@@ -5889,11 +6339,17 @@
     try {
       const outcome = await waitForDom(() => {
         const result = detectPublicationConfirmation(initialUrl, {
+          expectedListing: options?.expectedListing,
           expectedListingTokens: options?.expectedListingTokens,
           knownPreexistingItemIds: [...preClickItemIds],
         })
         if (result.blocked || result.errorBanner) return result
-        if (result.genericNavigation || result.preexistingListing) {
+        if (
+          result.genericNavigation ||
+          result.preexistingListing ||
+          result.uncorrelatedListing ||
+          result.ambiguousListing
+        ) {
           lastNonConfirmedStatus = result.status
           return null
         }
@@ -7071,9 +7527,15 @@
           publishAttempted: true,
           diagnostics: [...diagnostics],
         }
+        const expectedListing = buildExpectedListingFingerprint(vehicle)
         const expectedListingTokens = [vehicle.model, vehicle.make, vehicle.year]
           .map((v) => String(v || '').trim())
           .filter(Boolean)
+        const preStartItemIds = [...collectPreexistingItemIds(location.href)]
+        for (const preLink of document.querySelectorAll?.('a[href*="/marketplace/item/"]') || []) {
+          const id = extractItemIdFromUrl(preLink.getAttribute?.('href'))
+          if (id && !preStartItemIds.includes(id)) preStartItemIds.push(id)
+        }
         const revalidateBeforeClick = () => {
           if (groupsRequired) {
             if (
@@ -7116,6 +7578,9 @@
               document: executionDocument,
               documentId: task.documentId,
               report: reportBeforePublish,
+              ...(expectedListing ? { expectedListing } : {}),
+              expectedListingTokens,
+              knownPreexistingItemIds: preStartItemIds,
             }),
           () =>
             runtimeMessage({
@@ -7133,7 +7598,9 @@
             commandUid,
             commandPurpose,
             buildFingerprint: buildInfo?.buildFingerprint || '',
+            expectedListing,
             expectedListingTokens,
+            knownPreexistingItemIds: preStartItemIds,
             revalidateBeforeClick,
           },
         )
@@ -7800,6 +8267,36 @@
     }
     if (message.type === 'AUTOFLOW_EXECUTION_PROBE') {
       sendResponse({ active: runningJobs.has(message.jobId) })
+      return
+    }
+    if (message.type === 'AUTOFLOW_VERIFY_PUBLICATION_TARGET') {
+      const verification = detectPublicationConfirmation(message.initialUrl || '', {
+        expectedListing: message.expectedListing || null,
+        expectedListingTokens: Array.isArray(message.expectedListingTokens)
+          ? message.expectedListingTokens
+          : [],
+        knownPreexistingItemIds: Array.isArray(message.knownPreexistingItemIds)
+          ? message.knownPreexistingItemIds
+          : [],
+      })
+      sendResponse({
+        ok: true,
+        confirmed: Boolean(
+          verification.confirmationKind > 0 && !verification.blocked && !verification.errorBanner,
+        ),
+        identityVerified: Boolean(verification.identityVerified),
+        confirmationKind: verification.confirmationKind || 0,
+        confirmationStatus: verification.status || 'pending',
+        listingState: verification.listingState || 'uncertain',
+        externalListingId: verification.externalListingId || '',
+        resultUrl: verification.resultUrl || '',
+        matchedAttributes: Array.isArray(verification.matchedAttributes)
+          ? verification.matchedAttributes
+          : [],
+        candidateCount: Number(verification.candidateCount) || 0,
+        blocked: Boolean(verification.blocked),
+        errorBanner: Boolean(verification.errorBanner),
+      })
       return
     }
     if (message.type === 'FILL_VEHICLE') {
