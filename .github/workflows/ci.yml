@@ -25,7 +25,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
-      - run: npm run build:extension
+      - run: node scripts/build-extension.mjs --check
       - run: npm test
       - run: npm run format:check
         id: format_check

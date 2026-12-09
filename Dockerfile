@@ -5,7 +5,7 @@ ENV AUTOFLOW_BUILD_COMMIT=${AUTOFLOW_BUILD_COMMIT}
 COPY package*.json ./
 RUN npm ci
 COPY . .
-RUN npm run build && npm run build:extension && npm prune --omit=dev
+RUN npm run build && node scripts/build-extension.mjs --check && npm prune --omit=dev
 RUN if [ -n "$AUTOFLOW_BUILD_COMMIT" ]; then printf '%s\n' "$AUTOFLOW_BUILD_COMMIT" > /app/dist/build-commit.txt; fi
 
 FROM node:24-alpine

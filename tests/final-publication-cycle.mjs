@@ -1,0 +1,1932 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import vm from 'node:vm'
+import { jpegBase64 } from './helpers/images.mjs'
+import { startTestServer, createApiClient } from './helpers/server.mjs'
+import { registerSqliteFunctions } from '../server/database/schema.ts'
+import {
+  functionalBuildBudgetKey,
+  getExpectedExtensionBuildIdentity,
+} from '../server/services/build-identity.ts'
+import {
+  classifyOperationalPublicationPhase,
+  classifyPublicationOutcomeOrigin,
+  extractLastObservedStage,
+} from '../server/services/publication-evidence.ts'
+import { sanitizeExecutionDiagnostics } from '../server/services/execution-diagnostics.ts'
+import {
+  validationEvidenceJson,
+  validationBudgetForVersion,
+  evaluateSelectorRecoveryCandidate,
+  recordDraftValidationStartedInTx,
+} from '../server/services/selector-recovery.ts'
+import {
+  expireStaleExecutionCommands,
+  completeExecutionCommand,
+} from '../server/services/central-orchestrator.ts'
+
+const contentSource = readFileSync(join(process.cwd(), 'extension/content.js'), 'utf8')
+const selectorConfigSource = readFileSync(
+  join(process.cwd(), 'extension/selector-config.js'),
+  'utf8',
+)
+const backgroundSource = readFileSync(join(process.cwd(), 'extension/background.js'), 'utf8')
+
+// ============================================================================
+// PART 1: Content script publishListing(), inspectPublishButton(), publishGate,
+//         reportResult() retry (Scenarios: draft_validation block, button missing,
+//         button disabled, button ambiguous, native invalid, auth rejected,
+//         single click positive confirm, uncertain error banner/challenge,
+//         duplicate click prevention, transient SW retry)
+// ============================================================================
+
+function createContentPublishHarness({
+  buttons = [],
+  invalidCount = 0,
+  errorBanner = false,
+  challenge = false,
+  stageText = 'Anunciar em mais locais',
+  initialUrl = 'https://www.facebook.com/marketplace/create/vehicle?step=audience',
+  onClickNavigate = null,
+  onClickSetErrorBanner = false,
+  onClickSetChallenge = false,
+  onClickThrow = false,
+  runtimeMessageHandler = null,
+} = {}) {
+  let currentUrl = initialUrl
+  let currentPathname = new URL(initialUrl).pathname
+  let hasErrorBanner = errorBanner
+  let hasChallenge = challenge
+  let clickCount = 0
+  const runtimeMessages = []
+
+  const makeEl = (spec, idx) => {
+    const el = {
+      tagName: spec.tagName || 'BUTTON',
+      disabled: Boolean(spec.disabled),
+      isConnected: spec.isConnected !== false,
+      innerText: spec.text || 'Publicar',
+      textContent: spec.text || 'Publicar',
+      value: spec.value || '',
+      _attrs: {
+        role: spec.role || '',
+        'aria-label': spec.ariaLabel ?? spec.text ?? 'Publicar',
+        ...(spec.ariaDisabled ? { 'aria-disabled': 'true' } : {}),
+      },
+      getAttribute(k) {
+        return this._attrs[k] ?? null
+      },
+      closest(sel) {
+        if (sel.includes('[role="main"]') && spec.inMain !== false) return { tagName: 'MAIN' }
+        return null
+      },
+      contains(other) {
+        return other === this
+      },
+      getBoundingClientRect() {
+        return {
+          left: spec.left ?? 80 + idx * 10,
+          top: spec.top ?? 640,
+          right: (spec.left ?? 80) + 120,
+          bottom: (spec.top ?? 640) + 40,
+          width: 120,
+          height: 40,
+        }
+      },
+      scrollIntoView() {},
+      focus() {},
+      dispatchEvent() {
+        return true
+      },
+      click() {
+        if (onClickThrow) throw new Error('synthetic_click_failure')
+        clickCount++
+        if (onClickSetErrorBanner) hasErrorBanner = true
+        if (onClickSetChallenge) hasChallenge = true
+        if (onClickNavigate) {
+          currentUrl = onClickNavigate
+          currentPathname = new URL(onClickNavigate).pathname
+        }
+      },
+    }
+    return el
+  }
+
+  const buttonEls = buttons.map(makeEl)
+  const invalidNodes = Array.from({ length: invalidCount }, () => ({
+    tagName: 'INPUT',
+    getBoundingClientRect: () => ({ left: 20, top: 200, width: 100, height: 30 }),
+    getAttribute: () => 'true',
+    closest: () => null,
+    innerText: 'Campo inválido',
+    textContent: 'Campo inválido',
+  }))
+  const alertNode = {
+    tagName: 'DIV',
+    innerText: 'Não foi possível publicar o anúncio. Tente novamente.',
+    textContent: 'Não foi possível publicar o anúncio. Tente novamente.',
+    getBoundingClientRect: () => ({ left: 20, top: 200, width: 300, height: 40 }),
+    closest: () => null,
+    getAttribute: () => 'alert',
+  }
+
+  const visibleCheckbox = {
+    tagName: 'INPUT',
+    type: 'checkbox',
+    getBoundingClientRect: () => ({ left: 40, top: 240, width: 20, height: 20 }),
+    getAttribute: () => 'checkbox',
+    closest: () => null,
+  }
+  const documentMock = {
+    body: {
+      get innerText() {
+        return (
+          stageText +
+          (hasChallenge ? ' Confirme que você é humano' : '') +
+          (hasErrorBanner ? ' Não foi possível publicar o anúncio.' : '')
+        )
+      },
+      get textContent() {
+        return this.innerText
+      },
+      querySelectorAll(sel) {
+        return documentMock.querySelectorAll(sel)
+      },
+      querySelector(sel) {
+        return documentMock.querySelector(sel)
+      },
+    },
+    getElementById: () => null,
+    querySelector: (sel) => {
+      if (sel === 'input[type="password"]') return hasChallenge ? { tagName: 'INPUT' } : null
+      if (sel.includes('checkbox')) return visibleCheckbox
+      return null
+    },
+    querySelectorAll: (sel) => {
+      if (sel.includes('button,[role="button"]')) return buttonEls
+      if (sel.includes(':invalid') || sel.includes('aria-invalid="true"')) return invalidNodes
+      if (sel.includes('[role="alert"]')) return hasErrorBanner ? [alertNode] : []
+      if (sel.includes('checkbox')) return [visibleCheckbox]
+      return []
+    },
+  }
+
+  let nowOffset = 0
+  const OriginalDateNow = Date.now
+  const ctx = vm.createContext({
+    console,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    WeakMap,
+    RegExp,
+    Error,
+    Promise,
+    URL,
+    URLSearchParams,
+    Date: Object.assign(
+      function (...a) {
+        return new Date(...a)
+      },
+      {
+        now: () => OriginalDateNow() + nowOffset,
+        parse: Date.parse,
+      },
+    ),
+    setTimeout: (fn, ms) => {
+      let cancelled = false
+      const id = { cancel: () => (cancelled = true) }
+      queueMicrotask(() => {
+        if (cancelled) return
+        nowOffset += Math.max(Number(ms) || 100, 1000)
+        fn()
+      })
+      return id
+    },
+    clearTimeout: (id) => id?.cancel?.(),
+    setInterval: () => 1,
+    clearInterval: () => {},
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    PointerEvent: class {
+      constructor(type, init) {
+        this.type = type
+        Object.assign(this, init)
+      }
+    },
+    MouseEvent: class {
+      constructor(type, init) {
+        this.type = type
+        Object.assign(this, init)
+      }
+    },
+    getComputedStyle: () => ({
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+      pointerEvents: 'auto',
+    }),
+    window: { innerWidth: 1280, innerHeight: 900, location: null },
+    location: {
+      get href() {
+        return currentUrl
+      },
+      get pathname() {
+        return currentPathname
+      },
+      get search() {
+        return new URL(currentUrl).search
+      },
+    },
+    document: documentMock,
+    chrome: {
+      storage: {
+        local: {
+          get: (_keys, cb) => {
+            if (cb) cb({})
+            return Promise.resolve({})
+          },
+        },
+      },
+      runtime: {
+        id: 'autoflow-test-ext',
+        lastError: null,
+        onMessage: { addListener: () => {} },
+        sendMessage: (msg, cb) => {
+          runtimeMessages.push(msg)
+          if (runtimeMessageHandler) {
+            const resp = runtimeMessageHandler(msg)
+            if (resp && resp.__runtimeError) {
+              ctx.chrome.runtime.lastError = { message: resp.__runtimeError }
+              cb?.(undefined)
+              ctx.chrome.runtime.lastError = null
+              return
+            }
+            cb?.(resp ?? { ok: true })
+          } else {
+            cb?.({ ok: true })
+          }
+        },
+      },
+    },
+  })
+  ctx.window.location = ctx.location
+  ctx.globalThis = ctx
+
+  vm.runInContext(selectorConfigSource, ctx)
+  // Expose internal functions at end of content.js IIFE for surgical unit testing
+  const instrumented = contentSource.replace(
+    /chrome\.runtime\.onMessage\.addListener\(/,
+    `globalThis.__TEST_EXPORTS__ = { publishListing, inspectPublishButton, detectPublicationConfirmation, reportResult, publishDispatchedJobs }; chrome.runtime.onMessage.addListener(`,
+  )
+  vm.runInContext(instrumented, ctx)
+  return {
+    exports: ctx.__TEST_EXPORTS__,
+    getClickCount: () => clickCount,
+    runtimeMessages,
+    setUrl: (u) => {
+      currentUrl = u
+      currentPathname = new URL(u).pathname
+    },
+  }
+}
+
+// 1.1 draft_validation strictly blocked in publishListing defense-in-depth
+{
+  const h = createContentPublishHarness({ buttons: [{ text: 'Publicar' }] })
+  const traces = []
+  const res = await h.exports.publishListing(
+    async () => {
+      throw new Error('must never call beforeClick')
+    },
+    async () => {
+      throw new Error('must never call checkPermission')
+    },
+    42,
+    'doc_val_42',
+    { validationOnly: true, trace: (code, d) => traces.push({ code, ...d }) },
+  )
+  assert.equal(res.clicked, false)
+  assert.equal(res.confirmed, false)
+  assert.equal(res.validationBlocked, true)
+  assert.equal(h.getClickCount(), 0)
+  assert.ok(traces.some((t) => t.code === 'publish_gate_blocked'))
+}
+
+// 1.2 Button missing -> unavailable, zero clicks
+{
+  const h = createContentPublishHarness({ buttons: [] })
+  const traces = []
+  const res = await h.exports.publishListing(null, null, 101, 'doc_101', {
+    trace: (code, d) => traces.push({ code, ...d }),
+  })
+  assert.equal(res.clicked, false)
+  assert.equal(res.reason, 'button_missing')
+  assert.equal(h.getClickCount(), 0)
+  assert.ok(
+    traces.some((t) => t.code === 'publish_button_unavailable' && t.reason === 'button_missing'),
+  )
+}
+
+// 1.3 Button disabled -> unavailable, zero clicks
+{
+  const h = createContentPublishHarness({ buttons: [{ text: 'Publicar', disabled: true }] })
+  const traces = []
+  const res = await h.exports.publishListing(null, null, 102, 'doc_102', {
+    trace: (code, d) => traces.push({ code, ...d }),
+  })
+  assert.equal(res.clicked, false)
+  assert.equal(res.reason, 'button_disabled')
+  assert.equal(h.getClickCount(), 0)
+  assert.ok(
+    traces.some((t) => t.code === 'publish_button_unavailable' && t.reason === 'button_disabled'),
+  )
+}
+
+// 1.4 Ambiguous buttons (2 enabled "Publicar" in main form) -> refused, zero clicks
+{
+  const h = createContentPublishHarness({
+    buttons: [
+      { text: 'Publicar', left: 80, top: 640, inMain: true },
+      { text: 'Publicar', left: 85, top: 680, inMain: true },
+    ],
+  })
+  const traces = []
+  const res = await h.exports.publishListing(null, null, 103, 'doc_103', {
+    trace: (code, d) => traces.push({ code, ...d }),
+  })
+  assert.equal(res.clicked, false)
+  assert.equal(res.reason, 'button_ambiguous')
+  assert.equal(h.getClickCount(), 0)
+  assert.ok(
+    traces.some((t) => t.code === 'publish_button_unavailable' && t.reason === 'button_ambiguous'),
+  )
+}
+
+// 1.5 Native invalid form -> refused before click
+{
+  const h = createContentPublishHarness({ buttons: [{ text: 'Publicar' }], invalidCount: 2 })
+  const traces = []
+  const res = await h.exports.publishListing(null, null, 104, 'doc_104', {
+    trace: (code, d) => traces.push({ code, ...d }),
+  })
+  assert.equal(res.clicked, false)
+  assert.equal(res.reason, 'native_form_invalid')
+  assert.equal(h.getClickCount(), 0)
+  assert.ok(traces.some((t) => t.code === 'publish_button_unavailable'))
+}
+
+// 1.6 Authorization rejected -> emits publish_authorization_rejected + AUTOFLOW_PUBLISH_ABORTED, zero clicks
+{
+  const h = createContentPublishHarness({ buttons: [{ text: 'Publicar' }] })
+  const traces = []
+  const res = await h.exports.publishListing(
+    async () => {
+      throw new Error('must not call beforeClick after rejected permission')
+    },
+    async () => {
+      throw new Error('Politica central bloqueou publicacao')
+    },
+    105,
+    'doc_105',
+    { trace: (code, d) => traces.push({ code, ...d }) },
+  )
+  assert.equal(res.clicked, false)
+  assert.equal(res.reason, 'authorization_rejected')
+  assert.equal(h.getClickCount(), 0)
+  assert.ok(traces.some((t) => t.code === 'publish_authorization_requested'))
+  assert.ok(traces.some((t) => t.code === 'publish_authorization_rejected'))
+  assert.equal(
+    h.runtimeMessages.some((m) => m.type === 'AUTOFLOW_PUBLISH_ABORTED' && m.jobId === 105),
+    true,
+    'Rejected publish-check preserves AUTOFLOW_PUBLISH_ABORTED notification',
+  )
+}
+
+// 1.7 Single click with positive confirmation (/marketplace/item/9988776655) + duplicate click prevention
+{
+  const h = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickNavigate: 'https://www.facebook.com/marketplace/item/9988776655/',
+  })
+  const traces = []
+  const res = await h.exports.publishListing(
+    async () => {},
+    async () => {},
+    106,
+    'doc_106',
+    {
+      trace: (code, d) => traces.push({ code, ...d }),
+      commandUid: 'cmd_pub_106',
+      commandPurpose: 'publish',
+    },
+  )
+  assert.equal(res.clicked, true)
+  assert.equal(res.confirmed, true)
+  assert.equal(res.confirmationKind, 1)
+  assert.equal(res.confirmationStatus, 'confirmed_listing_url')
+  assert.equal(h.getClickCount(), 1)
+  for (const requiredCode of [
+    'publish_button_detected',
+    'publish_authorization_requested',
+    'publish_authorization_granted',
+    'publish_intent_persisted',
+    'publish_click_dispatched',
+  ]) {
+    assert.ok(
+      traces.some((t) => t.code === requiredCode),
+      `Missing required trace event: ${requiredCode}`,
+    )
+  }
+  assert.ok(h.runtimeMessages.some((m) => m.type === 'AUTOFLOW_PUBLISH_CLICK_DISPATCHED'))
+
+  // Second attempt on same jobId MUST be blocked as duplicate!
+  const dup = await h.exports.publishListing(
+    async () => {},
+    async () => {},
+    106,
+    'doc_106',
+    {
+      trace: (code, d) => traces.push({ code, ...d }),
+    },
+  )
+  assert.equal(dup.clicked, false)
+  assert.equal(dup.duplicatePrevented, true)
+  assert.equal(h.getClickCount(), 1)
+}
+
+// 1.8 Click followed by error banner -> uncertain fail-fast (no false confirmation)
+{
+  const h = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickSetErrorBanner: true,
+  })
+  const res = await h.exports.publishListing(
+    async () => {},
+    async () => {},
+    107,
+    'doc_107',
+  )
+  assert.equal(res.clicked, true)
+  assert.equal(res.confirmed, false)
+  assert.equal(res.confirmationStatus, 'uncertain_error_banner')
+  assert.equal(h.getClickCount(), 1)
+}
+
+// 1.9 Click followed by human challenge -> uncertain_challenge
+{
+  const h = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickSetChallenge: true,
+  })
+  const res = await h.exports.publishListing(
+    async () => {},
+    async () => {},
+    108,
+    'doc_108',
+  )
+  assert.equal(res.clicked, true)
+  assert.equal(res.confirmed, false)
+  assert.equal(res.confirmationStatus, 'uncertain_challenge')
+}
+
+// 1.10 Synchronous click failure -> NOT reported as clicked:true, calls AUTOFLOW_PUBLISH_ABORTED
+{
+  const h = createContentPublishHarness({
+    buttons: [{ text: 'Publicar' }],
+    onClickThrow: true,
+  })
+  const res = await h.exports.publishListing(
+    async () => {},
+    async () => {},
+    109,
+    'doc_109',
+  )
+  assert.equal(res.clicked, false)
+  assert.equal(res.reason, 'click_dispatch_failed')
+  assert.ok(h.runtimeMessages.some((m) => m.type === 'AUTOFLOW_PUBLISH_ABORTED'))
+}
+
+// 1.11 Transient persistence failure on reportResult() -> retries and succeeds
+{
+  let calls = 0
+  const h = createContentPublishHarness({
+    runtimeMessageHandler: () => {
+      calls++
+      if (calls === 1) return { __runtimeError: 'Receiving end does not exist' }
+      return { ok: true }
+    },
+  })
+  const ok = await h.exports.reportResult({ type: 'AUTOFLOW_FILL_RESULT', jobId: 110 })
+  assert.equal(ok, true)
+  assert.equal(calls, 2)
+}
+
+console.log(
+  '✓ Part 1 (11 content.js publishListing/button/gate/retry tests): all assertions passed.',
+)
+
+// ============================================================================
+// PART 2: Background script tab closure verification, premature closure,
+//         redirect during confirmation, SW restart with pendingPublishes,
+//         offline outbox preservation when token/API unavailable
+// ============================================================================
+
+function createBackgroundHarness({
+  initialStorage = {},
+  removeTabFails = false,
+  fetchHandler = null,
+} = {}) {
+  const stored = structuredClone(initialStorage)
+  const listeners = { message: null, tabRemoved: null, tabUpdated: null }
+  const removedTabs = []
+  const fetchCalls = []
+
+  const chrome = {
+    runtime: {
+      lastError: null,
+      getManifest: () => ({ version: '0.14.0' }),
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onMessage: { addListener: (fn) => (listeners.message = fn) },
+    },
+    alarms: {
+      get: (_n, cb) => cb?.(null),
+      create: () => {},
+      onAlarm: { addListener: () => {} },
+    },
+    storage: {
+      local: {
+        get: (keys, cb) => {
+          const list = Array.isArray(keys)
+            ? keys
+            : typeof keys === 'string'
+              ? [keys]
+              : Object.keys(stored)
+          const out = {}
+          for (const k of list) if (Object.hasOwn(stored, k)) out[k] = structuredClone(stored[k])
+          if (cb) {
+            cb(out)
+            return
+          }
+          return Promise.resolve(out)
+        },
+        set: (vals, cb) => {
+          Object.assign(stored, structuredClone(vals))
+          if (cb) {
+            cb()
+            return
+          }
+          return Promise.resolve()
+        },
+        remove: (keys, cb) => {
+          for (const k of Array.isArray(keys) ? keys : [keys]) delete stored[k]
+          if (cb) {
+            cb()
+            return
+          }
+          return Promise.resolve()
+        },
+      },
+    },
+    tabs: {
+      query: (_q, cb) => (cb ? cb([]) : Promise.resolve([])),
+      get: (tabId, cb) => {
+        cb?.({
+          id: tabId,
+          url: 'https://www.facebook.com/marketplace/create/vehicle',
+          status: 'complete',
+          discarded: false,
+        })
+      },
+      sendMessage: (_tabId, _msg, _opts, cb) => {
+        if (typeof _opts === 'function') _opts({ active: false })
+        else cb?.({ active: false })
+      },
+      remove: async (tabId) => {
+        removedTabs.push(tabId)
+        if (removeTabFails) throw new Error('No tab with id: ' + tabId)
+      },
+      onRemoved: { addListener: (fn) => (listeners.tabRemoved = fn) },
+      onUpdated: { addListener: (fn) => (listeners.tabUpdated = fn) },
+    },
+  }
+
+  const ctx = vm.createContext({
+    chrome,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    RegExp,
+    Error,
+    Promise,
+    URL,
+    URLSearchParams,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    importScripts: () => {},
+    fetch: async (url, init) => {
+      fetchCalls.push({ url, init })
+      if (fetchHandler) return fetchHandler(url, init)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true }),
+      }
+    },
+  })
+  ctx.globalThis = ctx
+  const instrumentedBg =
+    backgroundSource +
+    '\nglobalThis.__BG_EXPORTS__ = { safeRemoveTab, acknowledgeResult, validatePendingTab, queueFillResult };'
+  vm.runInContext(instrumentedBg, ctx)
+
+  const sendMessage = (msg, sender = {}) =>
+    new Promise((resolve) => {
+      listeners.message(msg, sender, (resp) => resolve(resp))
+    })
+
+  return {
+    stored,
+    listeners,
+    removedTabs,
+    fetchCalls,
+    exports: ctx.__BG_EXPORTS__,
+    sendMessage,
+  }
+}
+
+// 2.1 Expected tab closure after terminal draft_validation -> records closed:true + tabClosureHistory
+{
+  const h = createBackgroundHarness({
+    initialStorage: {
+      token: 'tok-bg-1',
+      pendingJob: {
+        jobId: 4,
+        accountId: 3,
+        leaseToken: 'lease_val_4',
+        tabId: 77,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_val_4',
+        commandUid: 'cmd_val_51',
+        commandPurpose: 'draft_validation',
+      },
+      pendingResults: {
+        '4:lease_val_4': {
+          jobId: 4,
+          leaseToken: 'lease_val_4',
+          version: 'v1',
+          payload: {
+            published: false,
+            publishAttempted: false,
+            draftValidation: {
+              validationCompleted: true,
+              tabCloseReason: 'terminal_validation_failure',
+              audienceStage: { state: 'audience_ready', transitionPending: false },
+            },
+          },
+        },
+      },
+    },
+  })
+  await h.exports.acknowledgeResult(h.stored.pendingResults['4:lease_val_4'])
+  assert.deepEqual(h.removedTabs, [77])
+  assert.equal(h.stored.lastValidationTabClosure.closed, true)
+  assert.equal(h.stored.lastValidationTabClosure.requested, true)
+  assert.equal(h.stored.lastValidationTabClosure.commandUid, 'cmd_val_51')
+  assert.ok(h.stored.lastValidationTabClosure.closedAt > 0)
+  assert.ok(
+    h.stored.tabClosureHistory.some((e) => e.code === 'execution_tab_close_requested'),
+    'must record execution_tab_close_requested',
+  )
+  assert.ok(
+    h.stored.tabClosureHistory.some((e) => e.code === 'execution_tab_closed'),
+    'must record execution_tab_closed',
+  )
+}
+
+// 2.2 Failed chrome.tabs.remove -> records closed:false, closeError & execution_tab_close_failed
+{
+  const h = createBackgroundHarness({
+    removeTabFails: true,
+    initialStorage: {
+      token: 'tok-bg-2',
+      pendingJob: {
+        jobId: 4,
+        accountId: 3,
+        leaseToken: 'lease_val_fail',
+        tabId: 88,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_val_fail',
+        commandUid: 'cmd_val_52',
+        commandPurpose: 'draft_validation',
+      },
+      pendingResults: {
+        '4:lease_val_fail': {
+          jobId: 4,
+          leaseToken: 'lease_val_fail',
+          version: 'v1',
+          payload: {
+            published: false,
+            publishAttempted: false,
+            draftValidation: {
+              validationCompleted: true,
+              tabCloseReason: 'terminal_validation_failure',
+              audienceStage: { state: 'audience_ready', transitionPending: false },
+            },
+          },
+        },
+      },
+    },
+  })
+  await h.exports.acknowledgeResult(h.stored.pendingResults['4:lease_val_fail'])
+  assert.equal(h.stored.lastValidationTabClosure.requested, true)
+  assert.equal(h.stored.lastValidationTabClosure.closed, false)
+  assert.equal(h.stored.lastValidationTabClosure.closedAt, null)
+  assert.match(h.stored.lastValidationTabClosure.closeError, /No tab with id/)
+  assert.ok(
+    h.stored.tabClosureHistory.some((e) => e.code === 'execution_tab_close_failed'),
+    'must record execution_tab_close_failed',
+  )
+}
+
+// 2.3 Authorized publish tab is NEVER closed by acknowledgeResult & SW restart preserves pendingPublishes
+{
+  const h = createBackgroundHarness({
+    initialStorage: {
+      token: 'tok-bg-pub',
+      instanceId: 'inst_daniel_001',
+      pendingJob: {
+        jobId: 20,
+        accountId: 1,
+        leaseToken: 'lease_pub_20',
+        tabId: 91,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_20',
+        commandUid: 'cmd_pub_20',
+        commandPurpose: 'publish',
+        policyRevision: 6,
+      },
+    },
+  })
+  const sender = {
+    tab: { id: 91, url: 'https://www.facebook.com/marketplace/create/vehicle' },
+    frameId: 0,
+    url: 'https://www.facebook.com/marketplace/create/vehicle',
+    documentId: 'doc_pub_20',
+  }
+  const startResp = await h.sendMessage(
+    {
+      type: 'AUTOFLOW_PUBLISH_STARTED',
+      jobId: 20,
+      document: '/marketplace/create/vehicle',
+      documentId: 'doc_pub_20',
+      report: { filledCount: 15, totalCount: 15 },
+    },
+    sender,
+  )
+  assert.equal(startResp.ok, true)
+  assert.equal(h.stored.pendingPublishes['20'].commandUid, 'cmd_pub_20')
+  assert.equal(h.stored.pendingPublishes['20'].instanceId, 'inst_daniel_001')
+  assert.equal(h.stored.pendingPublishes['20'].policyRevision, 6)
+  assert.equal(h.stored.pendingPublishes['20'].phase, 'intent_persisted')
+
+  // Simulate SW restart by booting a fresh background harness with the persisted storage!
+  const restarted = createBackgroundHarness({ initialStorage: h.stored })
+  const dupStart = await restarted.sendMessage(
+    {
+      type: 'AUTOFLOW_PUBLISH_STARTED',
+      jobId: 20,
+      document: '/marketplace/create/vehicle',
+      documentId: 'doc_pub_20',
+      report: { filledCount: 15, totalCount: 15 },
+    },
+    sender,
+  )
+  assert.equal(dupStart.ok, false)
+  assert.equal(dupStart.duplicatePrevented, true)
+
+  // Mark click dispatched -> AUTOFLOW_PUBLISH_CHECK must also block duplicate click
+  await restarted.sendMessage(
+    {
+      type: 'AUTOFLOW_PUBLISH_CLICK_DISPATCHED',
+      jobId: 20,
+      document: '/marketplace/create/vehicle',
+      documentId: 'doc_pub_20',
+    },
+    sender,
+  )
+  assert.equal(restarted.stored.pendingPublishes['20'].phase, 'click_dispatched')
+  const dupCheck = await restarted.sendMessage(
+    {
+      type: 'AUTOFLOW_PUBLISH_CHECK',
+      jobId: 20,
+      document: '/marketplace/create/vehicle',
+      documentId: 'doc_pub_20',
+    },
+    sender,
+  )
+  assert.equal(dupCheck.ok, false)
+  assert.equal(dupCheck.duplicatePrevented, true)
+
+  // validatePendingTab preserves pendingPublishes even when content script probe fails
+  await restarted.exports.validatePendingTab()
+  assert.ok(
+    restarted.stored.pendingPublishes['20'],
+    'pendingPublishes must survive content script invalidation for redirect reconciliation',
+  )
+
+  // Redirect to /marketplace/you/selling during confirmation triggers reconcilePublishedTab with commandUid!
+  restarted.listeners.tabUpdated(91, {
+    url: 'https://www.facebook.com/marketplace/you/selling',
+  })
+  await new Promise((r) => setTimeout(r, 40))
+  const fillResultCall = restarted.fetchCalls.find((c) => c.url.includes('/fill-result'))
+  assert.ok(fillResultCall, 'Redirect to /marketplace/you/selling must trigger fill-result')
+  const body = JSON.parse(fillResultCall.init.body)
+  assert.equal(body.published, true)
+  assert.equal(body.commandUid, 'cmd_pub_20')
+  assert.equal(body.instanceId, 'inst_daniel_001')
+  assert.equal(body.policyRevision, 6)
+  assert.equal(restarted.removedTabs.length, 0, 'Authorized publish tab must never be auto-closed')
+}
+
+// 2.4 Premature tab closure during publish -> records lastPublishTabClosure and preserves pendingPublishes
+{
+  const h = createBackgroundHarness({
+    initialStorage: {
+      token: 'tok-bg-premature',
+      pendingJob: {
+        jobId: 21,
+        accountId: 1,
+        leaseToken: 'lease_pub_21',
+        tabId: 92,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_21',
+        commandUid: 'cmd_pub_21',
+        commandPurpose: 'publish',
+        executionStage: 'confirming_publication',
+      },
+      pendingPublishes: {
+        21: {
+          tabId: 92,
+          jobId: 21,
+          leaseToken: 'lease_pub_21',
+          commandUid: 'cmd_pub_21',
+          phase: 'click_dispatched',
+        },
+      },
+    },
+  })
+  h.listeners.tabRemoved(92)
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(h.stored.lastPublishTabClosure.jobId, 21)
+  assert.equal(h.stored.lastPublishTabClosure.publishInFlight, true)
+  assert.equal(h.stored.lastPublishTabClosure.reason, 'premature_tab_closed_during_publish')
+  assert.ok(h.stored.pendingPublishes['21'], 'pendingPublishes must survive premature tab closure')
+}
+
+// 2.5 Communication/session drop after click -> AUTOFLOW_FILL_RESULT preserves payload in pendingResults outbox!
+{
+  const h = createBackgroundHarness({
+    initialStorage: {
+      token: '',
+      refreshToken: '',
+      pendingJob: {
+        jobId: 22,
+        accountId: 1,
+        leaseToken: 'lease_pub_22',
+        tabId: 93,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_22',
+        commandUid: 'cmd_pub_22',
+        commandPurpose: 'publish',
+      },
+    },
+  })
+  const resp = await h.sendMessage(
+    {
+      type: 'AUTOFLOW_FILL_RESULT',
+      jobId: 22,
+      document: '/marketplace/create/vehicle',
+      documentId: 'doc_pub_22',
+      executionStage: 'published',
+      terminalStage: 'published',
+      report: {
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 8,
+        published: true,
+        publishAttempted: true,
+        resultUrl: 'https://www.facebook.com/marketplace/item/1234567890/',
+      },
+    },
+    {
+      tab: { id: 93, url: 'https://www.facebook.com/marketplace/item/1234567890/' },
+      frameId: 0,
+      url: 'https://www.facebook.com/marketplace/item/1234567890/',
+      documentId: 'doc_pub_22',
+    },
+  )
+  assert.equal(resp.queuedOffline, true)
+  const outboxEntry = h.stored.pendingResults['22:lease_pub_22']
+  assert.ok(outboxEntry, 'Confirmed publication must be persisted in pendingResults outbox offline')
+  assert.equal(outboxEntry.payload.published, true)
+  assert.equal(outboxEntry.payload.terminalStage, 'published')
+}
+
+console.log(
+  '✓ Part 2 (Background tab closure, SW restart, redirect reconciliation, premature close & offline outbox): all assertions passed.',
+)
+
+// ============================================================================
+// PART 3: Full Server + Orchestrator E2E Tests
+//   - Authorized publish command end-to-end (poll -> ack -> start -> publish-check -> publish-started -> fill-result)
+//   - Duplicate publish-started blocked (409)
+//   - Expired lease before click blocked (409)
+//   - Uncertain publish fenced (no retry / no new external attempt)
+//   - Job #10 historical pre-publish block classification & authorized reconciliation
+//   - Pre-start expired command closes pending validation + triggers progressive backoff
+//   - Divergent terminal stage persisted cleanly on central_execution_commands
+//   - Critical 16 events preserved under compaction + all 10 operational phases verified
+// ============================================================================
+
+const srv = await startTestServer()
+let db = null
+
+try {
+  const loginRes = await fetch(`${srv.base}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: srv.email, password: srv.password }),
+  })
+  assert.equal(loginRes.status, 200)
+  const admin = await loginRes.json()
+  const token = admin.token
+  const orgId = admin.user.organizationId
+  const headers = { Authorization: `Bearer ${token}` }
+  const call = createApiClient(srv.base, token)
+  const api = (path, init = {}) => call(path.replace(/^\/api/, ''), init)
+  const expectedBuild = getExpectedExtensionBuildIdentity()
+
+  db = new DatabaseSync(join(srv.dataDir, 'autoflow.db'))
+  registerSqliteFunctions(db)
+
+  // Configure Daniel (unpaused, full) and Pai (circuit-breaker paused, full)
+  const danielAcc = await api('/api/social-accounts', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      userId: admin.user.id,
+      label: 'Daniel',
+      browserProfile: 'Profile 1',
+    }),
+  })
+  const paiAcc = await api('/api/social-accounts', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      userId: admin.user.id,
+      label: 'Pai',
+      browserProfile: 'Profile 2',
+    }),
+  })
+
+  // Enable central autonomy (Marketplace-only test: fill_groups=0, legacy flags off before activation)
+  db.prepare(
+    `UPDATE organization_settings
+     SET autopilot_enabled=0, auto_publish=0, auto_retry=1, require_confirmation=0,
+         max_retries=3, fill_groups=0, auto_advance=1, daily_limit=30, execution_interval_minutes=0
+     WHERE organization_id=?`,
+  ).run(orgId)
+  db.prepare(
+    `UPDATE social_accounts SET execution_interval_minutes_override=0 WHERE organization_id=?`,
+  ).run(orgId)
+
+  let policy = await api('/api/operations/autonomy', { headers })
+  await api('/api/extension/presence', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      accountId: danielAcc.id,
+      autoRun: false,
+      extensionVersion: expectedBuild.extensionVersion,
+      selectorConfigVersion: expectedBuild.selectorConfigVersion,
+      executionEngineVersion: expectedBuild.executionEngineVersion,
+      evidenceContractVersion: expectedBuild.evidenceContractVersion,
+      buildFingerprint: expectedBuild.buildFingerprint,
+      autonomySync: {
+        protocol: 3,
+        instanceId: 'inst_daniel_pub_01',
+        receivedRevision: policy.revision,
+        localPause: 'none',
+      },
+      facebookSession: { ready: true, reason: '' },
+    }),
+  })
+  policy = await api('/api/operations/autonomy/activate', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      expectedRevision: policy.revision,
+      confirm: 'activate_managed_stopped',
+    }),
+  })
+  policy = await api('/api/operations/autonomy', {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({
+      expectedRevision: policy.revision,
+      enabled: true,
+      profiles: [
+        { accountId: danielAcc.id, mode: 'full' },
+        { accountId: paiAcc.id, mode: 'full' },
+      ],
+    }),
+  })
+  const policyRevision = policy.revision
+
+  async function createVehicleWithPhoto(model) {
+    const v = await api('/api/vehicles', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        vehicleType: 'Carro/picape',
+        year: 2023,
+        make: 'Toyota',
+        model,
+        trim: 'XEi',
+        km: 22000,
+        price: 118000,
+        transmission: 'Automático',
+        fuelType: 'Flex',
+        bodyType: 'Sedã',
+        condition: 'Excelente',
+        exteriorColor: 'Preto',
+        interiorColor: 'Preto',
+        location: 'Campinas - SP',
+        description: `Toyota ${model} 2023 impecável revisado.`,
+        status: 'Pronto',
+      }),
+    })
+    await api(`/api/vehicles/${v.id}/images`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name: 'front.jpg',
+        mimeType: 'image/jpeg',
+        dataBase64: jpegBase64('pub-' + model),
+      }),
+    })
+    const cur = await api(`/api/vehicles/${v.id}/photos/curation`, { headers })
+    await api(`/api/vehicles/${v.id}/photos/selection`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        photoIds: cur.recommendation.slice(0, 1),
+        fingerprint: cur.fingerprint,
+      }),
+    })
+    return v.id
+  }
+
+  function enqueue(vehicleId, accountId, priority = 1) {
+    const r = db
+      .prepare(
+        `INSERT INTO publication_jobs (organization_id, vehicle_id, social_account_id, status, queue_priority)
+         VALUES (?, ?, ?, 'pending', ?)`,
+      )
+      .run(orgId, vehicleId, accountId, priority)
+    return Number(r.lastInsertRowid)
+  }
+
+  async function poll(accountId, instanceId, overrides = {}) {
+    return api('/api/extension/commands/poll', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        protocol: 3,
+        accountId,
+        instanceId,
+        policyRevision,
+        receivedRevision: policyRevision,
+        extensionVersion: '0.14.0',
+        selectorConfigVersion: expectedBuild.selectorConfigVersion,
+        executionEngineVersion: expectedBuild.executionEngineVersion,
+        evidenceContractVersion: expectedBuild.evidenceContractVersion,
+        buildFingerprint: expectedBuild.buildFingerprint,
+        facebookReady: true,
+        autoRun: true,
+        localPause: 'none',
+        ...overrides,
+      }),
+    })
+  }
+
+  async function startAndBind(cmd, instanceId, tabId, documentId) {
+    await api(`/api/extension/commands/${cmd.commandUid}/ack`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        protocol: 3,
+        accountId: cmd.accountId,
+        instanceId,
+        policyRevision: cmd.policyRevision,
+        status: 'accepted',
+        selectorConfigVersion: expectedBuild.selectorConfigVersion,
+      }),
+    })
+    const started = await api(`/api/extension/commands/${cmd.commandUid}/start`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        protocol: 3,
+        accountId: cmd.accountId,
+        instanceId,
+        policyRevision: cmd.policyRevision,
+        reservationToken: cmd.reservationToken,
+        tabId,
+        document: '/marketplace/create/vehicle',
+        extensionVersion: '0.14.0',
+        selectorConfigVersion: expectedBuild.selectorConfigVersion,
+        executionEngineVersion: expectedBuild.executionEngineVersion,
+        evidenceContractVersion: expectedBuild.evidenceContractVersion,
+        buildFingerprint: expectedBuild.buildFingerprint,
+      }),
+    })
+    await api(`/api/extension/jobs/${cmd.jobId}/bind-document`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId,
+        document: '/marketplace/create/vehicle',
+        documentId,
+        commandUid: cmd.commandUid,
+        instanceId,
+        policyRevision: cmd.policyRevision,
+      }),
+    })
+    return started
+  }
+
+  // 3.1 Authorized Marketplace-only publish command E2E (poll -> ack -> start -> bind -> publish-check -> publish-started -> fill-result)
+  {
+    const v1 = await createVehicleWithPhoto('Corolla XEi')
+    const job1 = enqueue(v1, danielAcc.id, 1)
+    const polled = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    assert.equal(polled.decision, 'dispatched')
+    assert.ok(polled.command)
+    assert.equal(polled.command.jobId, job1)
+    assert.equal(polled.command.autoPublish, true)
+    assert.equal(polled.command.validationOnly, undefined)
+
+    const started = await startAndBind(polled.command, 'inst_daniel_pub_01', 501, 'doc_pub_e2e_01')
+    assert.equal(started.automation.autoPublish, true)
+    assert.equal(started.automation.fillGroups, false)
+
+    // Heartbeat at filling_location before jumping to publish
+    await api(`/api/extension/jobs/${job1}/heartbeat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 501,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_e2e_01',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+        stage: 'filling_location',
+      }),
+    })
+
+    // publish-check -> 200 + publish_authorization_granted event
+    const checkRes = await api(`/api/extension/jobs/${job1}/publish-check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 501,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_e2e_01',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+      }),
+    })
+    assert.equal(checkRes.ok, true)
+
+    // publish-started -> 200, updates central_execution_commands.stage='publishing' & records publish_intent_persisted
+    const startPubRes = await api(`/api/extension/jobs/${job1}/publish-started`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 501,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_e2e_01',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+        report: { filledCount: 15, totalCount: 15, imageCount: 1 },
+      }),
+    })
+    assert.equal(startPubRes.ok, true)
+
+    const cmdMid = db
+      .prepare('SELECT stage FROM central_execution_commands WHERE command_uid=?')
+      .get(polled.command.commandUid)
+    assert.equal(
+      cmdMid.stage,
+      'publishing',
+      'publish-started must advance command stage to publishing',
+    )
+
+    // Duplicate publish-started on same lease MUST be rejected with 409!
+    const dupRes = await fetch(`${srv.base}/extension/jobs/${job1}/publish-started`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 501,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_e2e_01',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+      }),
+    })
+    assert.equal(dupRes.status, 409)
+
+    // Final confirmed publication result -> persists completed, stage='published', publication_result_persisted
+    const doneRes = await api(`/api/extension/jobs/${job1}/fill-result`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 501,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_e2e_01',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+        extensionVersion: '0.14.0',
+        selectorConfigVersion: expectedBuild.selectorConfigVersion,
+        executionEngineVersion: expectedBuild.executionEngineVersion,
+        evidenceContractVersion: expectedBuild.evidenceContractVersion,
+        buildFingerprint: expectedBuild.buildFingerprint,
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 1,
+        advanced: true,
+        published: true,
+        publishAttempted: true,
+        executionStage: 'published',
+        terminalStage: 'published',
+        confirmationStatus: 'confirmed_listing_url',
+        resultUrl: 'https://www.facebook.com/marketplace/item/7766554433/',
+        publishGate: { allowed: true, conditions: { autoPublish: true }, blockedReasons: [] },
+        diagnostics: [
+          { code: 'publish_gate_evaluated', allowed: 1, elapsedMs: 1200 },
+          { code: 'publish_click_dispatched', clickDispatched: 1, elapsedMs: 1350 },
+          { code: 'publication_confirmed', confirmationKind: 1, elapsedMs: 1800 },
+        ],
+      }),
+    })
+    assert.equal(doneRes.ok, true)
+    assert.equal(doneRes.status, 'completed')
+
+    const cmdAfter = db
+      .prepare(
+        'SELECT delivery_state, stage, decision_reason FROM central_execution_commands WHERE command_uid=?',
+      )
+      .get(polled.command.commandUid)
+    assert.equal(cmdAfter.delivery_state, 'completed')
+    assert.equal(
+      cmdAfter.stage,
+      'published',
+      'Terminal stage must update from heartbeat to published',
+    )
+
+    const jobAfter = db
+      .prepare('SELECT status, lease_token, result_url FROM publication_jobs WHERE id=?')
+      .get(job1)
+    assert.equal(jobAfter.status, 'completed')
+    assert.equal(jobAfter.lease_token, null, 'No orphan lease after confirmed publish')
+    assert.match(jobAfter.result_url, /7766554433/)
+
+    const events = db
+      .prepare('SELECT event_type FROM publication_job_events WHERE publication_job_id=?')
+      .all(job1)
+      .map((r) => r.event_type)
+    for (const ev of [
+      'publish_authorization_granted',
+      'publish_intent_persisted',
+      'publication_result_persisted',
+    ]) {
+      assert.ok(events.includes(ev), `Missing server event ${ev}`)
+    }
+
+    // Diagnostics & /api/publications expose publicationPhase='published_confirmed'
+    const pubs = await api('/api/publications', { headers })
+    const p1 = pubs.jobs.find((j) => j.id === job1)
+    assert.equal(p1.publicationPhase.code, 'published_confirmed')
+    assert.equal(p1.publicationPhase.clickDispatched, true)
+
+    // Backdate completed job1 timestamps so the next isolated scenario in this test isn't blocked by operational interval
+    db.prepare(
+      `UPDATE publication_jobs SET started_at=datetime('now','-2 hours'), filled_at=datetime('now','-2 hours'), updated_at=datetime('now','-2 hours') WHERE id=?`,
+    ).run(job1)
+    db.prepare(
+      `UPDATE publication_job_events SET created_at=datetime('now','-2 hours') WHERE publication_job_id=?`,
+    ).run(job1)
+    db.prepare(
+      `UPDATE central_execution_commands SET started_at=datetime('now','-2 hours'), completed_at=datetime('now','-2 hours'), created_at=datetime('now','-2 hours') WHERE publication_job_id=?`,
+    ).run(job1)
+    db.prepare(`UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=?`).run(
+      danielAcc.id,
+    )
+  }
+
+  // 3.2 Expired lease before click -> publish-check returns 409
+  {
+    const v2 = await createVehicleWithPhoto('Civic EXL')
+    const job2 = enqueue(v2, danielAcc.id, 1)
+    const polled = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    assert.equal(polled.decision, 'dispatched')
+    const started = await startAndBind(polled.command, 'inst_daniel_pub_01', 502, 'doc_pub_exp_02')
+    db.prepare(
+      `UPDATE publication_jobs SET lease_expires_at=datetime('now','-2 minutes') WHERE id=?`,
+    ).run(job2)
+    const checkExpired = await fetch(`${srv.base}/extension/jobs/${job2}/publish-check`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 502,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_exp_02',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+      }),
+    })
+    assert.equal(checkExpired.status, 409)
+    // Clean up expired job2 so next tests start clean
+    db.prepare(
+      `UPDATE publication_jobs SET status='canceled', lease_token=NULL, lease_expires_at=NULL, started_at=datetime('now','-2 hours') WHERE id=?`,
+    ).run(job2)
+    db.prepare(
+      `UPDATE publication_job_events SET created_at=datetime('now','-2 hours') WHERE publication_job_id=?`,
+    ).run(job2)
+    completeExecutionCommand(db, orgId, job2, started.leaseToken, 'expired', 'test_cleanup')
+    db.prepare(
+      `UPDATE central_execution_commands SET started_at=datetime('now','-2 hours'), completed_at=datetime('now','-2 hours'), created_at=datetime('now','-2 hours') WHERE publication_job_id=?`,
+    ).run(job2)
+  }
+
+  // 3.3 Uncertain publish -> fenced in awaiting_confirmation, NEVER retried externally!
+  {
+    const v3 = await createVehicleWithPhoto('Tracker Premier')
+    const job3 = enqueue(v3, danielAcc.id, 1)
+    const polled = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    const started = await startAndBind(polled.command, 'inst_daniel_pub_01', 503, 'doc_pub_unc_03')
+    await api(`/api/extension/jobs/${job3}/publish-started`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 503,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_unc_03',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+      }),
+    })
+    await api(`/api/extension/jobs/${job3}/fill-result`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        leaseToken: started.leaseToken,
+        tabId: 503,
+        document: '/marketplace/create/vehicle',
+        documentId: 'doc_pub_unc_03',
+        commandUid: polled.command.commandUid,
+        instanceId: 'inst_daniel_pub_01',
+        policyRevision,
+        extensionVersion: '0.14.0',
+        selectorConfigVersion: expectedBuild.selectorConfigVersion,
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 1,
+        advanced: true,
+        published: false,
+        publishAttempted: true,
+        terminalStage: 'publication_uncertain',
+        flowIssues: ['O clique em Publicar foi enviado, mas o Facebook não confirmou o resultado.'],
+      }),
+    })
+    const nextPoll = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    assert.equal(nextPoll.command, null)
+    assert.equal(nextPoll.decision, 'blocked_unresolved_work')
+    assert.equal(nextPoll.blockingJobId, job3)
+
+    const diag = await api('/api/operations/diagnostics', { headers })
+    const cmdEntry = diag.recentCommands.find((c) => c.commandUid === polled.command.commandUid)
+    assert.equal(cmdEntry.stage, 'publication_uncertain')
+    assert.ok(
+      ['result_uncertain', 'reconciliation_required'].includes(cmdEntry.publicationPhase.code),
+    )
+    assert.equal(cmdEntry.publicationPhase.clickDispatched, true)
+
+    db.prepare(
+      `UPDATE publication_jobs SET status='canceled', started_at=datetime('now','-2 hours'), filled_at=datetime('now','-2 hours') WHERE id=?`,
+    ).run(job3)
+    db.prepare(
+      `UPDATE publication_job_events SET created_at=datetime('now','-2 hours') WHERE publication_job_id=?`,
+    ).run(job3)
+    db.prepare(
+      `UPDATE central_execution_commands SET started_at=datetime('now','-2 hours'), completed_at=datetime('now','-2 hours'), created_at=datetime('now','-2 hours') WHERE publication_job_id=?`,
+    ).run(job3)
+  }
+
+  // 3.4 Historical Job #10 reproduction: pre-publish fill_incomplete on old build -> blocked_before_publish,
+  //     and authorized reconciliation via PATCH /api/publications/:id (confirmNoPublication:true) unblocks cleanly
+  {
+    const v10 = await createVehicleWithPhoto('Onix LTZ')
+    const job10 = enqueue(v10, danielAcc.id, 1)
+    db.prepare(
+      `UPDATE publication_jobs
+       SET status='awaiting_confirmation', recovery_state='', recovery_attempts=0, retry_count=0,
+           build_fingerprint='', publish_attempt_at=NULL, result_url=NULL,
+           selector_config_version='2026.12.6',
+           fill_report=?
+       WHERE id=?`,
+    ).run(
+      JSON.stringify({
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 8,
+        advanced: true,
+        published: false,
+        publishAttempted: false,
+        groupsExpected: 20,
+        groupsConfirmed: 0,
+        missingGroups: ['Grupo A'],
+        buildFingerprint: 'a602519ac4408bcb',
+        selectorConfigVersion: '2026.12.6',
+        flowIssues: [
+          'A seleção de todos os grupos não foi confirmada.',
+          'Publicação bloqueada porque os grupos não foram confirmados.',
+        ],
+      }),
+      job10,
+    )
+    const pubs = await api('/api/publications', { headers })
+    const j10View = pubs.jobs.find((j) => j.id === job10)
+    assert.equal(j10View.publicationPhase.code, 'blocked_before_publish')
+    assert.equal(j10View.publicationPhase.clickDispatched, false)
+
+    // Authorized state-machine transition (awaiting_confirmation -> pending with confirmNoPublication)
+    // does NOT delete the job, increments retry_count legitimately, and allows a real publish command!
+    await api(`/api/publications/${job10}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status: 'pending', confirmNoPublication: true }),
+    })
+    const j10Row = db
+      .prepare('SELECT status, retry_count FROM publication_jobs WHERE id=?')
+      .get(job10)
+    assert.equal(j10Row.status, 'pending')
+    assert.equal(j10Row.retry_count, 1)
+
+    const polledAfterReconcile = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    assert.equal(polledAfterReconcile.decision, 'dispatched')
+    assert.equal(polledAfterReconcile.command.jobId, job10)
+    assert.equal(polledAfterReconcile.command.autoPublish, true)
+    assert.equal(polledAfterReconcile.command.validationOnly, undefined)
+  }
+
+  // 3.5 Pre-start expired command closes stuck 'pending' validation AND triggers progressive backoff
+  {
+    const vPai = await createVehicleWithPhoto('HB20 Sense')
+    const jobPai = enqueue(vPai, paiAcc.id, 1)
+    db.prepare(
+      `UPDATE social_accounts
+       SET automation_paused=1, automation_pause_source='selector_circuit_breaker',
+           automation_pause_reason='Campos ausentes em 2026.12.6'
+       WHERE id=?`,
+    ).run(paiAcc.id)
+    db.prepare(
+      `INSERT INTO selector_health_events (organization_id, social_account_id, publication_job_id, selector_config_version, severe, missing_fields)
+       VALUES (?, ?, ?, '2026.12.6', 1, '["Localização"]')`,
+    ).run(orgId, paiAcc.id, jobPai)
+
+    // Simulate 2 commands that expired at /ack leaving 'pending' validation rows (like #33/#35)
+    for (const cmdUidStuck of ['cmd_pai_stuck_pending_01', 'cmd_pai_stuck_pending_02']) {
+      db.prepare(
+        `INSERT INTO central_execution_commands
+         (command_uid, organization_id, social_account_id, publication_job_id,
+          authorized_instance_id, authorized_session_id, authorized_user_id,
+          policy_revision, autonomy_mode, auto_publish, command_purpose,
+          selector_config_version, trigger_source, reservation_token,
+          delivery_state, ack_state, expires_at)
+         VALUES (?, ?, ?, ?, 'inst_pai_01', 1, ?, ?, 'full', 0, 'draft_validation',
+          ?, 'orchestrator', ?, 'expired', 'acknowledged', datetime('now','-5 minutes'))`,
+      ).run(
+        cmdUidStuck,
+        orgId,
+        paiAcc.id,
+        jobPai,
+        admin.user.id,
+        policyRevision,
+        expectedBuild.selectorConfigVersion,
+        'tok_' + cmdUidStuck,
+      )
+      recordDraftValidationStartedInTx(db, {
+        organizationId: orgId,
+        accountId: paiAcc.id,
+        jobId: jobPai,
+        commandUid: cmdUidStuck,
+        previousSelectorVersion: '2026.12.6',
+        loadedSelectorVersion: expectedBuild.selectorConfigVersion,
+        extensionVersion: '0.14.0',
+        executionEngineVersion: expectedBuild.executionEngineVersion,
+        evidenceContractVersion: expectedBuild.evidenceContractVersion,
+        buildFingerprint: expectedBuild.buildFingerprint,
+        budgetKey: functionalBuildBudgetKey(expectedBuild),
+      })
+    }
+
+    // Defensive reconciliation MUST abort both stuck pending validations!
+    expireStaleExecutionCommands(db, orgId)
+    for (const cmdUidStuck of ['cmd_pai_stuck_pending_01', 'cmd_pai_stuck_pending_02']) {
+      const valAfter = db
+        .prepare(
+          'SELECT status, failure_reason FROM selector_recovery_validations WHERE command_uid=?',
+        )
+        .get(cmdUidStuck)
+      assert.equal(valAfter.status, 'aborted')
+      assert.equal(valAfter.failure_reason, 'pre_start_command_expired')
+    }
+
+    // Budget MUST count preStartAborts=2 AND activate progressive backoff (no 2-min infinite loop!)
+    const budget = validationBudgetForVersion(
+      db,
+      orgId,
+      paiAcc.id,
+      expectedBuild.selectorConfigVersion,
+      Date.now(),
+      functionalBuildBudgetKey(expectedBuild),
+    )
+    assert.equal(budget.preStartAborts, 2)
+    assert.equal(budget.backoffActive, true)
+    assert.ok(budget.nextEligibleAt)
+
+    const cand = evaluateSelectorRecoveryCandidate(
+      db,
+      orgId,
+      {
+        id: paiAcc.id,
+        paused: 1,
+        pauseSource: 'selector_circuit_breaker',
+        pauseReason: 'Campos ausentes em 2026.12.6',
+        pauseSelectorVersion: '2026.12.6',
+        mode: 'full',
+      },
+      expectedBuild.selectorConfigVersion,
+      {
+        quarantinedJobIds: new Set(),
+        publicationDuplicateRisk: () => null,
+        loadedBuild: expectedBuild,
+      },
+    )
+    assert.equal(cand.eligible, false)
+    assert.equal(cand.state, 'validation_backoff')
+    assert.equal(cand.preStartAborts, 2)
+  }
+
+  // 3.6 Critical 16 publication & tab-closure events preserved through compaction + 10 phases verified
+  {
+    const criticalCodes = [
+      'publish_gate_evaluated',
+      'publish_gate_blocked',
+      'publish_button_detected',
+      'publish_button_unavailable',
+      'publish_authorization_requested',
+      'publish_authorization_granted',
+      'publish_authorization_rejected',
+      'publish_intent_persisted',
+      'publish_click_dispatched',
+      'publication_confirmed',
+      'publication_uncertain',
+      'publication_not_clicked',
+      'publication_result_persisted',
+      'execution_tab_close_requested',
+      'execution_tab_closed',
+      'execution_tab_close_failed',
+    ]
+    const sanitized = sanitizeExecutionDiagnostics(
+      criticalCodes.map((code, i) => ({
+        code,
+        elapsedMs: i * 100,
+        stage: 'publishing',
+        reason: 'test_reason',
+        commandPurpose: 'publish',
+        commandUid: 'cmd_crit_01',
+        documentId: 'doc_crit_01',
+        buildFingerprint: expectedBuild.buildFingerprint,
+      })),
+    )
+    assert.equal(sanitized.length, criticalCodes.length)
+
+    // Even when padded with >25KB of noise diagnostics, compaction preserves critical events & publishGate!
+    const noisyDiags = [
+      ...sanitized,
+      ...Array.from({ length: 80 }, (_, idx) => ({
+        code: 'stage_checked',
+        elapsedMs: 5000 + idx * 10,
+        stageCode: 2,
+      })),
+    ]
+    const compactedStr = validationEvidenceJson(
+      {
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 8,
+        publishGate: {
+          allowed: false,
+          conditions: { autoPublish: false },
+          blockedReasons: ['validation_only'],
+        },
+        executionStage: 'groups_validating',
+        terminalStage: 'groups_validating',
+        groupOutcomes: Array.from({ length: 20 }, (_, i) => ({
+          expected: `Grupo ${i + 1} | https://facebook.com/groups/${1000 + i}`,
+          expectedGroupId: String(1000 + i),
+          observedGroupId: '',
+          observedName: `Grupo ${i + 1} `.repeat(4),
+          status: 'identity_unobservable',
+          identityMatched: false,
+          availability: 'visible_without_id',
+          permission: 'unknown',
+          failureReason: 'no_verifiable_group_id',
+        })),
+        diagnostics: noisyDiags,
+      },
+      { expectedPhotoCount: 8 },
+      { status: 'failed' },
+      16_384,
+    )
+    assert.ok(Buffer.byteLength(compactedStr, 'utf8') <= 16_384)
+    const parsed = JSON.parse(compactedStr)
+    assert.ok(parsed.publishGate)
+    assert.equal(parsed.terminalStage, 'groups_validating')
+    assert.ok(
+      Array.isArray(parsed.diagnostics) &&
+        parsed.diagnostics.some((d) => d.code === 'publish_gate_evaluated'),
+      'Critical publication events must be preserved during compaction',
+    )
+
+    // Verify all 10 operational phases in classifyOperationalPublicationPhase
+    assert.equal(classifyOperationalPublicationPhase({ jobStatus: 'filling' }).code, 'filling')
+    assert.equal(
+      classifyOperationalPublicationPhase({
+        jobStatus: 'filling',
+        commandPurpose: 'draft_validation',
+      }).code,
+      'draft_validating',
+    )
+    assert.equal(
+      classifyOperationalPublicationPhase({
+        jobStatus: 'awaiting_confirmation',
+        commandPurpose: 'draft_validation',
+        deliveryState: 'completed',
+      }).code,
+      'validation_completed',
+    )
+    assert.equal(
+      classifyOperationalPublicationPhase({
+        jobStatus: 'awaiting_confirmation',
+        decisionReason: 'fill_incomplete',
+        fillReport: { published: false, publishAttempted: false, flowIssues: ['Grupos ausentes'] },
+      }).code,
+      'blocked_before_publish',
+    )
+    assert.equal(
+      classifyOperationalPublicationPhase({
+        jobStatus: 'pending',
+        commandPurpose: 'publish',
+        deliveryState: 'acknowledged',
+      }).code,
+      'publish_authorized',
+    )
+    assert.equal(
+      classifyOperationalPublicationPhase({
+        jobStatus: 'filling',
+        commandStage: 'publishing',
+      }).code,
+      'publishing',
+    )
+    assert.equal(
+      classifyOperationalPublicationPhase({
+        jobStatus: 'filling',
+        commandStage: 'confirming_publication',
+        publishAttemptAt: '2026-12-07 02:00:00',
+      }).code,
+      'awaiting_external_confirmation',
+    )
+    assert.equal(
+      classifyOperationalPublicationPhase({
+        jobStatus: 'completed',
+        fillReport: { published: true, publishAttempted: true },
+      }).code,
+      'published_confirmed',
+    )
+    assert.equal(
+      classifyOperationalPublicationPhase({
+        jobStatus: 'awaiting_confirmation',
+        publishAttemptAt: '2026-12-07 02:00:00',
+        fillReport: { published: false, publishAttempted: true, publishPhase: 'result_unknown' },
+      }).code,
+      'result_uncertain',
+    )
+    assert.equal(
+      classifyOperationalPublicationPhase({
+        jobStatus: 'awaiting_confirmation',
+        openConflict: true,
+      }).code,
+      'reconciliation_required',
+    )
+    assert.equal(
+      extractLastObservedStage(
+        [{ code: 'stage_transition', stage: 'audience_ready' }, { code: 'groups_checked' }],
+        'filling_location',
+      ),
+      'selecting_groups',
+    )
+  }
+
+  // 3.7 Complement — Manual/admin confirmation vs automatic vs reconciled vs uncertain
+  //     Reproduces historical Job #3 / Event #70: admin marks job 'completed' with publishAttempted=false.
+  //     MUST NOT increment summary.automatic in /api/reports/performance!
+  {
+    const beforePerf = await api('/api/reports/performance?period=all', { headers })
+    const autoBefore = Number(beforePerf.summary.automatic) || 0
+    const manualBefore = Number(beforePerf.summary.manualConfirmed) || 0
+    const reconciledBefore = Number(beforePerf.summary.reconciledConfirmed) || 0
+    const uncertainBefore = Number(beforePerf.summary.externalUncertain) || 0
+
+    // (a) Admin/manual confirmation (Job #3 / Event #70 pattern: publishAttempted=false, marked completed by user)
+    const vManual = await createVehicleWithPhoto('Kwid Zen Manual')
+    const jobManual = enqueue(vManual, danielAcc.id, 1)
+    db.prepare(
+      `UPDATE publication_jobs
+       SET status='awaiting_confirmation', publish_attempt_at=NULL,
+           fill_report=?
+       WHERE id=?`,
+    ).run(
+      JSON.stringify({
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 1,
+        advanced: true,
+        published: false,
+        publishAttempted: false,
+      }),
+      jobManual,
+    )
+    await api(`/api/publications/${jobManual}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status: 'completed' }),
+    })
+
+    const manualEvt = db
+      .prepare(
+        `SELECT event_type, created_by, details FROM publication_job_events
+         WHERE publication_job_id=? AND event_type='confirmed_published' ORDER BY id DESC LIMIT 1`,
+      )
+      .get(jobManual)
+    assert.ok(manualEvt)
+    assert.equal(manualEvt.created_by, admin.user.id)
+    const manualEvtDetails = JSON.parse(manualEvt.details)
+    assert.equal(manualEvtDetails.confirmationSource, 'manual_admin')
+    assert.equal(manualEvtDetails.automaticPublication, false)
+
+    // (b) Late reconciliation confirmation (published:true + lateConfirmation:true)
+    const vRec = await createVehicleWithPhoto('Argo Drive Reconciled')
+    const jobRec = enqueue(vRec, danielAcc.id, 1)
+    db.prepare(
+      `UPDATE publication_jobs
+       SET status='completed', fill_report=?
+       WHERE id=?`,
+    ).run(
+      JSON.stringify({
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 1,
+        published: true,
+        publishAttempted: true,
+        lateConfirmation: true,
+      }),
+      jobRec,
+    )
+
+    // (c) External uncertain result (publishAttempted=true, published=false, awaiting_confirmation)
+    const vUnc = await createVehicleWithPhoto('Cronos Incerto')
+    const jobUnc = enqueue(vUnc, danielAcc.id, 1)
+    db.prepare(
+      `UPDATE publication_jobs
+       SET status='awaiting_confirmation', publish_attempt_at=CURRENT_TIMESTAMP,
+           fill_report=?
+       WHERE id=?`,
+    ).run(
+      JSON.stringify({
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 1,
+        published: false,
+        publishAttempted: true,
+        publishPhase: 'result_unknown',
+      }),
+      jobUnc,
+    )
+
+    const afterPerf = await api('/api/reports/performance?period=all', { headers })
+    assert.equal(
+      Number(afterPerf.summary.automatic),
+      autoBefore,
+      'Manual admin confirmation, late reconciliation and uncertain result MUST NOT increment summary.automatic',
+    )
+    assert.equal(Number(afterPerf.summary.manualConfirmed), manualBefore + 1)
+    assert.equal(Number(afterPerf.summary.reconciledConfirmed), reconciledBefore + 1)
+    assert.equal(Number(afterPerf.summary.externalUncertain), uncertainBefore + 1)
+
+    const pubs = await api('/api/publications', { headers })
+    const manualPub = pubs.jobs.find((j) => j.id === jobManual)
+    assert.equal(manualPub.publicationOrigin, 'manual_confirmed')
+    assert.equal(manualPub.publicationPhase.clickDispatched, false)
+    assert.match(manualPub.publicationPhase.reason, /administrativa\/manual/i)
+
+    const recPub = pubs.jobs.find((j) => j.id === jobRec)
+    assert.equal(recPub.publicationOrigin, 'reconciled_confirmed')
+    assert.equal(recPub.publicationPhase.clickDispatched, true)
+
+    const uncPub = pubs.jobs.find((j) => j.id === jobUnc)
+    assert.equal(uncPub.publicationOrigin, 'external_uncertain')
+
+    assert.equal(
+      classifyPublicationOutcomeOrigin({
+        jobStatus: 'completed',
+        fillReport: { published: true, publishAttempted: true },
+        eventTypes: ['auto_published'],
+      }),
+      'automatic_confirmed',
+    )
+    assert.equal(
+      classifyPublicationOutcomeOrigin({
+        jobStatus: 'completed',
+        fillReport: { published: false, publishAttempted: false },
+        eventTypes: ['confirmed_published'],
+      }),
+      'manual_confirmed',
+    )
+
+    // Verify telegram-monitor source distinguishes the 3 event titles explicitly
+    const telegramSource = readFileSync(
+      join(process.cwd(), 'server/services/telegram-monitor.ts'),
+      'utf8',
+    )
+    assert.match(telegramSource, /auto_published:.*Publicação automática confirmada/)
+    assert.match(telegramSource, /late_publish_confirmed:.*Confirmação após reconciliação/)
+    assert.match(telegramSource, /confirmed_published:.*Confirmação administrativa\/manual/)
+  }
+
+  console.log(
+    '✓ Part 3 (Full Server + Orchestrator E2E, Job #10, Pre-start pending cleanup/backoff, Terminal stage, Compaction, 10 Phases & Manual vs Automatic Classification): all assertions passed.',
+  )
+  console.log('ALL FINAL PUBLICATION CYCLE TESTS PASSED!')
+} finally {
+  if (db) db.close()
+  await srv.close()
+}
