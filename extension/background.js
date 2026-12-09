@@ -176,15 +176,62 @@ async function authorizedFetch(url, options = {}, retryOptions = { attempts: 1 }
   return response
 }
 
-async function safeRemoveTab(tabId) {
-  if (!Number.isInteger(tabId) || tabId < 1 || typeof chrome.tabs?.remove !== 'function') return
+async function recordTabClosureEvent(code, context = {}) {
+  try {
+    const { tabClosureHistory } = await chrome.storage.local.get('tabClosureHistory')
+    const history = Array.isArray(tabClosureHistory) ? tabClosureHistory : []
+    const entry = {
+      code,
+      at: Date.now(),
+      ...(Number.isInteger(context.tabId) ? { tabId: context.tabId } : {}),
+      ...(Number.isSafeInteger(context.jobId) && context.jobId > 0 ? { jobId: context.jobId } : {}),
+      ...(Number.isSafeInteger(context.accountId) && context.accountId > 0
+        ? { accountId: context.accountId }
+        : {}),
+      ...(typeof context.commandUid === 'string' && context.commandUid
+        ? { commandUid: context.commandUid.slice(0, 120) }
+        : {}),
+      ...(typeof context.commandPurpose === 'string' && context.commandPurpose
+        ? { commandPurpose: context.commandPurpose.slice(0, 32) }
+        : {}),
+      ...(typeof context.stage === 'string' && context.stage
+        ? { stage: context.stage.slice(0, 40) }
+        : {}),
+      ...(typeof context.reason === 'string' && context.reason
+        ? { reason: context.reason.slice(0, 80) }
+        : {}),
+      ...(typeof context.error === 'string' && context.error
+        ? { error: context.error.slice(0, 120) }
+        : {}),
+    }
+    history.push(entry)
+    await chrome.storage.local.set({ tabClosureHistory: history.slice(-20) })
+  } catch {
+    /* telemetry best-effort */
+  }
+}
+
+async function safeRemoveTab(tabId, context = {}) {
+  if (!Number.isInteger(tabId) || tabId < 1 || typeof chrome.tabs?.remove !== 'function') {
+    return { requested: false, closed: false, tabId, error: 'invalid_tab_or_api' }
+  }
   if (programmaticallyClosedTabIds.size > 100) programmaticallyClosedTabIds.clear()
   programmaticallyClosedTabIds.add(tabId)
   knownMarketplaceTabIds.delete(tabId)
+  await recordTabClosureEvent('execution_tab_close_requested', { ...context, tabId })
   try {
     await chrome.tabs.remove(tabId)
-  } catch {
+    await recordTabClosureEvent('execution_tab_closed', { ...context, tabId })
+    return { requested: true, closed: true, tabId }
+  } catch (error) {
     programmaticallyClosedTabIds.delete(tabId)
+    const errorMsg = String(error?.message || error || 'tab_remove_failed').slice(0, 120)
+    await recordTabClosureEvent('execution_tab_close_failed', {
+      ...context,
+      tabId,
+      error: errorMsg,
+    })
+    return { requested: true, closed: false, tabId, error: errorMsg }
   }
 }
 
@@ -2360,7 +2407,11 @@ async function consumeQueue() {
         current.centralManagedSeen ||
         hasQuarantinedResult(current.pendingResults, job.jobId)
       ) {
-        await chrome.tabs.remove(tab.id).catch(() => {})
+        await safeRemoveTab(tab.id, {
+          jobId: job.jobId,
+          accountId: state.activeAccountId,
+          reason: 'legacy_prepare_state_changed',
+        })
         return
       }
       const prepareResponse = await authorizedFetch(`${API}/extension/jobs/${job.jobId}/prepare`, {
@@ -2463,9 +2514,10 @@ async function validatePendingTab() {
   if (
     !tab ||
     tab.discarded ||
-    !/^https:\/\/(?:www\.)?facebook\.com\/marketplace\/(?:create\/vehicle|item\/|you\/selling|you\/dashboard)/.test(
-      String(tab.url || ''),
-    )
+    (!(hasPublishInFlight && tab.status === 'loading') &&
+      !/^https:\/\/(?:www\.)?facebook\.com\/marketplace\/(?:create\/vehicle|item\/|you\/selling|you\/dashboard)/.test(
+        String(tab.url || ''),
+      ))
   ) {
     await clearPendingExecution(job)
     return
@@ -2502,14 +2554,55 @@ chrome.tabs.onRemoved.addListener((tabId) => {
         pendingPublish,
         pendingResults,
       }) => {
+        const pendingPublishesMap = pendingPublishes({ pendingPublishes: stored, pendingPublish })
+        const matchingPublish = Object.values(pendingPublishesMap).find(
+          (entry) => entry.tabId === tabId,
+        )
         const wasTrackedMarketplace =
           pendingJob?.tabId === tabId ||
           pendingCommandStart?.tabId === tabId ||
           activeCommandInit?.tabId === tabId ||
-          Object.values(pendingPublishes({ pendingPublishes: stored, pendingPublish })).some(
-            (entry) => entry.tabId === tabId,
-          ) ||
+          Boolean(matchingPublish) ||
           knownMarketplaceTabIds.delete(tabId)
+        if (
+          !wasProgrammaticClose &&
+          (matchingPublish ||
+            (pendingJob?.tabId === tabId && pendingJob.commandPurpose !== 'draft_validation'))
+        ) {
+          const targetJobId = matchingPublish?.jobId || pendingJob?.jobId || 0
+          const targetCommandUid =
+            matchingPublish?.commandUid ||
+            pendingJob?.commandUid ||
+            pendingJob?.centralReservation?.commandUid ||
+            ''
+          const resultReceived = Object.values(pendingResults || {}).some(
+            (entry) => entry?.jobId === targetJobId,
+          )
+          await chrome.storage.local.set({
+            lastPublishTabClosure: {
+              jobId: targetJobId,
+              commandUid: targetCommandUid,
+              publishInFlight: Boolean(matchingPublish),
+              publishPhase: matchingPublish?.phase || '',
+              stage: pendingJob?.executionStage || '',
+              resultReceived,
+              reason: matchingPublish
+                ? 'premature_tab_closed_during_publish'
+                : 'tab_closed_during_execution',
+              closedAt: Date.now(),
+            },
+          })
+          await recordTabClosureEvent('premature_tab_closed_during_publish', {
+            tabId,
+            jobId: targetJobId,
+            commandUid: targetCommandUid,
+            commandPurpose: pendingJob?.commandPurpose || 'publish',
+            stage: pendingJob?.executionStage || '',
+            reason: matchingPublish
+              ? 'premature_tab_closed_during_publish'
+              : 'tab_closed_during_execution',
+          })
+        }
         if (pendingJob?.tabId === tabId) {
           if (pendingJob.commandPurpose === 'draft_validation') {
             const resultReceived = Object.values(pendingResults || {}).some(
@@ -2615,7 +2708,9 @@ ensureHeartbeatAlarm()
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (
     !changeInfo.url ||
-    !/^https:\/\/(?:www\.)?facebook\.com\/marketplace\/item\//.test(changeInfo.url)
+    !/^https:\/\/(?:www\.)?facebook\.com\/marketplace\/(?:item\/[A-Za-z0-9_-]+|you\/(?:selling|dashboard)(?:\/|$|\?))/.test(
+      changeInfo.url,
+    )
   )
     return
   chrome.storage.local.get(['pendingPublishes', 'pendingPublish', 'token'], (data) => {
@@ -2628,6 +2723,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 function reconcilePublishedTab(resultUrl, pending, token) {
   if (!pending) return
   const buildFields = runtimeBuildPayload()
+  const isItemUrl = /^https:\/\/(?:www\.)?facebook\.com\/marketplace\/item\/[A-Za-z0-9_-]+/.test(
+    String(resultUrl || ''),
+  )
   const payload = {
     ...buildFields,
     ...pending.report,
@@ -2642,6 +2740,11 @@ function reconcilePublishedTab(resultUrl, pending, token) {
       : {}),
     published: true,
     publishAttempted: true,
+    executionStage: 'published',
+    terminalStage: 'published',
+    confirmationStatus: isItemUrl
+      ? 'confirmed_listing_url_navigation'
+      : 'confirmed_selling_dashboard_navigation',
     resultUrl,
     extensionVersion: chrome.runtime.getManifest().version,
   }
@@ -2742,20 +2845,36 @@ async function acknowledgeResult(entry) {
       await clearPendingExecution(pendingJob)
     }
     if (closeValidationTab && typeof chrome.tabs?.remove === 'function') {
+      const requestedAt = Date.now()
+      const commandUid = pendingJob.commandUid || pendingJob.centralReservation?.commandUid || ''
+      const closeReason = entry.payload.draftValidation.tabCloseReason
+      const stage = entry.payload.draftValidation.audienceStage?.state || ''
+      const closeResult = await safeRemoveTab(pendingJob.tabId, {
+        jobId: entry.jobId,
+        accountId: pendingJob.accountId,
+        commandUid,
+        commandPurpose: 'draft_validation',
+        stage,
+        reason: closeReason,
+      })
       await chrome.storage.local.set({
         lastValidationTabClosure: {
           jobId: entry.jobId,
-          commandUid: pendingJob.commandUid || pendingJob.centralReservation?.commandUid || '',
-          reason: entry.payload.draftValidation.tabCloseReason,
-          stage: entry.payload.draftValidation.audienceStage?.state || '',
+          commandUid,
+          reason: closeReason,
+          stage,
           resultReceived: true,
-          closedAt: Date.now(),
+          requested: closeResult.requested,
+          closed: closeResult.closed,
+          ...(closeResult.error ? { closeError: closeResult.error } : {}),
+          requestedAt,
+          closedAt: closeResult.closed ? Date.now() : null,
         },
       })
-      void safeRemoveTab(pendingJob.tabId)
     }
   }
-  if (entry.payload.published) removePendingPublish(entry.jobId, undefined, entry.leaseToken)
+  if (entry.payload.published || entry.payload.publishNotClicked === true)
+    removePendingPublish(entry.jobId, undefined, entry.leaseToken)
   if (!recoveryInFlight) void consumeQueue()
 }
 async function deliverResult(entry, token) {
@@ -2809,6 +2928,11 @@ async function queueFillResult(jobId, token, payload) {
     entries[key] = next
     return next
   })
+  if (!token) {
+    // Preserve durably in pendingResults outbox when session/network is transiently unavailable
+    // so recoverConsumer() / alarm flushes it once auth returns without losing publish evidence.
+    return { queuedOffline: true, entry }
+  }
   return deliverResult(entry, token)
 }
 // Only archive a server-verified terminal decision for this exact rejected request.
@@ -3146,14 +3270,30 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message.type === 'AUTOFLOW_PUBLISH_CHECK') {
     chrome.storage.local.get(
-      ['pendingJob', 'token', 'instanceId'],
-      ({ pendingJob, token, instanceId }) => {
-        if (!senderMatchesExecution(_sender, pendingJob)) {
+      ['pendingJob', 'token', 'instanceId', 'pendingPublishes', 'pendingPublish'],
+      ({ pendingJob, token, instanceId, pendingPublishes: storedPublishes, pendingPublish }) => {
+        if (
+          !senderMatchesExecution(_sender, pendingJob) ||
+          (message.document && message.document !== pendingJob?.document) ||
+          (message.documentId && message.documentId !== pendingJob?.documentId)
+        ) {
           sendResponse({ ok: false, error: 'A mensagem veio de outra aba ou documento.' })
           return
         }
         if (!token || pendingJob?.jobId !== message.jobId || !pendingJob?.leaseToken) {
           sendResponse({ ok: false, error: 'A execução não está mais ativa.' })
+          return
+        }
+        const existingPublish = pendingPublishes({
+          pendingPublishes: storedPublishes,
+          pendingPublish,
+        })[message.jobId]
+        if (existingPublish && existingPublish.phase === 'click_dispatched') {
+          sendResponse({
+            ok: false,
+            error: 'Uma tentativa de publicação já foi disparada para este trabalho.',
+            duplicatePrevented: true,
+          })
           return
         }
         if (
@@ -3196,6 +3336,30 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     )
     return true
   }
+  if (message.type === 'AUTOFLOW_PUBLISH_CLICK_DISPATCHED') {
+    chrome.storage.local.get(
+      ['pendingJob', 'pendingPublishes', 'pendingPublish'],
+      ({ pendingJob, pendingPublishes: storedPublishes, pendingPublish }) => {
+        if (!senderMatchesExecution(_sender, pendingJob) || pendingJob?.jobId !== message.jobId) {
+          sendResponse({ ok: false })
+          return
+        }
+        const entries = pendingPublishes({ pendingPublishes: storedPublishes, pendingPublish })
+        const current = entries[message.jobId]
+        if (current) {
+          entries[message.jobId] = {
+            ...current,
+            phase: 'click_dispatched',
+            clickDispatchedAt: Date.now(),
+          }
+          chrome.storage.local.set({ pendingPublishes: entries }, () => sendResponse({ ok: true }))
+        } else {
+          sendResponse({ ok: false })
+        }
+      },
+    )
+    return true
+  }
   if (message.type === 'AUTOFLOW_PUBLISH_STARTED') {
     const tabId = _sender.tab?.id
     if (!tabId) {
@@ -3226,6 +3390,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return
         }
         const leaseToken = pendingJob?.jobId === message.jobId ? pendingJob.leaseToken : ''
+        if (!token || !leaseToken) {
+          sendResponse({ ok: false, error: 'A execução não está mais ativa.' })
+          return
+        }
         const commandUid = pendingJob.commandUid || pendingJob.centralReservation?.commandUid
         const resolvedInstanceId = pendingJob.instanceId || instanceId
         const policyRevision = Number.isSafeInteger(pendingJob.policyRevision)
@@ -3233,20 +3401,30 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           : pendingJob.centralReservation?.revision
         chrome.storage.local.get(['pendingPublishes', 'pendingPublish'], (stored) => {
           const entries = pendingPublishes(stored)
+          if (entries[message.jobId]) {
+            sendResponse({
+              ok: false,
+              error: 'Uma tentativa de publicação já está registrada para este trabalho.',
+              duplicatePrevented: true,
+            })
+            return
+          }
           entries[message.jobId] = {
             tabId,
             jobId: message.jobId,
             leaseToken,
             document: pendingJob.document,
             documentId: pendingJob.documentId,
+            ...(commandUid ? { commandUid } : {}),
+            ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
+            ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),
+            commandPurpose: pendingJob.commandPurpose || 'publish',
+            phase: 'intent_persisted',
+            intentPersistedAt: Date.now(),
             report: message.report,
           }
           chrome.storage.local.set({ pendingPublishes: entries }, () =>
             chrome.storage.local.remove('pendingPublish', () => {
-              if (!token || !leaseToken) {
-                sendResponse({ ok: false, error: 'A execução não está mais ativa.' })
-                return
-              }
               authorizedFetch(`${API}/extension/jobs/${message.jobId}/publish-started`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
@@ -3262,18 +3440,49 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
                 }),
               })
                 .then(async (response) => {
-                  const result = await response.json()
+                  const result = await response.json().catch(() => ({}))
                   if (!response.ok) {
-                    removePendingPublish(message.jobId)
-                    sendResponse({
-                      ok: false,
-                      error: result.error || 'A publicação não foi autorizada.',
-                    })
+                    removePendingPublish(
+                      message.jobId,
+                      () =>
+                        sendResponse({
+                          ok: false,
+                          error: result.error || 'A publicação não foi autorizada.',
+                        }),
+                      leaseToken,
+                    )
                     return
                   }
                   sendResponse({ ok: true })
                 })
-                .catch(() => sendResponse({ ok: false }))
+                .catch((error) => {
+                  // Network error: server may or may not have persisted publish_attempt_at.
+                  // Mark entry as intent_uncertain so duplicate publish is prevented until reconciled.
+                  chrome.storage.local.get(['pendingPublishes', 'pendingPublish'], (latest) => {
+                    const latestEntries = pendingPublishes(latest)
+                    if (latestEntries[message.jobId]) {
+                      latestEntries[message.jobId] = {
+                        ...latestEntries[message.jobId],
+                        phase: 'intent_uncertain',
+                      }
+                      chrome.storage.local.set({ pendingPublishes: latestEntries }, () =>
+                        sendResponse({
+                          ok: false,
+                          error:
+                            error?.message ||
+                            'Falha de comunicação ao registrar intenção de publicação.',
+                        }),
+                      )
+                    } else {
+                      sendResponse({
+                        ok: false,
+                        error:
+                          error?.message ||
+                          'Falha de comunicação ao registrar intenção de publicação.',
+                      })
+                    }
+                  })
+                })
             }),
           )
         })
@@ -3375,14 +3584,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   chrome.storage.local.get(
     ['token', 'refreshToken', 'pendingJob', 'instanceId'],
     async ({ token, refreshToken, pendingJob, instanceId }) => {
-      let activeToken = token
-      if (!activeToken && refreshToken) {
-        activeToken = await refreshSession()
-      }
-      if (!activeToken) {
-        sendResponse({ ok: false, error: 'Sessão da extensão expirada.' })
-        return
-      }
       if (!pendingJob || pendingJob.jobId !== message.jobId || !pendingJob.leaseToken) {
         sendResponse({
           ok: false,
@@ -3405,6 +3606,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ ok: false, error: 'O resultado veio de outra aba ou documento.' })
         return
       }
+      let activeToken = token
+      if (!activeToken && refreshToken) {
+        activeToken = await refreshSession()
+      }
       const report =
         message.type === 'AUTOFLOW_FILL_ERROR'
           ? {
@@ -3419,12 +3624,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         ? pendingJob.policyRevision
         : pendingJob.centralReservation?.revision
       const runtime = loadedRuntimeVersions()
+      const resolvedExecutionStage = String(
+        message.executionStage || report?.executionStage || pendingJob.executionStage || '',
+      ).slice(0, 40)
+      const resolvedTerminalStage = String(
+        message.terminalStage || report?.terminalStage || resolvedExecutionStage || '',
+      ).slice(0, 40)
       const payload = {
         ...report,
         leaseToken: pendingJob.leaseToken,
         tabId: pendingJob.tabId,
         document: pendingJob.document,
         documentId: pendingJob.documentId,
+        ...(resolvedExecutionStage ? { executionStage: resolvedExecutionStage } : {}),
+        ...(resolvedTerminalStage ? { terminalStage: resolvedTerminalStage } : {}),
         ...(commandUid ? { commandUid } : {}),
         ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
         ...(Number.isSafeInteger(policyRevision) ? { policyRevision } : {}),
@@ -3455,7 +3668,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         extensionVersion: chrome.runtime.getManifest().version,
       }
       queueFillResult(message.jobId, activeToken, payload)
-        .then((data) => sendResponse({ ok: true, data }))
+        .then((data) => {
+          if (!activeToken && data?.queuedOffline) {
+            sendResponse({
+              ok: false,
+              queuedOffline: true,
+              error:
+                'Sessão da extensão expirada; resultado preservado na fila local para reenvio.',
+            })
+            return
+          }
+          sendResponse({ ok: true, data })
+        })
         .catch((error) => sendResponse({ ok: false, error: error.message }))
     },
   )

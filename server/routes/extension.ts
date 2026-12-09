@@ -62,6 +62,7 @@ import {
   sanitizeFieldTimings,
 } from '../services/fill-quality.ts'
 import {
+  extractLastObservedStage,
   publicationMayExist,
   readPublicationReport,
   publicationReviewKind,
@@ -1150,14 +1151,19 @@ export async function handleExtensionRoute(
   const publishCheck = url.pathname.match(/^\/api\/extension\/jobs\/(\d+)\/publish-check$/)
   if (req.method === 'POST' && publishCheck) {
     const b = (await jsonBody(req)) as Record<string, unknown>
+    const checkJobId = Number(publishCheck[1])
+    setRequestCorrelation({
+      jobId: checkJobId,
+      ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+    })
     const job = db
       .prepare(
-        `SELECT id,social_account_id accountId,execution_tab_id executionTabId,execution_document executionDocument,execution_document_id executionDocumentId FROM publication_jobs
+        `SELECT id,social_account_id accountId,execution_tab_id executionTabId,execution_document executionDocument,execution_document_id executionDocumentId,publish_attempt_at publishAttemptAt FROM publication_jobs
         WHERE id=? AND organization_id=? AND status='filling' AND paused=0 AND extension_visible=1
         AND lease_token=? AND execution_tab_id=? AND execution_document=? AND execution_document_id=? AND datetime(lease_expires_at)>CURRENT_TIMESTAMP`,
       )
       .get(
-        Number(publishCheck[1]),
+        checkJobId,
         auth.organizationId,
         String(b.leaseToken || ''),
         Number(b.tabId),
@@ -1170,12 +1176,16 @@ export async function handleExtensionRoute(
           executionTabId: number
           executionDocument: string
           executionDocumentId: string
+          publishAttemptAt?: string | null
         }
       | undefined
-    if (!job || !allowedExtensionAccount(job.accountId, auth))
+    if (!job || !allowedExtensionAccount(job.accountId, auth)) {
       return send(res, 409, {
         error: 'Esta execução não está mais autorizada a publicar nesta aba.',
+        reason: 'lease_or_identity_mismatch',
       })
+    }
+    setRequestCorrelation({ accountId: job.accountId })
     const publishGuard = centralPublishGuard(db, auth.organizationId, job.id, {
       leaseToken: String(b.leaseToken || ''),
       tabId: Number(b.tabId),
@@ -1186,26 +1196,58 @@ export async function handleExtensionRoute(
       ...(typeof b.policyRevision === 'number' ? { policyRevision: b.policyRevision } : {}),
       sessionId: auth.sessionId,
     })
-    if (!publishGuard.allowed)
+    if (!publishGuard.allowed) {
+      recordJobEvent(auth.organizationId, job.id, 'publish_authorization_rejected', null, {
+        accountId: job.accountId,
+        reason: publishGuard.reason || 'central_policy_blocked',
+        ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+        documentId: String(b.documentId || ''),
+      })
       return send(res, 409, {
         error: 'Publicação automática bloqueada pela política central de autonomia.',
         centralBlock: publishGuard.reason,
       })
-    if (openResultConflict(db, auth.organizationId, job.id))
+    }
+    if (openResultConflict(db, auth.organizationId, job.id)) {
+      recordJobEvent(auth.organizationId, job.id, 'publish_authorization_rejected', null, {
+        accountId: job.accountId,
+        reason: 'open_result_conflict',
+        ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+        documentId: String(b.documentId || ''),
+      })
       return send(res, 409, { error: 'Resultado em conflito; revisão obrigatória.' })
-    if (jobsIncludeSoldVehicle([job.id], auth.organizationId))
+    }
+    if (jobsIncludeSoldVehicle([job.id], auth.organizationId)) {
+      recordJobEvent(auth.organizationId, job.id, 'publish_authorization_rejected', null, {
+        accountId: job.accountId,
+        reason: 'vehicle_sold',
+        ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+        documentId: String(b.documentId || ''),
+      })
       return send(res, 409, { error: 'O veículo foi vendido. A publicação foi interrompida.' })
+    }
+    recordJobEvent(auth.organizationId, job.id, 'publish_authorization_granted', null, {
+      accountId: job.accountId,
+      ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+      documentId: String(b.documentId || ''),
+      reservationState: 'valid',
+    })
     return send(res, 200, { ok: true })
   }
   const publishStarted = url.pathname.match(/^\/api\/extension\/jobs\/(\d+)\/publish-started$/)
   if (req.method === 'POST' && publishStarted) {
     const b = (await jsonBody(req)) as Record<string, unknown>
+    const startedJobId = Number(publishStarted[1])
+    setRequestCorrelation({
+      jobId: startedJobId,
+      ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+    })
     const job = db
       .prepare(
-        `SELECT j.id,j.social_account_id accountId,j.lease_token leaseToken,j.lease_expires_at leaseExpiresAt,j.execution_tab_id executionTabId,j.execution_document executionDocument,j.execution_document_id executionDocumentId,j.fill_report fillReport
+        `SELECT j.id,j.social_account_id accountId,j.lease_token leaseToken,j.lease_expires_at leaseExpiresAt,j.execution_tab_id executionTabId,j.execution_document executionDocument,j.execution_document_id executionDocumentId,j.fill_report fillReport,j.publish_attempt_at publishAttemptAt
         FROM publication_jobs j WHERE j.id=? AND j.organization_id=? AND j.status='filling'`,
       )
-      .get(Number(publishStarted[1]), auth.organizationId) as
+      .get(startedJobId, auth.organizationId) as
       | {
           id: number
           accountId: number
@@ -1215,6 +1257,7 @@ export async function handleExtensionRoute(
           executionDocument?: string
           executionDocumentId?: string
           fillReport?: string
+          publishAttemptAt?: string | null
         }
       | undefined
     if (
@@ -1228,6 +1271,19 @@ export async function handleExtensionRoute(
       Date.parse(job.leaseExpiresAt.replace(' ', 'T') + 'Z') <= Date.now()
     )
       return send(res, 409, { error: 'A execução perdeu o bloqueio exclusivo.' })
+    setRequestCorrelation({ accountId: job.accountId })
+    if (job.publishAttemptAt) {
+      recordJobEvent(auth.organizationId, job.id, 'publish_authorization_rejected', null, {
+        accountId: job.accountId,
+        reason: 'duplicate_publish_attempt',
+        ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+        documentId: String(b.documentId || ''),
+      })
+      return send(res, 409, {
+        error: 'Uma tentativa de publicação já foi registrada para esta execução.',
+        reason: 'duplicate_publish_attempt',
+      })
+    }
     if (openResultConflict(db, auth.organizationId, job.id))
       return send(res, 409, { error: 'Resultado em conflito; revisão obrigatória.' })
     if (jobsIncludeSoldVehicle([job.id], auth.organizationId))
@@ -1264,6 +1320,12 @@ export async function handleExtensionRoute(
       })
       if (!publishGuard.allowed) {
         db.exec('ROLLBACK')
+        recordJobEvent(auth.organizationId, job.id, 'publish_authorization_rejected', null, {
+          accountId: job.accountId,
+          reason: publishGuard.reason || 'central_policy_blocked',
+          ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+          documentId: String(b.documentId || ''),
+        })
         return send(res, 409, {
           error: 'Publicação automática bloqueada pela política central de autonomia.',
           centralBlock: publishGuard.reason,
@@ -1275,7 +1337,7 @@ export async function handleExtensionRoute(
       }
       const updated = db
         .prepare(
-          "UPDATE publication_jobs SET fill_report=?,publish_attempt_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=? AND status='filling' AND lease_token=? AND execution_tab_id=? AND execution_document=? AND execution_document_id=? AND paused=0 AND extension_visible=1 AND datetime(lease_expires_at)>CURRENT_TIMESTAMP",
+          "UPDATE publication_jobs SET fill_report=?,publish_attempt_at=CURRENT_TIMESTAMP,execution_stage='publishing',execution_stage_updated_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=? AND status='filling' AND publish_attempt_at IS NULL AND lease_token=? AND execution_tab_id=? AND execution_document=? AND execution_document_id=? AND paused=0 AND extension_visible=1 AND datetime(lease_expires_at)>CURRENT_TIMESTAMP",
         )
         .run(
           JSON.stringify(nextReport),
@@ -1288,11 +1350,33 @@ export async function handleExtensionRoute(
         )
       if (updated.changes !== 1) {
         db.exec('ROLLBACK')
-        return send(res, 409, { error: 'A execução perdeu o bloqueio exclusivo.' })
+        return send(res, 409, {
+          error: 'A execução perdeu o bloqueio exclusivo ou já registrou tentativa de publicação.',
+          reason: 'duplicate_or_lost_lease',
+        })
+      }
+      try {
+        db.prepare(
+          `UPDATE central_execution_commands
+           SET stage='publishing',stage_updated_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+           WHERE organization_id=? AND publication_job_id=? AND reservation_token=?
+             AND delivery_state='started'`,
+        ).run(auth.organizationId, job.id, String(b.leaseToken || ''))
+      } catch {
+        /* central_execution_commands may not exist in legacy fixtures */
       }
       recordJobEvent(auth.organizationId, job.id, 'publish_attempted', null, {
         publishAttempted: true,
+        accountId: job.accountId,
+        stage: 'publishing',
         leaseToken: String(b.leaseToken || ''),
+        ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+        documentId: String(b.documentId || ''),
+      })
+      recordJobEvent(auth.organizationId, job.id, 'publish_intent_persisted', null, {
+        accountId: job.accountId,
+        stage: 'publishing',
+        reservationState: 'valid',
         ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
         documentId: String(b.documentId || ''),
       })
@@ -3006,6 +3090,45 @@ export async function handleExtensionRoute(
       flowIssues: incomingFlowIssues.map((value) => String(value).slice(0, 240)).slice(0, 10),
       published: Boolean(reportInput.published),
       publishAttempted: Boolean(reportInput.publishAttempted) || publicationMayExist(job),
+      ...(reportInput.publishNotClicked === true ? { publishNotClicked: true } : {}),
+      ...(typeof reportInput.confirmationStatus === 'string' && reportInput.confirmationStatus
+        ? { confirmationStatus: String(reportInput.confirmationStatus).slice(0, 40) }
+        : {}),
+      ...(reportInput.publishGate &&
+      typeof reportInput.publishGate === 'object' &&
+      !Array.isArray(reportInput.publishGate)
+        ? {
+            publishGate: {
+              allowed: (reportInput.publishGate as Record<string, unknown>).allowed === true,
+              conditions:
+                (reportInput.publishGate as Record<string, unknown>).conditions &&
+                typeof (reportInput.publishGate as Record<string, unknown>).conditions === 'object'
+                  ? (reportInput.publishGate as Record<string, unknown>).conditions
+                  : {},
+              blockedReasons: Array.isArray(
+                (reportInput.publishGate as Record<string, unknown>).blockedReasons,
+              )
+                ? ((reportInput.publishGate as Record<string, unknown>).blockedReasons as unknown[])
+                    .map((item) => String(item).slice(0, 64))
+                    .slice(0, 20)
+                : [],
+            },
+          }
+        : {}),
+      executionStage:
+        typeof reportInput.executionStage === 'string' &&
+        /^[a-z0-9_-]{1,40}$/.test(reportInput.executionStage.trim())
+          ? reportInput.executionStage.trim()
+          : extractLastObservedStage(diagnostics, ''),
+      terminalStage:
+        typeof reportInput.terminalStage === 'string' &&
+        /^[a-z0-9_-]{1,40}$/.test(reportInput.terminalStage.trim())
+          ? reportInput.terminalStage.trim()
+          : reportInput.published === true
+            ? 'published'
+            : Boolean(reportInput.publishAttempted) && reportInput.publishNotClicked !== true
+              ? 'publication_uncertain'
+              : extractLastObservedStage(diagnostics, ''),
       layoutDriftSuspected: Boolean(reportInput.layoutDriftSuspected),
       notFoundFields: incomingNotFoundFields,
       selectorConfigVersion: String(
@@ -3228,6 +3351,13 @@ export async function handleExtensionRoute(
           publicationDuplicateRisk,
           recordJobEvent,
         })
+        const draftTerminalStage =
+          report.terminalStage ||
+          (report.advanced
+            ? verdict.groupsStageRecognized
+              ? 'groups_validating'
+              : 'audience_ready'
+            : report.executionStage || '')
         completeExecutionCommand(
           db,
           auth.organizationId,
@@ -3239,6 +3369,7 @@ export async function handleExtensionRoute(
             : outcome.passed
               ? 'draft_validation_passed'
               : 'draft_validation_failed',
+          draftTerminalStage,
         )
         recordOrchestratorDecision(db, {
           organizationId: auth.organizationId,
@@ -3367,6 +3498,19 @@ export async function handleExtensionRoute(
             extensionVersion: String(b.extensionVersion || '').slice(0, 30),
           },
         )
+        recordJobEvent(auth.organizationId, job.id, 'publication_result_persisted', null, {
+          accountId: job.accountId,
+          status: 'completed',
+          published: true,
+          publishAttempted: true,
+          stage: 'published',
+          externalListingId: listing.externalListingId,
+          canonicalUrl: listing.canonicalUrl,
+          ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+          ...(incomingBuild.buildFingerprint
+            ? { buildFingerprint: incomingBuild.buildFingerprint }
+            : {}),
+        })
         completeExecutionCommand(
           db,
           auth.organizationId,
@@ -3374,6 +3518,7 @@ export async function handleExtensionRoute(
           incomingLeaseToken,
           'completed',
           latePublished ? 'late_publish_confirmed' : 'published',
+          'published',
         )
         releaseCampaignReservationsForJobInTx(db, auth.organizationId, job.id, 'completed', {
           selectedGroups: report.selectedGroups,
@@ -3478,6 +3623,27 @@ export async function handleExtensionRoute(
         ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
         ...(incomingResultUrl ? { resultUrl: incomingResultUrl } : {}),
       })
+      const waitingTerminalStage =
+        report.terminalStage ||
+        (report.publishAttempted
+          ? 'publication_uncertain'
+          : report.advanced
+            ? 'selecting_groups'
+            : report.executionStage || '')
+      if (report.publishAttempted || report.publishNotClicked === true || report.publishGate) {
+        recordJobEvent(auth.organizationId, job.id, 'publication_result_persisted', null, {
+          accountId: job.accountId,
+          status: 'awaiting_confirmation',
+          reviewKind,
+          published: false,
+          publishAttempted: report.publishAttempted,
+          stage: waitingTerminalStage,
+          ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
+          ...(incomingBuild.buildFingerprint
+            ? { buildFingerprint: incomingBuild.buildFingerprint }
+            : {}),
+        })
+      }
       completeExecutionCommand(
         db,
         auth.organizationId,
@@ -3485,6 +3651,7 @@ export async function handleExtensionRoute(
         incomingLeaseToken,
         'awaiting_confirmation',
         reviewKind || 'awaiting_confirmation',
+        waitingTerminalStage,
       )
       releaseCampaignReservationsForJobInTx(
         db,

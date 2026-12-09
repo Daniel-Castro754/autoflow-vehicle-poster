@@ -3426,9 +3426,29 @@
   let currentExecutionStage = 'initializing'
   let executionCancelled = false
   let executionCancelReason = ''
+  let activeStageFlusher = null
+  const CRITICAL_STAGE_FLUSH_SET = new Set([
+    'filling_location',
+    'uploading_photos',
+    'recovering_fields',
+    'advancing_stage',
+    'audience_ready',
+    'selecting_groups',
+    'groups_validating',
+    'publishing',
+    'confirming_publication',
+  ])
   function setExecutionStage(stage) {
     if (typeof stage === 'string' && /^[a-z0-9_-]{1,40}$/.test(stage)) {
+      const changed = currentExecutionStage !== stage
       currentExecutionStage = stage
+      if (
+        changed &&
+        CRITICAL_STAGE_FLUSH_SET.has(stage) &&
+        typeof activeStageFlusher === 'function'
+      ) {
+        activeStageFlusher(stage)
+      }
     }
   }
   function startExecutionActivity(task) {
@@ -3442,7 +3462,8 @@
       ? Math.max(60_000, deadlineMs - startedAt)
       : 14 * 60 * 1000
     let stopped = false
-    const ping = () => {
+    let lastFlushedStage = ''
+    const ping = (explicitStage) => {
       if (stopped) return
       if (Date.now() - startedAt >= maxDurationMs) {
         stopped = true
@@ -3451,13 +3472,16 @@
         clearInterval(timer)
         return
       }
+      const stageToSend =
+        typeof explicitStage === 'string' && explicitStage ? explicitStage : currentExecutionStage
+      lastFlushedStage = stageToSend
       void runtimeMessage(
         {
           type: 'AUTOFLOW_EXECUTION_ACTIVITY',
           jobId: task.jobId,
           document: executionDocument,
           documentId: task.documentId,
-          stage: currentExecutionStage,
+          stage: stageToSend,
         },
         15_000,
       ).catch((error) => {
@@ -3477,10 +3501,16 @@
         }
       })
     }
+    activeStageFlusher = (nextStage) => {
+      if (!stopped && nextStage && nextStage !== lastFlushedStage) {
+        ping(nextStage)
+      }
+    }
     const timer = setInterval(ping, 15_000)
     ping()
     return () => {
       stopped = true
+      activeStageFlusher = null
       clearInterval(timer)
     }
   }
@@ -3756,6 +3786,7 @@
   function actionButton(names, exactOnly = false, options = {}) {
     const keys = names.map(normalize).filter(Boolean)
     const includeDisabled = Boolean(options?.includeDisabled)
+    const returnAll = Boolean(options?.returnAll)
     const isCandidate = includeDisabled
       ? (element) => (typeof visible === 'function' ? visible(element) : Boolean(element))
       : controlEnabled
@@ -3764,8 +3795,7 @@
         'button,[role="button"],input[type="button"],input[type="submit"]',
       ),
     ].filter(isCandidate)
-    let best = null,
-      bestScore = -Infinity
+    const matches = []
     for (const button of candidates) {
       if (
         button.closest?.(
@@ -3801,19 +3831,69 @@
       const exact = keys.some((key) => values.some((value) => normalize(value) === key))
       const contained = keys.some((key) => exactOrPrefix(text, key) || text.includes(key))
       if (!exact && (exactOnly || !contained)) continue
+      const inMainForm = Boolean(button.closest?.('[role="main"],form,[role="form"]'))
       let score = exact ? 1000 : 500
       if (box.left < window.innerWidth * 0.45) score += 180
       if (box.top > window.innerHeight * 0.55) score += 140
-      if (button.closest?.('[role="main"],form,[role="form"]')) score += 80
+      if (inMainForm) score += 80
       if (ariaLabel && keys.includes(ariaLabel)) score += 60
       if (button.tagName === 'BUTTON') score += 40
       else if (button.getAttribute?.('role') === 'button') score += 20
-      if (score > bestScore) {
-        best = button
-        bestScore = score
+      matches.push({ button, score, exact, inMainForm, enabled: controlEnabled(button) })
+    }
+    matches.sort((a, b) => b.score - a.score)
+    if (returnAll) return matches
+    return matches.length ? matches[0].button : null
+  }
+
+  function inspectPublishButton(names) {
+    const enabledMatches = actionButton(names, true, { includeDisabled: false, returnAll: true })
+    if (enabledMatches.length > 1) {
+      // Deduplicate nested controls (e.g., span/role=button inside a button)
+      const independent = enabledMatches.filter(
+        (item, idx) =>
+          !enabledMatches.some(
+            (other, oIdx) =>
+              oIdx !== idx &&
+              (other.button.contains?.(item.button) || item.button.contains?.(other.button)),
+          ),
+      )
+      if (independent.length > 1) {
+        const topScore = independent[0].score
+        const competing = independent.filter(
+          (item) =>
+            item.score === topScore ||
+            (independent[0].inMainForm && item.inMainForm) ||
+            Math.abs(topScore - item.score) <= 40,
+        )
+        if (competing.length > 1) {
+          return {
+            button: null,
+            state: 'ambiguous',
+            stateCode: 0,
+            candidateCount: competing.length,
+          }
+        }
       }
     }
-    return best
+    if (enabledMatches.length >= 1) {
+      return {
+        button: enabledMatches[0].button,
+        state: 'enabled',
+        stateCode: 2,
+        candidateCount: 1,
+      }
+    }
+    const disabledMatches = actionButton(names, true, { includeDisabled: true, returnAll: true })
+    if (disabledMatches.length >= 1) {
+      return {
+        button: disabledMatches[0].button,
+        state: 'disabled',
+        stateCode: 1,
+        candidateCount: disabledMatches.length,
+      }
+    }
+    return { button: null, state: 'missing', stateCode: 0, candidateCount: 0 }
   }
 
   function firePointerClick(element) {
@@ -4314,6 +4394,7 @@
           stabilityObservations: audienceObservation.stabilityObservations,
         }),
       )
+      if (typeof setExecutionStage === 'function') setExecutionStage('audience_ready')
       options?.onAudienceReady?.({
         state: 'audience_ready',
         stable: true,
@@ -5170,76 +5251,397 @@
 
   function detectPublicationConfirmation(initialUrl) {
     if (hasHumanChallenge() || document.querySelector?.('input[type="password"]'))
-      return { blocked: true, confirmationKind: 0 }
+      return {
+        blocked: true,
+        errorBanner: false,
+        confirmationKind: 0,
+        status: 'uncertain_challenge',
+      }
+    if (hasPublishErrorBanner())
+      return {
+        blocked: false,
+        errorBanner: true,
+        confirmationKind: 0,
+        status: 'uncertain_error_banner',
+      }
     const pathname = String(location?.pathname || '').replace(/\/+$/, '')
     if (location.href !== initialUrl && /\/marketplace\/item\/[A-Za-z0-9_-]+/.test(pathname))
-      return { blocked: false, confirmationKind: 1 }
-    if (
-      location.href !== initialUrl &&
-      /\/marketplace\/you\/(?:selling|dashboard)$/.test(pathname) &&
-      !hasPublishErrorBanner()
-    )
-      return { blocked: false, confirmationKind: 2 }
+      return {
+        blocked: false,
+        errorBanner: false,
+        confirmationKind: 1,
+        status: 'confirmed_listing_url',
+      }
+    if (location.href !== initialUrl && /\/marketplace\/you\/(?:selling|dashboard)$/.test(pathname))
+      return {
+        blocked: false,
+        errorBanner: false,
+        confirmationKind: 2,
+        status: 'confirmed_selling_dashboard',
+      }
     const stageInfo = inspectMarketplaceStage()
-    if (stageInfo.stage === 'published' && !hasPublishErrorBanner())
-      return { blocked: false, confirmationKind: stageInfo.confirmationKind || 3 }
-    return { blocked: false, confirmationKind: 0 }
+    if (stageInfo.stage === 'published')
+      return {
+        blocked: false,
+        errorBanner: false,
+        confirmationKind: stageInfo.confirmationKind || 3,
+        status: 'confirmed_published_dom',
+      }
+    return { blocked: false, errorBanner: false, confirmationKind: 0, status: 'pending' }
   }
 
   async function publishListing(beforeClick, checkPermission, jobId, documentId, options = {}) {
+    const traceFn = typeof options?.trace === 'function' ? options.trace : () => {}
+    const eventMeta = {
+      ...(options?.commandUid ? { commandUid: String(options.commandUid).slice(0, 120) } : {}),
+      ...(options?.commandPurpose
+        ? { commandPurpose: String(options.commandPurpose).slice(0, 32) }
+        : {}),
+      ...(options?.buildFingerprint
+        ? { buildFingerprint: String(options.buildFingerprint).slice(0, 64) }
+        : {}),
+      ...(documentId ? { documentId: String(documentId).slice(0, 120) } : {}),
+    }
     if (options?.validationOnly) {
       // Defense in depth: draft validation must never reach the Publish click.
+      traceFn('publish_gate_blocked', {
+        ...eventMeta,
+        reason: 'draft_validation_publish_blocked',
+        stage: currentExecutionStage,
+      })
       return {
         clicked: false,
         confirmed: false,
         confirmationKind: 0,
         validationBlocked: true,
+        reason: 'draft_validation_publish_blocked',
         error: 'draft_validation_publish_blocked',
       }
     }
-    const traceFn = typeof options?.trace === 'function' ? options.trace : () => {}
     const executionDocument = options?.executionDocument || location.pathname
     const dispatchKey = jobId ? 'job:' + jobId : documentId ? 'doc:' + documentId : ''
     if (dispatchKey && publishDispatchedJobs.has(dispatchKey)) {
-      traceFn('publish_duplicate_prevented')
-      return { clicked: false, confirmed: false, confirmationKind: 0, duplicatePrevented: true }
+      traceFn('publish_duplicate_prevented', { ...eventMeta, stage: currentExecutionStage })
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        duplicatePrevented: true,
+        reason: 'duplicate_publish_prevented',
+      }
     }
-    if (hasHumanChallenge()) return { clicked: false, confirmed: false, confirmationKind: 0 }
+    if (executionCancelled) {
+      traceFn('publish_button_unavailable', {
+        ...eventMeta,
+        reason: executionCancelReason || 'execution_cancelled',
+        stage: currentExecutionStage,
+      })
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        reason: executionCancelReason || 'execution_cancelled',
+        error: executionCancelReason || 'execution_cancelled',
+      }
+    }
+    if (hasHumanChallenge()) {
+      traceFn('publish_button_unavailable', {
+        ...eventMeta,
+        reason: 'human_challenge',
+        stage: currentExecutionStage,
+      })
+      return { clicked: false, confirmed: false, confirmationKind: 0, reason: 'human_challenge' }
+    }
+    if (formValidationIssues() > 0) {
+      traceFn('publish_button_unavailable', {
+        ...eventMeta,
+        reason: 'native_form_invalid',
+        formInvalidCount: formValidationIssues(),
+        stage: currentExecutionStage,
+      })
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        reason: 'native_form_invalid',
+      }
+    }
+    if (hasPublishErrorBanner()) {
+      traceFn('publish_button_unavailable', {
+        ...eventMeta,
+        reason: 'publish_error_banner_present',
+        stage: currentExecutionStage,
+      })
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        reason: 'publish_error_banner_present',
+      }
+    }
     if (marketplaceStage() !== 'groups') {
       const settledStage = await waitForDom(() => marketplaceStage() === 'groups', 4000)
-      if (!settledStage) return { clicked: false, confirmed: false, confirmationKind: 0 }
+      if (!settledStage) {
+        traceFn('publish_button_unavailable', {
+          ...eventMeta,
+          reason: 'stage_not_groups',
+          stage: currentExecutionStage,
+        })
+        return { clicked: false, confirmed: false, confirmationKind: 0, reason: 'stage_not_groups' }
+      }
     }
     const publishNames = stageActionNames('publish')
-    const initialInspect = inspectActionButton(publishNames, true)
+    const initialInspect = inspectPublishButton(publishNames)
     traceFn('publish_button_checked', {
+      ...eventMeta,
       buttonState: initialInspect.stateCode,
+      buttonCondition: initialInspect.state,
+      candidateCount: initialInspect.candidateCount,
       stageCode: inspectMarketplaceStage().stageCode,
     })
-    const button = await waitForDom(
-      () => !hasHumanChallenge() && actionButton(publishNames, true),
-      18000,
-    )
-    if (!button || marketplaceStage() !== 'groups') {
-      const latestInspect = inspectActionButton(publishNames, true)
+    if (initialInspect.state === 'ambiguous') {
+      traceFn('publish_button_unavailable', {
+        ...eventMeta,
+        reason: 'button_ambiguous',
+        buttonCondition: 'ambiguous',
+        candidateCount: initialInspect.candidateCount,
+        stage: currentExecutionStage,
+      })
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        reason: 'button_ambiguous',
+        buttonCondition: 'ambiguous',
+      }
+    }
+    const inspected = await waitForDom(() => {
+      if (hasHumanChallenge() || executionCancelled) return { state: 'blocked', button: null }
+      const probe = inspectPublishButton(publishNames)
+      if (probe.state === 'ambiguous') return probe
+      return probe.state === 'enabled' && probe.button ? probe : null
+    }, 18000)
+    if (
+      !inspected ||
+      inspected.state !== 'enabled' ||
+      !inspected.button ||
+      marketplaceStage() !== 'groups'
+    ) {
+      const latestInspect = inspectPublishButton(publishNames)
+      const unavailableReason =
+        inspected?.state === 'ambiguous' || latestInspect.state === 'ambiguous'
+          ? 'button_ambiguous'
+          : hasHumanChallenge()
+            ? 'human_challenge'
+            : marketplaceStage() !== 'groups'
+              ? 'stage_not_groups'
+              : latestInspect.state === 'disabled'
+                ? 'button_disabled'
+                : 'button_missing'
       traceFn('publish_button_checked', {
+        ...eventMeta,
         buttonState: latestInspect.stateCode,
+        buttonCondition: latestInspect.state,
+        candidateCount: latestInspect.candidateCount,
         stageCode: inspectMarketplaceStage().stageCode,
       })
-      return { clicked: false, confirmed: false, confirmationKind: 0 }
+      traceFn('publish_button_unavailable', {
+        ...eventMeta,
+        reason: unavailableReason,
+        buttonCondition: latestInspect.state,
+        candidateCount: latestInspect.candidateCount,
+        stage: currentExecutionStage,
+      })
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        reason: unavailableReason,
+        buttonCondition: latestInspect.state,
+      }
     }
+    const button = inspected.button
     const initialUrl = location.href
     button.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' })
     await sleep(400)
-    if (hasHumanChallenge()) return { clicked: false, confirmed: false, confirmationKind: 0 }
-    const current = actionButton(publishNames, true)
-    if (!current || !controlEnabled(current) || marketplaceStage() !== 'groups')
-      return { clicked: false, confirmed: false, confirmationKind: 0 }
-    try {
-      if (checkPermission) await checkPermission()
-      if (!controlEnabled(current) || hasHumanChallenge() || marketplaceStage() !== 'groups')
-        return { clicked: false, confirmed: false, confirmationKind: 0 }
-      if (beforeClick) await beforeClick()
-    } catch (error) {
+    if (
+      hasHumanChallenge() ||
+      executionCancelled ||
+      formValidationIssues() > 0 ||
+      hasPublishErrorBanner()
+    ) {
+      const reason = hasHumanChallenge()
+        ? 'human_challenge'
+        : executionCancelled
+          ? executionCancelReason || 'execution_cancelled'
+          : formValidationIssues() > 0
+            ? 'native_form_invalid'
+            : 'publish_error_banner_present'
+      traceFn('publish_button_unavailable', { ...eventMeta, reason, stage: currentExecutionStage })
+      return { clicked: false, confirmed: false, confirmationKind: 0, reason }
+    }
+    const postScrollInspect = inspectPublishButton(publishNames)
+    const current = postScrollInspect.state === 'enabled' ? postScrollInspect.button : null
+    if (!current || !controlEnabled(current) || marketplaceStage() !== 'groups') {
+      const reason =
+        postScrollInspect.state === 'ambiguous'
+          ? 'button_ambiguous'
+          : postScrollInspect.state === 'disabled'
+            ? 'button_disabled'
+            : marketplaceStage() !== 'groups'
+              ? 'stage_not_groups'
+              : 'button_missing'
+      traceFn('publish_button_unavailable', {
+        ...eventMeta,
+        reason,
+        buttonCondition: postScrollInspect.state,
+        candidateCount: postScrollInspect.candidateCount,
+        stage: currentExecutionStage,
+      })
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        reason,
+        buttonCondition: postScrollInspect.state,
+      }
+    }
+    traceFn('publish_button_detected', {
+      ...eventMeta,
+      buttonState: 2,
+      buttonCondition: 'enabled',
+      candidateCount: 1,
+      stage: currentExecutionStage,
+    })
+
+    // Phase 1: Request central authorization before persisting publish intent.
+    if (checkPermission) {
+      traceFn('publish_authorization_requested', {
+        ...eventMeta,
+        stage: currentExecutionStage,
+      })
+      try {
+        await checkPermission()
+        traceFn('publish_authorization_granted', {
+          ...eventMeta,
+          reservationState: 'valid',
+          stage: currentExecutionStage,
+        })
+      } catch (error) {
+        const msg = error?.message || String(error)
+        traceFn('publish_authorization_rejected', {
+          ...eventMeta,
+          reason: msg.slice(0, 80),
+          stage: currentExecutionStage,
+        })
+        await runtimeMessage({
+          type: 'AUTOFLOW_PUBLISH_ABORTED',
+          jobId,
+          document: executionDocument,
+          documentId,
+        }).catch(() => {})
+        return {
+          clicked: false,
+          confirmed: false,
+          confirmationKind: 0,
+          reason: 'authorization_rejected',
+          error: msg,
+        }
+      }
+    }
+
+    // Re-verify button and DOM preconditions after authorization roundtrip.
+    const preIntentInspect = inspectPublishButton(publishNames)
+    const preIntentButton = preIntentInspect.state === 'enabled' ? preIntentInspect.button : null
+    if (
+      !preIntentButton ||
+      !controlEnabled(preIntentButton) ||
+      hasHumanChallenge() ||
+      executionCancelled ||
+      marketplaceStage() !== 'groups' ||
+      formValidationIssues() > 0 ||
+      hasPublishErrorBanner()
+    ) {
+      const reason =
+        preIntentInspect.state === 'ambiguous'
+          ? 'button_ambiguous'
+          : hasHumanChallenge()
+            ? 'human_challenge'
+            : executionCancelled
+              ? executionCancelReason || 'execution_cancelled'
+              : formValidationIssues() > 0
+                ? 'native_form_invalid'
+                : hasPublishErrorBanner()
+                  ? 'publish_error_banner_present'
+                  : marketplaceStage() !== 'groups'
+                    ? 'stage_not_groups'
+                    : preIntentInspect.state === 'disabled'
+                      ? 'button_disabled'
+                      : 'button_missing'
+      traceFn('publish_button_unavailable', {
+        ...eventMeta,
+        reason,
+        buttonCondition: preIntentInspect.state,
+        stage: currentExecutionStage,
+      })
+      return { clicked: false, confirmed: false, confirmationKind: 0, reason }
+    }
+
+    // Phase 2: Persist durable publish intent before clicking Publish.
+    if (beforeClick) {
+      try {
+        await beforeClick()
+        traceFn('publish_intent_persisted', {
+          ...eventMeta,
+          reservationState: 'valid',
+          stage: currentExecutionStage,
+        })
+      } catch (error) {
+        const msg = error?.message || String(error)
+        traceFn('publish_authorization_rejected', {
+          ...eventMeta,
+          reason: msg.slice(0, 80),
+          stage: currentExecutionStage,
+        })
+        await runtimeMessage({
+          type: 'AUTOFLOW_PUBLISH_ABORTED',
+          jobId,
+          document: executionDocument,
+          documentId,
+        }).catch(() => {})
+        return {
+          clicked: false,
+          confirmed: false,
+          confirmationKind: 0,
+          reason: 'intent_persist_rejected',
+          error: msg,
+        }
+      }
+    }
+
+    // Phase 3: Re-verify DOM & button integrity AFTER beforeClick() network roundtrip!
+    const postIntentInspect = inspectPublishButton(publishNames)
+    const clickTarget =
+      postIntentInspect.state === 'enabled' && postIntentInspect.button
+        ? postIntentInspect.button
+        : null
+    if (
+      !clickTarget ||
+      clickTarget.isConnected === false ||
+      !controlEnabled(clickTarget) ||
+      hasHumanChallenge() ||
+      executionCancelled ||
+      marketplaceStage() !== 'groups' ||
+      formValidationIssues() > 0 ||
+      hasPublishErrorBanner()
+    ) {
+      const reason = 'post_intent_precondition_lost'
+      traceFn('publish_button_unavailable', {
+        ...eventMeta,
+        reason,
+        buttonCondition: postIntentInspect.state,
+        stage: currentExecutionStage,
+      })
       await runtimeMessage({
         type: 'AUTOFLOW_PUBLISH_ABORTED',
         jobId,
@@ -5250,32 +5652,92 @@
         clicked: false,
         confirmed: false,
         confirmationKind: 0,
-        error: error.message || String(error),
+        abortedBeforeClick: true,
+        reason,
       }
     }
+
     if (dispatchKey && publishDispatchedJobs.has(dispatchKey)) {
-      traceFn('publish_duplicate_prevented')
-      return { clicked: false, confirmed: false, confirmationKind: 0, duplicatePrevented: true }
+      traceFn('publish_duplicate_prevented', { ...eventMeta, stage: currentExecutionStage })
+      await runtimeMessage({
+        type: 'AUTOFLOW_PUBLISH_ABORTED',
+        jobId,
+        document: executionDocument,
+        documentId,
+      }).catch(() => {})
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        duplicatePrevented: true,
+        reason: 'duplicate_publish_prevented',
+      }
     }
+
     if (dispatchKey) publishDispatchedJobs.add(dispatchKey)
     traceFn('publish_button_checked', {
+      ...eventMeta,
       buttonState: 2,
+      buttonCondition: 'enabled',
       stageCode: inspectMarketplaceStage().stageCode,
     })
-    let confirmationKind = 0
+
     try {
-      firePointerClick(current)
+      firePointerClick(clickTarget)
+    } catch (error) {
+      if (dispatchKey) publishDispatchedJobs.delete(dispatchKey)
+      await runtimeMessage({
+        type: 'AUTOFLOW_PUBLISH_ABORTED',
+        jobId,
+        document: executionDocument,
+        documentId,
+      }).catch(() => {})
+      return {
+        clicked: false,
+        confirmed: false,
+        confirmationKind: 0,
+        reason: 'click_dispatch_failed',
+        error: error?.message || String(error),
+      }
+    }
+
+    setExecutionStage('confirming_publication')
+    traceFn('publish_click_dispatched', {
+      ...eventMeta,
+      clickDispatched: 1,
+      buttonCondition: 'enabled',
+      stage: 'confirming_publication',
+    })
+    void runtimeMessage({
+      type: 'AUTOFLOW_PUBLISH_CLICK_DISPATCHED',
+      jobId,
+      document: executionDocument,
+      documentId,
+    }).catch(() => {})
+
+    let confirmationKind = 0
+    let confirmationStatus = 'uncertain_timeout'
+    try {
       const outcome = await waitForDom(() => {
         const result = detectPublicationConfirmation(initialUrl)
-        if (result.blocked) return { blocked: true, confirmationKind: 0 }
+        if (result.blocked || result.errorBanner) return result
         return result.confirmationKind ? result : null
       }, 45000)
-      if (outcome && !outcome.blocked && outcome.confirmationKind)
-        confirmationKind = outcome.confirmationKind
+      if (outcome) {
+        confirmationStatus = outcome.status || confirmationStatus
+        if (!outcome.blocked && !outcome.errorBanner && outcome.confirmationKind) {
+          confirmationKind = outcome.confirmationKind
+        }
+      }
     } catch (error) {
       console.warn('AutoFlow: a confirmação do clique não chegou', error)
     }
-    return { clicked: true, confirmed: confirmationKind > 0, confirmationKind }
+    return {
+      clicked: true,
+      confirmed: confirmationKind > 0,
+      confirmationKind,
+      confirmationStatus,
+    }
   }
 
   async function step(label, run, options = {}) {
@@ -5303,8 +5765,16 @@
     const rawAutomation = task.automation || {}
     const validationOnly = Boolean(
       rawAutomation.validationOnly ||
+      task.commandPurpose === 'draft_validation' ||
       task.centralReservation?.commandPurpose === 'draft_validation',
     )
+    const commandUid = String(task.commandUid || task.centralReservation?.commandUid || '').slice(
+      0,
+      120,
+    )
+    const commandPurpose = validationOnly ? 'draft_validation' : 'publish'
+    let publishGateEvaluation = null
+    let confirmationStatus = ''
     const automation = validationOnly ? { ...rawAutomation, autoPublish: false } : rawAutomation
     const diagnostics = []
     task.diagnostics = diagnostics
@@ -5895,6 +6365,7 @@
         (field) => field.critical && !resultMap.get(field.label)?.[1] && retryableField(field),
       )
       if (!hasRetryableMissingCritical) break
+      if (typeof setExecutionStage === 'function') setExecutionStage('recovering_fields')
       await sleep(550)
       let attemptedAny = false
       for (const field of fieldSteps) {
@@ -6237,7 +6708,8 @@
       const groupsRequired =
         (typeof validationOnly !== 'undefined' && validationOnly) || automation.fillGroups
       if (advanced && automation.fillGroups) {
-        if (typeof setExecutionStage === 'function') setExecutionStage('selecting_groups')
+        if (typeof setExecutionStage === 'function')
+          setExecutionStage(validationOnly ? 'groups_validating' : 'selecting_groups')
         if (validationOnly)
           trace('stage_transition', { stage: 'groups_validating', stageStateCode: 6 })
         const observedGroups = new Map()
@@ -6302,19 +6774,84 @@
       }
       if (advanced && validationOnly && !automation.fillGroups)
         flowIssues.push('Nenhum grupo permitido foi configurado para validar a audiência.')
-      groupsReady = !groupsRequired || (selectedGroups.length > 0 && missingGroups.length === 0)
+      const configuredGroupsForGate = Array.isArray(automation.targetGroups)
+        ? automation.targetGroups.filter((item) => Boolean(String(item || '').trim()))
+        : []
+      const expectedTargetCount = Math.min(configuredGroupsForGate.length, MAX_MARKETPLACE_GROUPS)
+      const hasUnknownPermissionOrUnconfirmed = groupOutcomes.some(
+        (item) => item && item.status !== 'confirmed',
+      )
+      groupsReady =
+        !groupsRequired ||
+        (expectedTargetCount > 0 &&
+          selectedGroups.length >= expectedTargetCount &&
+          missingGroups.length === 0 &&
+          !hasUnknownPermissionOrUnconfirmed)
       const fieldsReady =
         [...resultMap.values()].every((item) => item[1]) &&
         expectedImageCount > 0 &&
         imageCount === expectedImageCount
-      if (
-        !validationOnly &&
-        advanced &&
-        automation.autoPublish &&
-        groupsReady &&
-        fieldsReady &&
-        jobId
-      ) {
+      const nativeFormValidForGate = lastFormInvalidCount === 0 && formValidationIssues() === 0
+      const audienceStableForGate =
+        !audienceEvidence ||
+        (audienceEvidence.stable !== false && audienceEvidence.controlsConfirmed !== false)
+      const deadlineMsForGate = task.maxExecutionDeadlineAt
+        ? Date.parse(task.maxExecutionDeadlineAt)
+        : NaN
+      const deadlineValidForGate =
+        !Number.isFinite(deadlineMsForGate) || Date.now() < deadlineMsForGate
+      const reservationValidForGate = !task.centralReservation || Boolean(task.documentId)
+      const gateConditions = {
+        notValidationOnly: !validationOnly,
+        autoAdvance: Boolean(automation.autoAdvance),
+        autoPublish: Boolean(automation.autoPublish),
+        advanced: Boolean(advanced),
+        audienceStable: Boolean(audienceStableForGate),
+        fieldsReady: Boolean(fieldsReady),
+        nativeFormValid: Boolean(nativeFormValidForGate),
+        groupsRequired: Boolean(groupsRequired),
+        groupsReady: Boolean(groupsReady),
+        jobIdValid: Boolean(jobId),
+        reservationValid: Boolean(reservationValidForGate),
+        deadlineValid: Boolean(deadlineValidForGate),
+        notCancelled: !executionCancelled,
+      }
+      const blockedReasons = []
+      if (!gateConditions.notValidationOnly) blockedReasons.push('validation_only')
+      if (!gateConditions.autoAdvance) blockedReasons.push('auto_advance_disabled')
+      if (!gateConditions.autoPublish) blockedReasons.push('auto_publish_disabled')
+      if (!gateConditions.advanced) blockedReasons.push('stage_not_advanced')
+      if (!gateConditions.audienceStable) blockedReasons.push('audience_not_stable')
+      if (!gateConditions.fieldsReady) blockedReasons.push('fields_or_photos_incomplete')
+      if (!gateConditions.nativeFormValid) blockedReasons.push('native_form_invalid')
+      if (!gateConditions.groupsReady) blockedReasons.push('groups_not_confirmed')
+      if (!gateConditions.jobIdValid) blockedReasons.push('missing_job_id')
+      if (!gateConditions.reservationValid) blockedReasons.push('reservation_invalid')
+      if (!gateConditions.deadlineValid) blockedReasons.push('execution_deadline_exceeded')
+      if (!gateConditions.notCancelled)
+        blockedReasons.push(executionCancelReason || 'execution_cancelled')
+      const gateAllowed = blockedReasons.length === 0
+      publishGateEvaluation = {
+        allowed: gateAllowed,
+        conditions: gateConditions,
+        blockedReasons,
+      }
+      trace('publish_gate_evaluated', {
+        ...(commandUid ? { commandUid } : {}),
+        commandPurpose,
+        allowed: gateAllowed ? 1 : 0,
+        validationOnly: validationOnly ? 1 : 0,
+        autoPublish: automation.autoPublish ? 1 : 0,
+        advanced: advanced ? 1 : 0,
+        fieldsReady: fieldsReady ? 1 : 0,
+        nativeFormValid: nativeFormValidForGate ? 1 : 0,
+        groupsRequired: groupsRequired ? 1 : 0,
+        groupsReady: groupsReady ? 1 : 0,
+        blockedReasonsCount: blockedReasons.length,
+        ...(blockedReasons.length ? { reason: blockedReasons[0] } : {}),
+        ...(blockedReasons.length ? { reasons: blockedReasons.join(',').slice(0, 240) } : {}),
+      })
+      if (gateAllowed) {
         setExecutionStage('publishing')
         const currentResults = [...resultMap.values()]
         const reportBeforePublish = {
@@ -6332,6 +6869,7 @@
           groupsConfirmed: selectedGroups.length,
           groupsUnavailable: [...missingGroups],
           groupOutcomes,
+          publishGate: publishGateEvaluation,
           flowIssues: [],
           publishAttempted: true,
           diagnostics: [...diagnostics],
@@ -6346,20 +6884,45 @@
               report: reportBeforePublish,
             }),
           () =>
-            runtimeMessage({ type: 'AUTOFLOW_PUBLISH_CHECK', jobId, documentId: task.documentId }),
+            runtimeMessage({
+              type: 'AUTOFLOW_PUBLISH_CHECK',
+              jobId,
+              document: executionDocument,
+              documentId: task.documentId,
+            }),
           jobId,
           task.documentId,
-          { trace, executionDocument },
+          {
+            trace,
+            executionDocument,
+            validationOnly,
+            commandUid,
+            commandPurpose,
+            buildFingerprint: buildInfo?.buildFingerprint || '',
+          },
         )
         publishAttempted = publication.clicked
         published = publication.confirmed
+        confirmationStatus = publication.confirmationStatus || ''
+        if (published) setExecutionStage('published')
+        else if (publishAttempted) setExecutionStage('publication_uncertain')
         trace(
           published
             ? 'publication_confirmed'
             : publishAttempted
               ? 'publication_uncertain'
               : 'publication_not_clicked',
-          { confirmationKind: publication.confirmationKind || 0 },
+          {
+            ...(commandUid ? { commandUid } : {}),
+            commandPurpose,
+            confirmationKind: publication.confirmationKind || 0,
+            ...(confirmationStatus ? { confirmationStatus } : {}),
+            ...(publication.reason ? { reason: String(publication.reason).slice(0, 80) } : {}),
+            ...(publication.buttonCondition
+              ? { buttonCondition: String(publication.buttonCondition).slice(0, 32) }
+              : {}),
+            stage: currentExecutionStage,
+          },
         )
         if (publication.clicked && !published) {
           flowIssues.push(
@@ -6373,17 +6936,71 @@
           flowIssues.push(
             publication.error
               ? 'A publicação automática foi interrompida antes do clique.'
-              : 'O botão Publicar não estava disponível; nenhum clique foi enviado.',
+              : publication.reason === 'button_ambiguous'
+                ? 'Mais de um botão Publicar habilitado foi detectado; clique recusado por segurança.'
+                : 'O botão Publicar não estava disponível; nenhum clique foi enviado.',
           )
         }
-      } else if (automation.autoPublish && !advanced)
-        flowIssues.push('Publicação bloqueada porque a etapa de grupos não foi aberta.')
-      else if (automation.autoPublish && !groupsReady)
-        flowIssues.push('Publicação bloqueada porque os grupos não foram confirmados.')
-      else if (automation.autoPublish && !fieldsReady)
-        flowIssues.push(
-          'Publicação bloqueada porque todos os campos e fotos não foram confirmados.',
-        )
+      } else {
+        trace('publish_gate_blocked', {
+          ...(commandUid ? { commandUid } : {}),
+          commandPurpose,
+          reason: blockedReasons[0] || 'gate_blocked',
+          reasons: blockedReasons.join(',').slice(0, 240),
+          blockedReasonsCount: blockedReasons.length,
+          stage: currentExecutionStage,
+        })
+        if (automation.autoPublish) {
+          if (!advanced)
+            flowIssues.push('Publicação bloqueada porque a etapa de grupos não foi aberta.')
+          if (!groupsReady)
+            flowIssues.push('Publicação bloqueada porque os grupos não foram confirmados.')
+          if (!fieldsReady)
+            flowIssues.push(
+              'Publicação bloqueada porque todos os campos e fotos não foram confirmados.',
+            )
+          if (!nativeFormValidForGate)
+            flowIssues.push('Publicação bloqueada porque o formulário contém erros de validação.')
+          if (!audienceStableForGate)
+            flowIssues.push('Publicação bloqueada porque a etapa de audiência não estabilizou.')
+          if (!reservationValidForGate)
+            flowIssues.push('Publicação bloqueada porque a reserva ou documento não está válido.')
+          if (!deadlineValidForGate || executionCancelled)
+            flowIssues.push(
+              'Publicação bloqueada porque a execução excedeu o prazo ou foi cancelada.',
+            )
+        }
+      }
+    } else if (rawAutomation.autoPublish && !validationOnly) {
+      publishGateEvaluation = {
+        allowed: false,
+        conditions: {
+          notValidationOnly: true,
+          autoAdvance: false,
+          autoPublish: true,
+          advanced: false,
+        },
+        blockedReasons: ['auto_advance_disabled'],
+      }
+      trace('publish_gate_evaluated', {
+        ...(commandUid ? { commandUid } : {}),
+        commandPurpose,
+        allowed: 0,
+        validationOnly: 0,
+        autoPublish: 1,
+        advanced: 0,
+        blockedReasonsCount: 1,
+        reason: 'auto_advance_disabled',
+      })
+      trace('publish_gate_blocked', {
+        ...(commandUid ? { commandUid } : {}),
+        commandPurpose,
+        reason: 'auto_advance_disabled',
+        reasons: 'auto_advance_disabled',
+        blockedReasonsCount: 1,
+        stage: currentExecutionStage,
+      })
+      flowIssues.push('Publicação bloqueada porque o avanço automático de etapas está desativado.')
     }
     const results = [...resultMap.values()]
     const missing = results.filter((item) => !item[1]).map((item) => item[0])
@@ -6684,11 +7301,18 @@
           unexpectedPublishSignal,
         }
       : undefined
+    const terminalStage = published
+      ? 'published'
+      : publishAttempted
+        ? 'publication_uncertain'
+        : currentExecutionStage
     return reportResult({
       type: 'AUTOFLOW_FILL_RESULT',
       jobId,
       document: executionDocument,
       documentId: task.documentId,
+      executionStage: currentExecutionStage,
+      terminalStage,
       report: {
         filledCount: results.length - missing.length,
         totalCount: results.length,
@@ -6711,6 +7335,10 @@
         groupsUnavailable: [...missingGroups],
         groupOutcomes,
         ...(audienceObservationSummary ? { audienceObservationSummary } : {}),
+        ...(publishGateEvaluation ? { publishGate: publishGateEvaluation } : {}),
+        ...(confirmationStatus ? { confirmationStatus } : {}),
+        executionStage: currentExecutionStage,
+        terminalStage,
         ...(executionCancelReason ? { executionCancelReason } : {}),
         // Never mask unexpected publication signals in draft_validation: preserve true observed
         // values so the server fences and reconciles instead of hiding real external side effects.
@@ -6739,14 +7367,22 @@
   }
 
   async function reportResult(message) {
-    try {
-      await runtimeMessage(message)
-      return true
-    } catch (error) {
-      if (error.code === 'CONTEXT_INVALIDATED') throw error
-      console.warn('AutoFlow: resultado preservado para reenvio pelo background', error)
-      return false
+    const retryDelays = [300, 800]
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
+        await runtimeMessage(message)
+        return true
+      } catch (error) {
+        if (error.code === 'CONTEXT_INVALIDATED') throw error
+        if (attempt < retryDelays.length) {
+          await sleep(retryDelays[attempt])
+          continue
+        }
+        console.warn('AutoFlow: resultado preservado para reenvio pelo background', error)
+        return false
+      }
     }
+    return false
   }
 
   function showNotice(results, vehicle, flow) {
@@ -6819,6 +7455,9 @@
   async function run(task) {
     if (task?.jobId && runningJobs.has(task.jobId)) return
     if (task?.jobId) runningJobs.add(task.jobId)
+    currentExecutionStage = 'initializing'
+    executionCancelled = false
+    executionCancelReason = ''
     const executionDocument = task?.document || location.pathname
     let boundTask = task
     let stopActivity = () => {}
@@ -6855,6 +7494,8 @@
           jobId: boundTask.jobId,
           document: executionDocument,
           documentId: boundTask.documentId,
+          executionStage: currentExecutionStage,
+          terminalStage: currentExecutionStage,
           error: error.message || String(error),
           diagnostics: boundTask.diagnostics,
           failureCode:

@@ -189,7 +189,8 @@ const commandSelectColumns = `id,command_uid commandUid,organization_id organiza
   trigger_source triggerSource,reservation_token reservationToken,
   delivery_state deliveryState,ack_state ackState,delivery_attempts deliveryAttempts,
   expires_at expiresAt,execution_tab_id tabId,execution_document document,
-  execution_document_id documentId,decision_reason decisionReason`
+  execution_document_id documentId,decision_reason decisionReason,
+  COALESCE(stage,'') stage,max_execution_deadline_at maxExecutionDeadlineAt`
 
 function serializeCommand(row: CommandRow, redelivered = false): SerializedExecutionCommand {
   const isDraftValidation = row.commandPurpose === 'draft_validation'
@@ -440,6 +441,15 @@ export function reconcileOrphanExecutionCommandsInTx(
         .run(cmd.id)
       if (updated.changes === 1) {
         reconciledCount++
+        if (cmd.commandPurpose === 'draft_validation') {
+          abortDraftValidationInTx(
+            db,
+            cmd.organizationId,
+            cmd.accountId,
+            cmd.commandUid,
+            'orphan_job_missing',
+          )
+        }
         recordOrchestratorDecision(db, {
           organizationId: cmd.organizationId,
           accountId: cmd.accountId,
@@ -477,6 +487,15 @@ export function reconcileOrphanExecutionCommandsInTx(
         .run(nextState, reasonCode, cmd.id)
       if (updated.changes === 1) {
         reconciledCount++
+        if (cmd.commandPurpose === 'draft_validation') {
+          abortDraftValidationInTx(
+            db,
+            cmd.organizationId,
+            cmd.accountId,
+            cmd.commandUid,
+            reasonCode,
+          )
+        }
         recordOrchestratorDecision(db, {
           organizationId: cmd.organizationId,
           accountId: cmd.accountId,
@@ -512,6 +531,15 @@ export function reconcileOrphanExecutionCommandsInTx(
         .run(cmd.id)
       if (updated.changes === 1) {
         reconciledCount++
+        if (cmd.commandPurpose === 'draft_validation') {
+          abortDraftValidationInTx(
+            db,
+            cmd.organizationId,
+            cmd.accountId,
+            cmd.commandUid,
+            'orphan_lease_diverged',
+          )
+        }
         recordOrchestratorDecision(db, {
           organizationId: cmd.organizationId,
           accountId: cmd.accountId,
@@ -1075,6 +1103,57 @@ export function expireStaleExecutionCommandsInTx(
   }
   const orphans = reconcileOrphanExecutionCommandsInTx(db, organizationId, now)
   reconcileCampaignReservationsInTx(db, organizationId, now)
+  // Defensive reconciliation: any selector_recovery_validations row still 'pending' whose
+  // underlying central_execution_commands row is already terminal (expired/revoked/completed)
+  // is closed as aborted so it never stays stuck in pending nor hides from pre-start budgets.
+  try {
+    const stalePendingValidations = (
+      organizationId !== undefined
+        ? db
+            .prepare(
+              `SELECT v.organization_id organizationId, v.social_account_id accountId,
+                      v.command_uid commandUid, c.delivery_state deliveryState,
+                      COALESCE(c.decision_reason,'') decisionReason
+               FROM selector_recovery_validations v
+               JOIN central_execution_commands c ON c.command_uid=v.command_uid
+               WHERE v.organization_id=? AND v.status='pending'
+                 AND c.delivery_state IN ('expired','revoked','completed')`,
+            )
+            .all(organizationId)
+        : db
+            .prepare(
+              `SELECT v.organization_id organizationId, v.social_account_id accountId,
+                      v.command_uid commandUid, c.delivery_state deliveryState,
+                      COALESCE(c.decision_reason,'') decisionReason
+               FROM selector_recovery_validations v
+               JOIN central_execution_commands c ON c.command_uid=v.command_uid
+               WHERE v.status='pending'
+                 AND c.delivery_state IN ('expired','revoked','completed')`,
+            )
+            .all()
+    ) as Array<{
+      organizationId: number
+      accountId: number
+      commandUid: string
+      deliveryState: string
+      decisionReason: string
+    }>
+    for (const stale of stalePendingValidations) {
+      const abortReason =
+        stale.deliveryState === 'expired'
+          ? 'pre_start_command_expired'
+          : stale.decisionReason || `command_${stale.deliveryState}`
+      abortDraftValidationInTx(
+        db,
+        stale.organizationId,
+        stale.accountId,
+        stale.commandUid,
+        abortReason,
+      )
+    }
+  } catch {
+    /* selector_recovery_validations table may not exist in legacy test fixtures */
+  }
   return { expiredCount, revokedCount, reconciledOrphansCount: orphans.reconciledCount }
 }
 
@@ -2486,6 +2565,15 @@ export function acknowledgeExecutionCommand(
         db.prepare(
           `UPDATE central_execution_commands SET delivery_state='expired',updated_at=CURRENT_TIMESTAMP WHERE id=?`,
         ).run(cmd.id)
+        if (cmd.commandPurpose === 'draft_validation') {
+          abortDraftValidationInTx(
+            db,
+            auth.organizationId,
+            accountId,
+            commandUid,
+            'pre_start_command_expired',
+          )
+        }
         recordOrchestratorDecision(db, {
           organizationId: auth.organizationId,
           accountId,
@@ -2555,6 +2643,15 @@ export function acknowledgeExecutionCommand(
         db.prepare(
           `UPDATE central_execution_commands SET delivery_state='revoked',decision_reason='policy_changed_before_ack',updated_at=CURRENT_TIMESTAMP WHERE id=?`,
         ).run(cmd.id)
+        if (cmd.commandPurpose === 'draft_validation') {
+          abortDraftValidationInTx(
+            db,
+            auth.organizationId,
+            accountId,
+            commandUid,
+            'policy_changed_before_ack',
+          )
+        }
         db.exec('COMMIT')
         inTx = false
         throw new CentralCommandError(
@@ -4118,6 +4215,7 @@ export function completeExecutionCommand(
   outcome:
     'completed' | 'awaiting_confirmation' | 'retry_scheduled' | 'error' | 'fenced' | 'expired',
   reason = '',
+  finalStage = '',
 ): { updated: boolean; commandUid: string | null } {
   if (!leaseToken || !hasCentralCommandsTable(db)) return { updated: false, commandUid: null }
   const row = db
@@ -4140,15 +4238,26 @@ export function completeExecutionCommand(
   const nextState =
     outcome === 'fenced' ? 'revoked' : outcome === 'expired' ? 'expired' : 'completed'
   const cleanReason = reason.slice(0, 200)
+  const cleanFinalStage = /^[a-z0-9_-]{1,40}$/.test(finalStage.trim()) ? finalStage.trim() : ''
   const result = db
     .prepare(
       `UPDATE central_execution_commands
        SET delivery_state=?,completed_at=CURRENT_TIMESTAMP,
            decision_reason=CASE WHEN ?!='' THEN ? ELSE decision_reason END,
+           stage=CASE WHEN ?!='' THEN ? ELSE stage END,
+           stage_updated_at=CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE stage_updated_at END,
            updated_at=CURRENT_TIMESTAMP
        WHERE id=? AND delivery_state IN ('issued','delivered','acknowledged','started')`,
     )
-    .run(nextState, cleanReason, cleanReason, row.id)
+    .run(
+      nextState,
+      cleanReason,
+      cleanReason,
+      cleanFinalStage,
+      cleanFinalStage,
+      cleanFinalStage,
+      row.id,
+    )
   if (result.changes !== 1) {
     throw new Error(
       `Falha ao finalizar comando central ${row.commandUid} do trabalho #${jobId} (changes=${result.changes}).`,
