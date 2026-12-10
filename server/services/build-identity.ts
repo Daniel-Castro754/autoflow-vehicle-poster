@@ -470,11 +470,14 @@ export function inferFailureDomain(evidence: {
         'unavailable',
         'platform_restricted',
         'permission_denied',
+        'permission_unverified',
         'limit_reached',
       ].includes(String(item?.status || '')),
     )
-    const hasUnknownControl = outcomes.some(
-      (item) => String(item?.status || '') === 'confirmation_unknown',
+    const hasUnknownControl = outcomes.some((item) =>
+      ['confirmation_unknown', 'list_incomplete', 'selection_unverified'].includes(
+        String(item?.status || ''),
+      ),
     )
     if (hasIdentityIssue) return 'audience_identity'
     if (hasUnknownControl) return 'engine'

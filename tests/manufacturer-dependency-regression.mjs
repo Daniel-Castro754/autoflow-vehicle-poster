@@ -1396,8 +1396,8 @@ console.log(
   assert.deepEqual(plain(result.outcomes.map((outcome) => outcome.status)), [
     'confirmed',
     'confirmed',
-    'permission_denied',
-    'permission_denied',
+    'permission_unverified',
+    'permission_unverified',
     'not_found',
     'not_found',
   ])
@@ -1646,6 +1646,7 @@ console.log(
         stable: true,
         controlsConfirmed: true,
         stabilityObservations: 2,
+        hasGroupControls: 1,
       },
     },
   }

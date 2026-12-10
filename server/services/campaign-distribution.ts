@@ -7,6 +7,7 @@ import { profileCapacity, parseSqliteTimestamp } from './profile-capacity.ts'
 import { publicationReadinessIssues } from './publication-policy.ts'
 import { publicationMayExist } from './publication-evidence.ts'
 import { openResultConflict } from './result-conflicts.ts'
+import { fullHistoryPublicationMayExist } from './execution-reconciliation.ts'
 import {
   calculateListingHash,
   DuplicateListingHashError,
@@ -1168,6 +1169,7 @@ export function reconcileCampaignReservationsInTx(
   let reconciledCount = 0
   let fencedCount = 0
   const touchedCampaigns = new Set<string>()
+  const publicationRisk = new Map<number, boolean>()
 
   for (const row of activeRows) {
     const resExpMs = parseSqliteTimestamp(row.expiresAt)
@@ -1182,13 +1184,19 @@ export function reconcileCampaignReservationsInTx(
       continue
     }
 
-    const uncertain =
-      row.jobStatus !== null &&
-      (publicationMayExist({
-        publishAttemptAt: row.publishAttemptAt,
-        fillReport: row.fillReport,
-      }) ||
-        openResultConflict(db, row.organizationId, row.jobId))
+    if (!publicationRisk.has(row.jobId)) {
+      publicationRisk.set(
+        row.jobId,
+        row.jobStatus !== null &&
+          !['completed', 'removed'].includes(row.jobStatus) &&
+          fullHistoryPublicationMayExist(db, row.organizationId, row.jobId, {
+            status: row.jobStatus,
+            publishAttemptAt: row.publishAttemptAt,
+            fillReport: row.fillReport,
+          }),
+      )
+    }
+    const uncertain = publicationRisk.get(row.jobId) === true
 
     let nextResStatus: 'released' | 'completed' | 'expired' | 'fenced'
     let releaseReason: string
@@ -1304,6 +1312,7 @@ export function reserveCampaignGroupsForJobInTx(
   options: {
     groupTarget?: (group: { name: string; url: string }) => string
     now?: number
+    keepAssignedTargets?: boolean
   } = {},
 ): {
   hasCampaignAssignments: boolean
@@ -1360,16 +1369,16 @@ export function reserveCampaignGroupsForJobInTx(
        LEFT JOIN marketplace_group_profiles gp ON gp.organization_id=a.organization_id
          AND gp.group_id=a.group_id AND gp.social_account_id=?
        WHERE a.organization_id=? AND a.publication_job_id=? AND g.active=1
-         AND (
+         AND (?=1 OR (
            gp.availability_status='available'
            OR (
              COALESCE(gp.availability_status,'unknown') NOT IN ('unavailable','restricted')
              AND COALESCE(g.availability_status,'unknown') NOT IN ('unavailable','restricted')
            )
-         )
+         ))
        ORDER BY a.rank_position ASC, a.id ASC`,
     )
-    .all(accountId, organizationId, jobId) as Array<{
+    .all(accountId, organizationId, jobId, options.keepAssignedTargets ? 1 : 0) as Array<{
     id: number
     groupId: number
     groupKey: string
@@ -1421,7 +1430,11 @@ export function reserveCampaignGroupsForJobInTx(
 
   // If any planned group was momentarily locked by another concurrent profile, try substituting
   // the next highest-ranked unreserved eligible group for this account so concurrency never starves it.
-  if (skippedLockedGroupIds.length > 0 && reservedGroupIds.length < limit) {
+  if (
+    !options.keepAssignedTargets &&
+    skippedLockedGroupIds.length > 0 &&
+    reservedGroupIds.length < limit
+  ) {
     const ranked = rankGroupsForOrganization(db, organizationId, {
       accountIds: [accountId],
       nowMs: now,

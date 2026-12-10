@@ -876,6 +876,7 @@ console.log(
         controlsConfirmed: true,
         urlMatched: 1,
         stabilityObservations: 3,
+        hasGroupControls: 1,
       },
       groupOutcomes: [
         {
@@ -886,6 +887,7 @@ console.log(
           status: 'confirmed',
           identityMatched: true,
           availability: 'selected',
+          permission: 'allowed',
         },
         {
           expected: expectedGroups[1],
@@ -943,6 +945,7 @@ console.log(
         controlsConfirmed: true,
         urlMatched: 1,
         stabilityObservations: 3,
+        hasGroupControls: 1,
       },
       groupOutcomes: [],
     },

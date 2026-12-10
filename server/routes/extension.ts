@@ -23,12 +23,23 @@ import {
 } from '../services/central-orchestrator.ts'
 import { sanitizeBuildIdentity } from '../services/build-identity.ts'
 import {
+  audienceTargetKey,
+  canonicalGroupTarget,
+  groupOutcomeIdentityMethod,
+  matchesAuthorizedAudience,
+  readCampaignReservationTargets,
+  readCommandAudienceSnapshot,
+  readJobAudiencePlan,
+  recordProfileAudienceOutcomes,
+} from '../services/audience-plan.ts'
+import {
   abortDraftValidationInTx,
   completeDraftValidationInTx,
   evaluateDraftValidationReport,
   readPendingValidationRecord,
   readPriorRecoveryStateForCommand,
   resolveExpectedJobPhotoCount,
+  sanitizePublishGate,
 } from '../services/selector-recovery.ts'
 import {
   fullHistoryPublicationMayExist,
@@ -347,7 +358,15 @@ export async function handleExtensionRoute(
       accountId,
       auth.organizationId,
     )
-    recordConsumerState(db, auth.organizationId, accountId, body?.autoRun)
+    const syncPresence =
+      body?.autonomySync && typeof body.autonomySync === 'object'
+        ? (body.autonomySync as Record<string, unknown>)
+        : null
+    recordConsumerState(db, auth.organizationId, accountId, body?.autoRun, Date.now(), {
+      source: 'presence',
+      diagnostic: body?.diagnostic,
+      policyRevision: syncPresence?.receivedRevision,
+    })
     recordConsumerDecision(db, auth.organizationId, accountId, body?.diagnostic)
     try {
       persistConsumerHistory(
@@ -371,6 +390,9 @@ export async function handleExtensionRoute(
         organizationId: auth.organizationId,
         accountId,
         autoRun: typeof body?.autoRun === 'boolean' ? body.autoRun : null,
+        autoRunSource: 'presence',
+        policyRevision:
+          typeof syncPresence?.receivedRevision === 'number' ? syncPresence.receivedRevision : null,
         ...diagnostic,
       })
     // Protocol negotiation is advisory. Old clients keep the exact legacy
@@ -1229,6 +1251,36 @@ export async function handleExtensionRoute(
       })
       return send(res, 409, { error: 'O veículo foi vendido. A publicação foi interrompida.' })
     }
+    const snapshot =
+      typeof b.commandUid === 'string'
+        ? readCommandAudienceSnapshot(db, auth.organizationId, job.id, b.commandUid)
+        : {}
+    if (typeof snapshot.audienceTargetKey === 'string') {
+      const liveAudience = readJobAudiencePlan(db, auth.organizationId, job.accountId, job.id)
+      if (liveAudience.restriction || liveAudience.targetKey !== snapshot.audienceTargetKey)
+        return send(res, 409, {
+          error: 'O plano de audiência autorizado mudou.',
+          reason: 'audience_plan_changed',
+        })
+      if (liveAudience.campaignId !== null) {
+        const targets = readCampaignReservationTargets(
+          db,
+          auth.organizationId,
+          job.accountId,
+          job.id,
+          String(b.leaseToken || ''),
+          liveAudience.campaignId,
+        )
+        if (
+          targets.length !== liveAudience.requiredTargets.length ||
+          audienceTargetKey(targets) !== liveAudience.targetKey
+        )
+          return send(res, 409, {
+            error: 'A reserva da audiência expirou.',
+            reason: 'audience_reservation_conflict',
+          })
+      }
+    }
     recordJobEvent(auth.organizationId, job.id, 'publish_authorization_granted', null, {
       accountId: job.accountId,
       ...(typeof b.commandUid === 'string' && b.commandUid ? { commandUid: b.commandUid } : {}),
@@ -1337,6 +1389,47 @@ export async function handleExtensionRoute(
       if (openResultConflict(db, auth.organizationId, job.id)) {
         db.exec('ROLLBACK')
         return send(res, 409, { error: 'Resultado em conflito; revisão obrigatória.' })
+      }
+      const snapshot =
+        typeof b.commandUid === 'string'
+          ? readCommandAudienceSnapshot(db, auth.organizationId, job.id, b.commandUid)
+          : {}
+      if (typeof snapshot.audienceTargetKey === 'string') {
+        const liveAudience = readJobAudiencePlan(db, auth.organizationId, job.accountId, job.id)
+        const reserved =
+          liveAudience.campaignId === null
+            ? null
+            : readCampaignReservationTargets(
+                db,
+                auth.organizationId,
+                job.accountId,
+                job.id,
+                String(b.leaseToken || ''),
+                liveAudience.campaignId,
+              )
+        const reason =
+          liveAudience.restriction || liveAudience.targetKey !== snapshot.audienceTargetKey
+            ? 'audience_plan_changed'
+            : reserved &&
+                (reserved.length !== liveAudience.requiredTargets.length ||
+                  audienceTargetKey(reserved) !== liveAudience.targetKey)
+              ? 'audience_reservation_conflict'
+              : !matchesAuthorizedAudience(liveAudience.requiredTargets, incoming)
+                ? 'authorized_groups_not_confirmed'
+                : ''
+        if (reason) {
+          db.exec('ROLLBACK')
+          recordJobEvent(auth.organizationId, job.id, 'publish_authorization_rejected', null, {
+            accountId: job.accountId,
+            commandUid: b.commandUid,
+            documentId: String(b.documentId || ''),
+            reason,
+          })
+          return send(res, 409, {
+            error: 'A audiência autorizada precisa estar confirmada.',
+            reason,
+          })
+        }
       }
       const updated = db
         .prepare(
@@ -2909,12 +3002,20 @@ export async function handleExtensionRoute(
         ? (b.report as Record<string, unknown>)
         : {}
     const reportInput = Object.keys(nestedReport).length ? { ...nestedReport, ...b } : b
+    const validationInput =
+      b.draftValidation &&
+      typeof b.draftValidation === 'object' &&
+      !Array.isArray(b.draftValidation)
+        ? (b.draftValidation as Record<string, unknown>)
+        : {}
     const reportArray = (key: string, fallback: unknown[] = []) =>
       Array.isArray(reportInput[key])
         ? reportInput[key]
-        : Array.isArray(previousReport[key])
-          ? previousReport[key]
-          : fallback
+        : draftValidationCmd && Array.isArray(validationInput[key])
+          ? validationInput[key]
+          : latePublished && Array.isArray(previousReport[key])
+            ? previousReport[key]
+            : fallback
     const incomingNotFoundFields = Array.isArray(reportInput.notFoundFields)
       ? reportInput.notFoundFields.map(String).slice(0, 20)
       : []
@@ -2930,14 +3031,26 @@ export async function handleExtensionRoute(
       0,
       Math.min(
         20,
-        Math.trunc(Number(reportInput.groupsExpected ?? previousReport.groupsExpected) || 0),
+        Math.trunc(
+          Number(
+            reportInput.groupsExpected ??
+              validationInput.groupsExpected ??
+              (latePublished ? previousReport.groupsExpected : 0),
+          ) || 0,
+        ),
       ),
     )
     const groupsConfirmed = Math.max(
       0,
       Math.min(
         20,
-        Math.trunc(Number(reportInput.groupsConfirmed ?? previousReport.groupsConfirmed) || 0),
+        Math.trunc(
+          Number(
+            reportInput.groupsConfirmed ??
+              validationInput.groupsConfirmed ??
+              (latePublished ? previousReport.groupsConfirmed : 0),
+          ) || 0,
+        ),
       ),
     )
     const incomingBuild = sanitizeBuildIdentity(reportInput)
@@ -3089,14 +3202,23 @@ export async function handleExtensionRoute(
       selectedGroups: incomingSelectedGroups.map(String).slice(0, 20),
       groupOutcomes: incomingGroupOutcomes.slice(0, 20).map((item) => {
         const value = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
+        const expected = typeof value.expected === 'string' ? value.expected : ''
+        const targetKey = canonicalGroupTarget(expected)
+        const hasId = targetKey.startsWith('id:')
+        const observedName = typeof value.observedName === 'string' ? value.observedName : ''
         return {
-          expected: String(value.expected || '').slice(0, 240),
-          expectedGroupId: String(value.expectedGroupId || '').slice(0, 140),
-          observedGroupId: String(value.observedGroupId || '').slice(0, 140),
+          // Keep the complete identity when the display label would cut through the URL.
+          expected:
+            hasId && expected.length > 240
+              ? 'https://www.facebook.com/groups/' + targetKey.slice(3)
+              : expected,
+          expectedGroupId: typeof value.expectedGroupId === 'string' ? value.expectedGroupId : '',
+          observedGroupId: typeof value.observedGroupId === 'string' ? value.observedGroupId : '',
           status: String(value.status || '').slice(0, 32),
           identityMatched: value.identityMatched === true,
+          identityMethod: groupOutcomeIdentityMethod(value),
           availability: String(value.availability || '').slice(0, 32),
-          observedName: String(value.observedName || '').slice(0, 240),
+          observedName: hasId ? observedName.slice(0, 240) : observedName,
           permission: String(value.permission || '').slice(0, 24),
           failureReason: String(value.failureReason || '').slice(0, 64),
           durationMs:
@@ -3149,27 +3271,7 @@ export async function handleExtensionRoute(
               .slice(0, 8),
           }
         : {}),
-      ...(reportInput.publishGate &&
-      typeof reportInput.publishGate === 'object' &&
-      !Array.isArray(reportInput.publishGate)
-        ? {
-            publishGate: {
-              allowed: (reportInput.publishGate as Record<string, unknown>).allowed === true,
-              conditions:
-                (reportInput.publishGate as Record<string, unknown>).conditions &&
-                typeof (reportInput.publishGate as Record<string, unknown>).conditions === 'object'
-                  ? (reportInput.publishGate as Record<string, unknown>).conditions
-                  : {},
-              blockedReasons: Array.isArray(
-                (reportInput.publishGate as Record<string, unknown>).blockedReasons,
-              )
-                ? ((reportInput.publishGate as Record<string, unknown>).blockedReasons as unknown[])
-                    .map((item) => String(item).slice(0, 64))
-                    .slice(0, 20)
-                : [],
-            },
-          }
-        : {}),
+      publishGate: sanitizePublishGate(reportInput.publishGate),
       executionStage:
         typeof reportInput.executionStage === 'string' &&
         /^[a-z0-9_-]{1,40}$/.test(reportInput.executionStage.trim())
@@ -3244,12 +3346,13 @@ export async function handleExtensionRoute(
       const unobservableTargets = new Set(
         report.groupOutcomes
           .filter((item) => item.status === 'identity_unobservable')
-          .map((item) => item.expected),
+          .map((item) => canonicalGroupTarget(item.expected))
+          .filter(Boolean),
       )
       for (const target of latePublished ? [] : report.missingGroups) {
         // Do not penalize catalog failure_count when the group WAS visually present and only DOM ID
         // could not be observed (not proven absent or unavailable).
-        if (unobservableTargets.has(target)) continue
+        if (unobservableTargets.has(canonicalGroupTarget(target))) continue
         const parsed = parseGroupTarget(target),
           group = registeredGroups.find(
             (item) =>
@@ -3269,6 +3372,7 @@ export async function handleExtensionRoute(
       const unexpectedPublishInValidation = Boolean(
         report.published ||
         report.publishAttempted ||
+        report.clickDispatched ||
         b.unexpectedPublishSignal === true ||
         isPublicationResultUrl(incomingResultUrl) ||
         fullHistoryPublicationMayExist(db, auth.organizationId, job.id, job),
@@ -3306,25 +3410,15 @@ export async function handleExtensionRoute(
         draftValidationCmd.commandUid,
       )
       const executedSelectorVersion = sanitizeVersionToken(b.selectorConfigVersion)
-      const authorizedGroupTargets = (() => {
-        try {
-          const row = db
-            .prepare(
-              `SELECT details FROM publication_job_events
-               WHERE organization_id=? AND publication_job_id=? AND event_type='draft_validation_started'
-                 AND json_valid(details)=1 AND json_extract(details,'$.commandUid')=?
-               ORDER BY id DESC LIMIT 1`,
-            )
-            .get(auth.organizationId, job.id, draftValidationCmd.commandUid) as
-            { details: string } | undefined
-          const details = row?.details ? JSON.parse(row.details) : null
-          if (Array.isArray(details?.authorizedGroupTargets))
-            return details.authorizedGroupTargets.map(String).slice(0, 20)
-        } catch {
-          /* Missing command snapshot is not evidence of authorization. */
-        }
-        return []
-      })()
+      const audienceSnapshot = readCommandAudienceSnapshot(
+        db,
+        auth.organizationId,
+        job.id,
+        draftValidationCmd.commandUid,
+      )
+      const authorizedGroupTargets = Array.isArray(audienceSnapshot.authorizedGroupTargets)
+        ? audienceSnapshot.authorizedGroupTargets.map(String).slice(0, 20)
+        : []
       const verdict = evaluateDraftValidationReport(
         {
           ...report,
@@ -3333,7 +3427,7 @@ export async function handleExtensionRoute(
           diagnostics,
         },
         selectorHealth,
-        b.draftValidation,
+        { ...validationInput, groupOutcomes: report.groupOutcomes },
         {
           expectedPhotoCount,
           vehicleType: job.vehicleType,
@@ -3355,14 +3449,29 @@ export async function handleExtensionRoute(
           commandUid: draftValidationCmd.commandUid,
           documentId: draftValidationCmd.documentId,
           authorizedGroupTargets,
+          marketplaceOnlyAuthorized:
+            audienceSnapshot.audiencePlanSource === 'marketplace_only' &&
+            Array.isArray(audienceSnapshot.authorizedGroupTargets) &&
+            authorizedGroupTargets.length === 0,
         },
       )
       const preValidationStatus =
         job.recoveryState === 'validating_pending' ? 'pending' : 'awaiting_confirmation'
+      const draftTerminalStage = report.terminalStage || report.executionStage
       let outcome: ReturnType<typeof completeDraftValidationInTx>
       db.exec('BEGIN IMMEDIATE')
       let inTx = true
       try {
+        if (typeof audienceSnapshot.audienceTargetKey === 'string') {
+          const livePlan = readJobAudiencePlan(db, auth.organizationId, job.accountId, job.id)
+          if (livePlan.restriction || livePlan.targetKey !== audienceSnapshot.audienceTargetKey) {
+            verdict.passed = false
+            verdict.groupsSelectionConfirmed = false
+            verdict.failureDomain = 'audience_availability'
+            verdict.failureReason =
+              'O plano de audiência mudou ou ganhou uma restrição durante a validação.'
+          }
+        }
         if (
           selectorHealth.criticalTotal > 0 ||
           selectorHealth.missingFields.length > 0 ||
@@ -3383,11 +3492,11 @@ export async function handleExtensionRoute(
             extensionVersion: String(b.extensionVersion || '').slice(0, 30),
             selectorConfigVersion: executedSelectorVersion,
             draftValidation: verdict,
-            ...(b.draftValidation &&
-            typeof b.draftValidation === 'object' &&
-            !Array.isArray(b.draftValidation)
-              ? { rawDraftValidation: b.draftValidation }
-              : {}),
+            audiencePlan: {
+              source: audienceSnapshot.audiencePlanSource,
+              targetKey: audienceSnapshot.audienceTargetKey,
+              requiredCount: authorizedGroupTargets.length,
+            },
             executionIdentity: {
               commandUid: draftValidationCmd.commandUid,
               jobId: job.id,
@@ -3406,13 +3515,14 @@ export async function handleExtensionRoute(
           publicationDuplicateRisk,
           recordJobEvent,
         })
-        const draftTerminalStage =
-          report.terminalStage ||
-          (report.advanced
-            ? verdict.groupsStageRecognized
-              ? 'groups_validating'
-              : 'audience_ready'
-            : report.executionStage || '')
+        if (!outcome.aborted && verdict.groupsStageRecognized)
+          recordProfileAudienceOutcomes(
+            db,
+            auth.organizationId,
+            job.accountId,
+            authorizedGroupTargets,
+            report.groupOutcomes,
+          )
         completeExecutionCommand(
           db,
           auth.organizationId,
@@ -3446,6 +3556,8 @@ export async function handleExtensionRoute(
             locationOk: verdict.locationOk,
             photosOk: verdict.photosOk,
             groupsStageRecognized: verdict.groupsStageRecognized,
+            groupsSelectionConfirmed: verdict.groupsSelectionConfirmed,
+            failureDomain: verdict.failureDomain,
             circuitBreakerClosed: outcome.circuitBreakerClosed,
             recoveredJobIds: outcome.recoveredJobIds,
             aborted: Boolean(outcome.aborted),
@@ -3480,6 +3592,9 @@ export async function handleExtensionRoute(
           photosOk: verdict.photosOk,
           nativeFormValid: verdict.nativeFormValid,
           groupsStageRecognized: verdict.groupsStageRecognized,
+          groupsSelectionConfirmed: verdict.groupsSelectionConfirmed,
+          failureDomain: verdict.failureDomain || null,
+          terminalStage: draftTerminalStage || null,
           failureReason: verdict.failureReason || null,
         },
       })

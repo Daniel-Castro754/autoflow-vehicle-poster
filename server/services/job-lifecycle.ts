@@ -144,6 +144,7 @@ export function classifyUnresolvedJobBlocking(
   options?: {
     selectorRecoveryEligible?: boolean
     validationExhaustedOnCurrentBuild?: boolean
+    audienceBlocked?: boolean
   },
 ): UnresolvedJobDecision {
   const recoveryState = String(job.recoveryState || '')
@@ -235,7 +236,10 @@ export function classifyUnresolvedJobBlocking(
     !assessment.evidence.openConflict &&
     (assessment.evidence.vehicleSold ||
       recoveryState === 'isolated_exhausted' ||
-      (assessment.safeForSelectorRecovery && retriesExhausted))
+      (assessment.safeForSelectorRecovery &&
+        (retriesExhausted ||
+          options?.validationExhaustedOnCurrentBuild ||
+          options?.audienceBlocked)))
 
   if (canIsolate) {
     return {
@@ -248,9 +252,11 @@ export function classifyUnresolvedJobBlocking(
       blocking: 'isolatable_exhausted',
       blocksOtherVehicles: false,
       assessment,
-      reason: assessment.evidence.vehicleSold
-        ? `Trabalho #${job.id} refere-se a veículo vendido; isolado sem bloquear outros veículos do perfil.`
-        : `Trabalho #${job.id} falhou antes de qualquer tentativa de publicação (${job.retryCount}/${job.maxRetries} tentativas) e foi isolado sem bloquear outros veículos elegíveis.`,
+      reason: options?.audienceBlocked
+        ? 'Destinos obrigatórios indisponíveis para este trabalho. Outros veículos permanecem elegíveis.'
+        : assessment.evidence.vehicleSold
+          ? `Trabalho #${job.id} refere-se a veículo vendido; isolado sem bloquear outros veículos do perfil.`
+          : `Trabalho #${job.id} falhou antes de qualquer tentativa de publicação (${job.retryCount}/${job.maxRetries} tentativas) e foi isolado sem bloquear outros veículos elegíveis.`,
     }
   }
 

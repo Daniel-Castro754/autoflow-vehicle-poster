@@ -4,8 +4,8 @@
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   const randomDelay = (min, max) => sleep(min + Math.random() * (max - min))
-  const EXECUTION_ENGINE_VERSION = '2026.12.2'
-  const EVIDENCE_CONTRACT_VERSION = '2026.12.2'
+  const EXECUTION_ENGINE_VERSION = '2026.12.3'
+  const EVIDENCE_CONTRACT_VERSION = '2026.12.3'
   const buildInfo = globalThis.AUTOFLOW_EXTENSION_BUILD || null
   const selectorConfig = globalThis.AUTOFLOW_SELECTOR_CONFIG || {
     version: 'embedded',
@@ -4233,9 +4233,11 @@
       'list in more places',
       'publicar en mas lugares',
     ])
-    const hasGroupControls =
-      groupCheckboxes().length > 0 ||
-      /(?:ate|up to|hasta)\s+20\s+(?:grupos|groups|locais|places)/.test(pageText)
+    const groupControls = groupCheckboxes()
+    const hasGroupControls = groupControls.length > 0
+    const audienceBusy = [...groupControls, publishBtn.button].some((control) =>
+      Boolean(control?.closest?.('[aria-busy="true"]')),
+    )
     if (urlIsAudience) {
       const stageMounted = publishBtn.stateCode > 0 || hasGroupControls
       if (stageMounted) {
@@ -4246,6 +4248,7 @@
           headingMatched: groupsHeading ? 1 : 0,
           buttonState: publishBtn.stateCode,
           hasGroupControls,
+          audienceBusy,
           confirmationKind: 0,
         }
       }
@@ -4275,6 +4278,7 @@
         headingMatched: groupsHeading ? 1 : 0,
         buttonState: publishBtn.stateCode,
         hasGroupControls,
+        audienceBusy,
         confirmationKind: 0,
       }
     }
@@ -4345,7 +4349,9 @@
           ? inspectMarketplaceStage()
           : { stage: marketplaceStage(), hasGroupControls: false, buttonState: 0 }
       const controlsConfirmed =
-        stage.stage === 'groups' && (stage.hasGroupControls === true || stage.buttonState > 0)
+        stage.stage === 'groups' &&
+        !stage.audienceBusy &&
+        (stage.hasGroupControls === true || stage.buttonState > 0)
       if (!controlsConfirmed) {
         audienceObservation.signature = ''
         audienceObservation.stabilityObservations = 0
@@ -4464,11 +4470,8 @@
       let loadingTraced = false
       const advanced = await waitForDom(() => {
         if (isChallenge()) return false
-        const stage =
-          typeof inspectMarketplaceStage === 'function'
-            ? inspectMarketplaceStage()
-            : { stage: marketplaceStage() }
-        if (observeStableAudience()) return stage
+        const stableStage = observeStableAudience()
+        if (stableStage) return stableStage
         if (typeof setExecutionStage === 'function') setExecutionStage('audience_loading')
         if (!loadingTraced) {
           loadingTraced = true
@@ -4483,7 +4486,7 @@
         traceFn('stage_transition', { stage: 'audience_ready', stageStateCode: 5 })
         const stage =
           typeof inspectMarketplaceStage === 'function'
-            ? inspectMarketplaceStage()
+            ? advanced
             : { stage: marketplaceStage(), hasGroupControls: false, buttonState: 0, urlMatched: 0 }
         const evidence = {
           state: 'audience_ready',
@@ -4521,9 +4524,8 @@
       .map((part) => part.trim())
       .filter(Boolean)
     const urlPart =
-      parts.find((part) => /facebook\.com\/groups\//i.test(part)) ||
-      (/facebook\.com\/groups\//i.test(value) ? value : '')
-    const idMatch = urlPart.match(/facebook\.com\/groups\/([^/?#]+)/i)
+      parts.find((part) => /^https?:\/\/(?:www\.|m\.)?facebook\.com\/groups\//i.test(part)) || ''
+    const idMatch = urlPart.match(/\/groups\/([a-z0-9._-]+)(?=[/?#]|$)/i)
     const name = parts.find((part) => part !== urlPart) || (!urlPart ? value : '')
     return {
       raw: value,
@@ -4602,6 +4604,20 @@
     return Math.min(MAX_MARKETPLACE_GROUPS, Math.max(domChecked, uiCount))
   }
 
+  function hasUnexpectedSelectedGroups(expectedCount, outcomes) {
+    if (countSelectedGroups() > expectedCount) return true
+    const confirmed = outcomes.filter((outcome) => outcome.status === 'confirmed')
+    return readGroupRows().some(
+      (row) =>
+        checkboxState(row.checkbox) &&
+        !confirmed.some((outcome) =>
+          outcome.observedGroupId
+            ? row.distinctIds.length === 1 && row.observedGroupId === outcome.observedGroupId
+            : row.name === normalize(outcome.observedName) && row.distinctIds.length === 0,
+        ),
+    )
+  }
+
   function rowVisibleGroupLabel(row) {
     const rawLines = String(row?.innerText || row?.textContent || '')
       .split(/\r?\n/)
@@ -4622,7 +4638,12 @@
   }
 
   function rowRestrictionReason(row) {
-    const text = normalize(String(row?.innerText || row?.textContent || ''))
+    const text = normalize(
+      String(row?.innerText || row?.textContent || '')
+        .split(/\r?\n/)
+        .slice(1)
+        .join(' '),
+    )
     if (!text) return ''
     if (
       text.includes('somente administradores') ||
@@ -4642,11 +4663,8 @@
     return ''
   }
 
-  function groupRow(target) {
-    const matches = []
-    const sameNameDifferentIdentity = []
-    const visibleWithoutIdMatches = []
-    for (const checkbox of groupCheckboxes()) {
+  function readGroupRows(checkboxes = groupCheckboxes()) {
+    return checkboxes.flatMap((checkbox) => {
       let row = null
       let node = checkbox
       for (let depth = 0; node && depth < 9; depth++, node = node.parentElement) {
@@ -4657,11 +4675,13 @@
           if (node.querySelector('a[href*="/groups/"]')) break
         }
       }
-      if (!row) continue
+      if (!row) return []
       const link = row.querySelector('a[href*="/groups/"]')
       const href = String(link?.getAttribute?.('href') || '')
       const observedIds = [
-        href.match(/\/groups\/([^/?#]+)/i)?.[1],
+        href.match(
+          /^(?:https?:\/\/(?:www\.|m\.)?facebook\.com)?\/groups\/([a-z0-9._-]+)(?=[/?#]|$)/i,
+        )?.[1],
         row.getAttribute?.('data-group-id'),
         checkbox.getAttribute?.('data-group-id'),
       ]
@@ -4679,50 +4699,33 @@
         checkbox.getAttribute?.('aria-label') ||
         rowVisibleGroupLabel(row) ||
         ''
-      const cleanRawName = String(rawName).trim()
-      const observedName = normalize(cleanRawName)
-      const idMatch = Boolean(target.groupId && observedGroupId === target.groupId)
-      const nameMatch = Boolean(
-        !target.groupId && observedName && observedName === target.normalizedName,
-      )
-      if (distinctIds.length > 1) {
-        if (idMatch || nameMatch || observedName === target.normalizedName) {
-          sameNameDifferentIdentity.push({
-            checkbox,
-            row,
-            observedGroupId,
-            observedName: cleanRawName,
-          })
-        }
-        continue
-      }
-      if (idMatch || nameMatch) {
-        matches.push({ checkbox, row, observedGroupId, observedName: cleanRawName })
-      } else if (target.groupId && observedName && observedName === target.normalizedName) {
-        if (observedGroupId && observedGroupId !== target.groupId) {
-          sameNameDifferentIdentity.push({
-            checkbox,
-            row,
-            observedGroupId,
-            observedName: cleanRawName,
-          })
-        } else if (!observedGroupId) {
-          // Group is visually present with exact normalized name, but DOM exposes no group ID/link.
-          // NEVER treat visual presence as identity proof; report explicitly as identity_unobservable.
-          visibleWithoutIdMatches.push({
-            checkbox,
-            row,
-            observedGroupId: '',
-            observedName: cleanRawName,
-          })
-        }
-      }
-    }
-    if (sameNameDifferentIdentity.length) {
-      return { identityMismatch: true, candidates: sameNameDifferentIdentity }
-    }
+      const observedName = String(rawName).trim()
+      return [
+        {
+          checkbox,
+          row,
+          distinctIds,
+          observedGroupId,
+          observedName,
+          name: normalize(observedName),
+        },
+      ]
+    })
+  }
+
+  function groupRow(target, rows = readGroupRows()) {
+    const sameName = rows.filter((item) => item.name && item.name === target.normalizedName)
+    const matches = target.groupId
+      ? rows.filter((item) => item.distinctIds.includes(target.groupId))
+      : sameName
+    if (matches.some((item) => item.distinctIds.length > 1))
+      return { identityMismatch: true, candidates: matches }
     if (matches.length === 1) return matches[0]
     if (matches.length > 1) return { ambiguous: true, candidates: matches }
+    const sameNameDifferentIdentity = sameName.filter((item) => item.observedGroupId)
+    if (sameNameDifferentIdentity.length)
+      return { identityMismatch: true, candidates: sameNameDifferentIdentity }
+    const visibleWithoutIdMatches = sameName.filter((item) => !item.observedGroupId)
     if (visibleWithoutIdMatches.length === 1) {
       return { identityUnobservable: true, candidates: visibleWithoutIdMatches }
     }
@@ -4736,8 +4739,7 @@
     return null
   }
 
-  function groupsScroller() {
-    const checkboxes = groupCheckboxes()
+  function groupsScroller(checkboxes = groupCheckboxes()) {
     const isScrollableY = (el) => {
       if (!el || !visible(el) || el.scrollHeight <= el.clientHeight + 16) return false
       if (typeof getComputedStyle === 'function') {
@@ -4883,7 +4885,7 @@
     let availabilityStatus = 'available'
     if (restricted) availabilityStatus = 'restricted'
     else if (!checkboxState(checkbox) && checkboxDisabled(checkbox))
-      availabilityStatus = capReached ? 'available' : 'unavailable'
+      availabilityStatus = capReached ? 'available' : 'unknown'
     return {
       row,
       data: {
@@ -4944,305 +4946,335 @@
     return [...accumulator.values()]
   }
 
+  function audienceViewport() {
+    const controls = groupCheckboxes()
+    const scroller = groupsScroller(controls)
+    const rows = readGroupRows(controls)
+    const busy =
+      scroller?.getAttribute?.('aria-busy') === 'true' ||
+      Boolean(scroller?.querySelector?.('[aria-busy="true"],[role="progressbar"]')) ||
+      controls.some((control) => Boolean(control.closest?.('[aria-busy="true"]')))
+    const signature = JSON.stringify([busy, rows.map((row) => [row.distinctIds, row.name])])
+    return { controls, scroller, rows, busy, signature }
+  }
+
   async function selectConfiguredGroups(groups, onObserve = null) {
-    const selected = [],
-      missing = [],
-      outcomes = []
-    let limitReached = false
+    const deadline = Date.now() + 50_000
     await waitForDom(() => groupCheckboxes().length > 0, 5000)
-    try {
-      onObserve?.()
-    } catch {
-      /* complementary */
-    }
     const existingSelected = countSelectedGroups()
-    const seen = new Set()
-    const targets = []
-    for (const configured of groups) {
-      const target = groupTarget(configured)
-      const key = normalize(target.groupId) || target.normalizedName || normalize(target.raw)
-      if (!key || seen.has(key)) continue
-      seen.add(key)
-      targets.push(target)
-      if (targets.length >= MAX_MARKETPLACE_GROUPS) break
+    const targets = new Map()
+    for (const target of groups.map(groupTarget)) {
+      const key = target.groupId ? 'id:' + target.groupId : 'name:' + target.normalizedName
+      if (!targets.has(key) && key !== 'name:') targets.set(key, target)
+      if (targets.size >= MAX_MARKETPLACE_GROUPS) break
     }
-    const unresolved = new Map(targets.map((target) => [target.raw, target]))
-    const groupStartedAt = new Map(targets.map((target) => [target.raw, Date.now()]))
-    let scroller = groupsScroller()
+    const linkedNames = new Set(
+      [...targets.values()]
+        .filter((target) => target.groupId)
+        .map((target) => target.normalizedName),
+    )
+    const ambiguousNames = new Set(
+      [...targets.values()]
+        .filter((target) => !target.groupId && linkedNames.has(target.normalizedName))
+        .map((target) => target.normalizedName),
+    )
+    const outcomes = new Map()
+    const selectedIdentities = new Set()
+    const hints = new Map()
+    const startedAt = Date.now()
     let scrollOperations = 0
-    let lastTop = -1
-    if (scroller) scroller.scrollTop = 0
-    const addOutcome = (target, outcome) => {
-      outcomes.push({
-        expected: target.raw,
-        expectedGroupId: target.groupId || '',
-        durationMs: Math.min(600000, Date.now() - (groupStartedAt.get(target.raw) || Date.now())),
-        scrollOperations,
-        ...outcome,
-      })
-    }
-    const inspectUnresolved = () =>
-      [...unresolved.values()].some((target) => {
-        const result = groupRow(target)
-        return Boolean(result)
-      })
-    let matchedByIdCount = 0
-    let visibleWithoutIdCount = 0
-    let ambiguousCount = 0
-    let restrictedCount = 0
-    let maxVisibleCheckboxes = groupCheckboxes().length
-    for (let attempt = 0; attempt < 90 && unresolved.size > 0; attempt++) {
-      if (executionCancelled) break
-      maxVisibleCheckboxes = Math.max(maxVisibleCheckboxes, groupCheckboxes().length)
-      for (const target of [...unresolved.values()]) {
-        const match = groupRow(target)
-        if (!match) continue
-        unresolved.delete(target.raw)
-        if (match.ambiguous) {
-          ambiguousCount++
-          missing.push(target.raw)
-          addOutcome(target, {
-            observedName: match.candidates?.[0]?.observedName || '',
-            observedGroupId: match.candidates?.[0]?.observedGroupId || '',
-            status: 'ambiguous_identity',
-            identityMatched: false,
-            availability: match.identityUnobservable ? 'visible_unverified' : 'ambiguous',
-            permission: 'unverified',
-            failureReason: match.identityUnobservable
-              ? 'ambiguous_group_name_without_dom_id'
-              : 'identity_ambiguous',
-          })
-          continue
-        }
-        if (match.identityUnobservable) {
-          visibleWithoutIdCount++
-          missing.push(target.raw)
-          const restricted = Boolean(rowRestrictionReason(match.candidates?.[0]?.row))
-          addOutcome(target, {
-            observedName: match.candidates?.[0]?.observedName || '',
-            observedGroupId: '',
-            status: 'identity_unobservable',
-            identityMatched: false,
-            availability: restricted ? 'restricted' : 'visible_unverified',
-            permission: restricted ? 'denied' : 'unverified',
-            failureReason: 'dom_group_id_missing',
-          })
-          continue
-        }
-        if (match.identityMismatch) {
-          missing.push(target.raw)
-          addOutcome(target, {
-            observedName: match.candidates?.[0]?.observedName || '',
-            observedGroupId: match.candidates?.[0]?.observedGroupId || '',
-            status: 'identity_mismatch',
-            identityMatched: false,
-            availability: 'identity_conflict',
-            permission: 'unknown',
-            failureReason: 'identity_mismatch',
-          })
-          continue
-        }
-        if (checkboxState(match.checkbox) && !checkboxDisabled(match.checkbox)) {
-          matchedByIdCount++
-          selected.push(target.raw)
-          addOutcome(target, {
-            observedGroupId: match.observedGroupId || '',
-            observedName: match.observedName || '',
-            status: 'confirmed',
-            identityMatched: true,
-            availability: 'selected',
-            permission: 'allowed',
-            failureReason: '',
-          })
-          continue
-        }
-        const atGroupCap = countSelectedGroups() >= MAX_MARKETPLACE_GROUPS
-        const controlDisabled = checkboxDisabled(match.checkbox)
-        const restriction = rowRestrictionReason(match.row)
-        if (atGroupCap || controlDisabled) {
-          if (atGroupCap) limitReached = true
-          if (restriction || (controlDisabled && !atGroupCap)) restrictedCount++
-          missing.push(target.raw)
-          const outcomeStatus =
-            atGroupCap && !restriction
-              ? 'limit_reached'
-              : restriction
-                ? 'platform_restricted'
-                : 'permission_denied'
-          addOutcome(target, {
-            observedGroupId: match.observedGroupId || '',
-            observedName: match.observedName || '',
-            status: outcomeStatus,
-            identityMatched: true,
-            availability:
-              outcomeStatus === 'limit_reached'
-                ? 'limit'
-                : outcomeStatus === 'platform_restricted'
-                  ? 'restricted'
-                  : 'disabled',
-            permission: outcomeStatus === 'limit_reached' ? 'allowed' : 'denied',
-            failureReason:
-              outcomeStatus === 'limit_reached'
-                ? 'limit_reached'
-                : restriction || 'permission_denied',
-          })
-          continue
-        }
-        match.row.scrollIntoView({ block: 'center', behavior: 'auto' })
-        await sleep(180)
-        firePointerClick(match.checkbox)
-        await waitForDom(() => {
-          const current = groupRow(target)
-          return (
-            current &&
-            !current.ambiguous &&
-            !current.identityMismatch &&
-            !current.identityUnobservable &&
-            checkboxState(current.checkbox)
-          )
-        }, 1500)
-        const finalMatch = groupRow(target)
-        if (
-          finalMatch &&
-          !finalMatch.ambiguous &&
-          !finalMatch.identityMismatch &&
-          !finalMatch.identityUnobservable &&
-          !checkboxDisabled(finalMatch.checkbox) &&
-          checkboxState(finalMatch.checkbox)
-        ) {
-          matchedByIdCount++
-          selected.push(target.raw)
-          addOutcome(target, {
-            observedGroupId: finalMatch.observedGroupId || '',
-            observedName: finalMatch.observedName || '',
-            status: 'confirmed',
-            identityMatched: true,
-            availability: 'selected',
-            permission: 'allowed',
-            failureReason: '',
-          })
-        } else {
-          missing.push(target.raw)
-          addOutcome(target, {
-            observedGroupId: finalMatch?.observedGroupId || '',
-            observedName: finalMatch?.observedName || match.observedName || '',
-            status: 'confirmation_unknown',
-            identityMatched: Boolean(
-              finalMatch &&
-              !finalMatch.ambiguous &&
-              !finalMatch.identityMismatch &&
-              !finalMatch.identityUnobservable,
-            ),
-            availability: 'unknown_state',
-            permission: 'unknown',
-            failureReason: 'checkbox_state_unconfirmed',
-          })
-        }
-      }
-      if (unresolved.size === 0) break
-      scroller = groupsScroller()
-      if (!scroller) break
-      const before = scroller.scrollTop
-      const prevCheckboxCount = groupCheckboxes().length
-      scroller.scrollTop = Math.min(
-        scroller.scrollHeight,
-        scroller.scrollTop + Math.max(180, scroller.clientHeight * 0.58),
-      )
-      scrollOperations++
+    let maxVisibleCheckboxes = 0
+    let scrollerFound = false
+    let limitReached = false
+
+    const canScan = () => !executionCancelled && Date.now() < deadline && scrollOperations < 90
+    const scrollTo = (scroller, top) => {
+      scroller.scrollTop = top
       scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
-      if (scroller.scrollTop === before || scroller.scrollTop === lastTop) break
-      await waitForDom(
-        () => inspectUnresolved() || groupCheckboxes().length !== prevCheckboxCount,
-        180,
-      )
+      scrollOperations++
+    }
+    const noteViewport = (viewport) => {
+      maxVisibleCheckboxes = Math.max(maxVisibleCheckboxes, viewport.controls.length)
+      scrollerFound ||= Boolean(viewport.scroller)
       try {
         onObserve?.()
       } catch {
-        /* complementary */
+        /* Complementary telemetry cannot interrupt selection. */
       }
-      lastTop = scroller.scrollTop
     }
-    const notFoundCount = unresolved.size
-    for (const target of unresolved.values()) {
-      missing.push(target.raw)
-      addOutcome(target, {
-        observedName: '',
-        observedGroupId: '',
-        status: 'not_found',
-        identityMatched: false,
-        availability: 'not_visible_or_unavailable',
-        permission: 'unknown',
-        failureReason: 'not_in_visible_list',
+    async function scan(visit) {
+      let viewport = audienceViewport()
+      if (viewport.scroller?.scrollTop > 0) {
+        scrollTo(viewport.scroller, 0)
+        await waitForDom(() => audienceViewport().signature !== viewport.signature, 240)
+      }
+      while (canScan()) {
+        viewport = audienceViewport()
+        const { scroller, signature, busy } = viewport
+        const before = scroller?.scrollTop ?? 0
+        const bottom = Math.max(0, (scroller?.scrollHeight ?? 0) - (scroller?.clientHeight ?? 0))
+        noteViewport(viewport)
+        if (!busy && (await visit(viewport.rows))) return true
+        if (!canScan()) break
+        const changed = () => {
+          const current = audienceViewport()
+          return (
+            current.signature !== signature ||
+            current.scroller !== scroller ||
+            (current.scroller?.scrollHeight ?? 0) - (current.scroller?.clientHeight ?? 0) !== bottom
+          )
+        }
+        if (busy) {
+          if (!(await waitForDom(changed, 1600))) return false
+        } else if (scroller && before + 1 < bottom) {
+          scrollTo(scroller, Math.min(bottom, before + Math.max(32, scroller.clientHeight * 0.65)))
+          if (scroller.scrollTop <= before && !(await waitForDom(changed, 750))) return false
+          await waitForDom(changed, 300)
+        } else if (!(await waitForDom(changed, 850))) {
+          return true
+        }
+      }
+      return false
+    }
+
+    const namedTargets = new Set(
+      [...targets.values()]
+        .filter((target) => !target.groupId && !ambiguousNames.has(target.normalizedName))
+        .map((target) => target.normalizedName),
+    )
+    const nameIdentities = new Map()
+    const nameScanComplete =
+      namedTargets.size === 0 ||
+      (await scan((rows) => {
+        for (const item of rows) {
+          if (!namedTargets.has(item.name)) continue
+          const identities = nameIdentities.get(item.name) || new Set()
+          identities.add(item.observedGroupId || item.checkbox)
+          nameIdentities.set(item.name, identities)
+        }
+        return false
+      }))
+
+    const record = (target, item, status, availability, permission, failureReason = '') => {
+      const identityMethod = item?.checkbox ? (target.groupId ? 'id' : 'exact_name') : ''
+      outcomes.set(target.raw, {
+        expected: target.raw,
+        expectedGroupId: target.groupId,
+        observedGroupId: item?.observedGroupId || '',
+        observedName: item?.observedName || '',
+        status,
+        identityMethod,
+        identityMatched: Boolean(identityMethod),
+        availability,
+        permission,
+        failureReason,
+        durationMs: Math.min(600000, Date.now() - startedAt),
+        scrollOperations,
       })
     }
-    // A previously selected checkbox is not proof of its final state.
-    // Re-verify across visible controls (scrolling back through virtualized/long lists when
-    // needed) without clicking anything extra or inferring hidden state.
-    const verifiedFinal = new Set()
-    const checkVisibleSelected = () => {
-      for (const target of targets) {
-        if (verifiedFinal.has(target.raw) || !selected.includes(target.raw)) continue
-        const current = groupRow(target)
+    const discoveryComplete = await scan(async (rows) => {
+      for (const target of targets.values()) {
+        if (!canScan() || outcomes.has(target.raw)) continue
+        if (ambiguousNames.has(target.normalizedName)) {
+          record(
+            target,
+            null,
+            'ambiguous_identity',
+            'ambiguous',
+            'unknown',
+            'configured_name_conflict',
+          )
+          continue
+        }
+        const match = groupRow(target, rows)
+        if (!target.groupId && (nameIdentities.get(target.normalizedName)?.size || 0) > 1) {
+          hints.set(target.raw, { ambiguous: true, candidates: match?.candidates || [match] })
+          continue
+        }
+        if (!match?.checkbox || (!target.groupId && !nameScanComplete)) {
+          if (match) hints.set(target.raw, match)
+          continue
+        }
+        // Scrolling and a preceding selection can replace or reorder the controls.
+        const current = groupRow(target, audienceViewport().rows)
+        if (!current?.checkbox) continue
+        const observedIdentity = current.observedGroupId || current.checkbox
+        if (selectedIdentities.has(observedIdentity)) {
+          hints.set(target.raw, { ambiguous: true, candidates: [current] })
+          continue
+        }
+        const restriction = rowRestrictionReason(current.row)
+        const atCap =
+          !checkboxState(current.checkbox) && countSelectedGroups() >= MAX_MARKETPLACE_GROUPS
+        if (restriction || checkboxDisabled(current.checkbox) || atCap) {
+          limitReached ||= atCap
+          if (restriction)
+            record(target, current, 'platform_restricted', 'restricted', 'denied', restriction)
+          else if (atCap)
+            record(target, current, 'limit_reached', 'limit', 'unknown', 'limit_reached')
+          else
+            record(
+              target,
+              current,
+              'permission_unverified',
+              'disabled',
+              'unknown',
+              'checkbox_disabled',
+            )
+          continue
+        }
+        if (!checkboxState(current.checkbox)) {
+          current.row.scrollIntoView({ block: 'center', behavior: 'auto' })
+          const live = audienceViewport()
+          const liveMatch = groupRow(target, live.rows)
+          if (
+            live.busy ||
+            !liveMatch?.checkbox ||
+            checkboxDisabled(liveMatch.checkbox) ||
+            rowRestrictionReason(liveMatch.row)
+          )
+            continue
+          if (!checkboxState(liveMatch.checkbox)) firePointerClick(liveMatch.checkbox)
+          await waitForDom(() => {
+            const viewport = audienceViewport()
+            const selected = groupRow(target, viewport.rows)
+            return !viewport.busy && selected?.checkbox && checkboxState(selected.checkbox)
+          }, 1500)
+        }
+        const final = audienceViewport()
+        const selected = groupRow(target, final.rows)
         if (
-          current &&
-          !current.ambiguous &&
-          !current.identityMismatch &&
-          !checkboxDisabled(current.checkbox) &&
-          checkboxState(current.checkbox)
+          !final.busy &&
+          selected?.checkbox &&
+          checkboxState(selected.checkbox) &&
+          !checkboxDisabled(selected.checkbox) &&
+          !rowRestrictionReason(selected.row)
         ) {
-          verifiedFinal.add(target.raw)
+          selectedIdentities.add(selected.observedGroupId || selected.checkbox)
+          record(target, selected, 'confirmed', 'selected', 'allowed')
+        } else {
+          record(
+            target,
+            selected,
+            'confirmation_unknown',
+            'unknown_state',
+            'unknown',
+            'checkbox_state_unconfirmed',
+          )
         }
       }
+      return outcomes.size === targets.size
+    })
+
+    const verified = new Set()
+    const checkConfirmed = (rows) => {
+      let allVerified = true
+      for (const target of targets.values()) {
+        if (outcomes.get(target.raw)?.status !== 'confirmed' || verified.has(target.raw)) continue
+        const current = groupRow(target, rows)
+        if (
+          current?.checkbox &&
+          checkboxState(current.checkbox) &&
+          !checkboxDisabled(current.checkbox) &&
+          !rowRestrictionReason(current.row)
+        )
+          verified.add(target.raw)
+        else allVerified = false
+      }
+      return allVerified
     }
-    checkVisibleSelected()
-    if (verifiedFinal.size < selected.length) {
-      const scroller = groupsScroller()
-      if (scroller && scroller.scrollTop > 0) {
-        scroller.scrollTop = 0
-        scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
-        await sleep(120)
-        let prevTop = -1
-        for (let step = 0; step < 90 && verifiedFinal.size < selected.length; step++) {
-          checkVisibleSelected()
-          if (verifiedFinal.size >= selected.length) break
-          const beforeTop = scroller.scrollTop
-          const delta = Math.max(240, Math.round(scroller.clientHeight * 0.7))
-          scroller.scrollTop = Math.min(scroller.scrollHeight, beforeTop + delta)
-          scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
-          await sleep(120)
-          if (scroller.scrollTop === beforeTop || scroller.scrollTop === prevTop) break
-          prevTop = scroller.scrollTop
-        }
+    const finalViewport = audienceViewport()
+    if (finalViewport.busy || !checkConfirmed(finalViewport.rows)) await scan(checkConfirmed)
+
+    for (const target of targets.values()) {
+      const outcome = outcomes.get(target.raw)
+      const hint = hints.get(target.raw)
+      const candidate = hint?.candidates?.[0] || null
+      const observation = candidate ? { ...candidate, checkbox: null } : null
+      if (outcome?.status === 'confirmed' && !verified.has(target.raw)) {
+        outcomes.set(target.raw, {
+          ...outcome,
+          status: 'selection_unverified',
+          availability: 'final_state_unknown',
+          permission: 'unknown',
+          failureReason: 'checkbox_state_unconfirmed',
+        })
+      } else if (outcome) {
+        continue
+      } else if (hint?.ambiguous) {
+        record(
+          target,
+          observation,
+          'ambiguous_identity',
+          'ambiguous',
+          'unknown',
+          hint.identityUnobservable ? 'ambiguous_group_name_without_dom_id' : 'identity_ambiguous',
+        )
+      } else if (hint?.identityMismatch) {
+        record(
+          target,
+          observation,
+          'identity_mismatch',
+          'identity_conflict',
+          'unknown',
+          'identity_mismatch',
+        )
+      } else if (hint?.identityUnobservable) {
+        const restriction = rowRestrictionReason(candidate?.row)
+        record(
+          target,
+          observation,
+          'identity_unobservable',
+          restriction ? 'restricted' : 'visible_unverified',
+          restriction ? 'denied' : 'unverified',
+          'dom_group_id_missing',
+        )
+      } else if (
+        maxVisibleCheckboxes === 0 ||
+        !discoveryComplete ||
+        (!target.groupId && !nameScanComplete)
+      ) {
+        record(
+          target,
+          observation,
+          'list_incomplete',
+          'unknown_state',
+          'unknown',
+          'audience_list_not_settled',
+        )
+      } else {
+        record(
+          target,
+          null,
+          'not_found',
+          'not_visible_or_unavailable',
+          'unknown',
+          'not_in_visible_list',
+        )
       }
     }
-    for (const target of targets) {
-      const index = selected.indexOf(target.raw)
-      if (index < 0 || verifiedFinal.has(target.raw)) continue
-      selected.splice(index, 1)
-      missing.push(target.raw)
-      const outcome = outcomes.find((item) => item.expected === target.raw)
-      if (outcome) {
-        outcome.status = 'selection_unverified'
-        outcome.identityMatched = false
-        outcome.availability = 'final_state_unknown'
-      }
-    }
+    const results = [...targets.values()].map(({ raw }) => outcomes.get(raw))
+    const confirmed = results.filter((item) => item.status === 'confirmed')
     return {
-      selected,
-      missing,
+      selected: confirmed.map((item) => item.expected),
+      missing: results.filter((item) => item.status !== 'confirmed').map((item) => item.expected),
+      outcomes: results,
       limitReached,
       existingSelected,
       selectedCount: countSelectedGroups(),
-      outcomes,
       observationSummary: {
         visibleCheckboxCount: maxVisibleCheckboxes,
-        scrollerFound: Boolean(scroller),
+        scrollerFound,
         scrollSteps: scrollOperations,
-        matchedByIdCount,
-        visibleWithoutIdCount,
-        ambiguousCount,
-        restrictedCount,
-        notFoundCount,
+        matchedByIdCount: confirmed.filter((item) => item.identityMethod === 'id').length,
+        matchedByNameCount: confirmed.filter((item) => item.identityMethod === 'exact_name').length,
+        visibleWithoutIdCount: results.filter((item) => item.status === 'identity_unobservable')
+          .length,
+        ambiguousCount: results.filter((item) => item.status === 'ambiguous_identity').length,
+        restrictedCount: results.filter((item) => item.permission === 'denied').length,
+        notFoundCount: results.filter((item) => item.status === 'not_found').length,
+        incompleteCount: results.filter((item) => item.status === 'list_incomplete').length,
+        discoveryComplete: discoveryComplete && maxVisibleCheckboxes > 0,
       },
     }
   }
@@ -7273,6 +7305,7 @@
         'Localização não confirmada após as tentativas de seleção e validação nativa do Facebook. O avanço foi bloqueado por segurança.',
       )
     let groupsReady = !validationOnly && !automation.fillGroups
+    let unexpectedGroupsSelected = false
     if (automation.autoAdvance) {
       const recheckTransmission = async () => {
         const control = findTransmissionControl()
@@ -7350,8 +7383,12 @@
         flowIssues.push(
           'O Facebook não liberou a segunda etapa após as tentativas de preenchimento e correção.',
         )
-      const groupsRequired =
-        (typeof validationOnly !== 'undefined' && validationOnly) || automation.fillGroups
+      const groupsRequired = Boolean(
+        automation.fillGroups ||
+        (typeof validationOnly !== 'undefined' &&
+          validationOnly &&
+          automation.marketplaceOnlyAuthorized !== true),
+      )
       if (advanced && automation.fillGroups) {
         if (typeof setExecutionStage === 'function')
           setExecutionStage(validationOnly ? 'groups_validating' : 'selecting_groups')
@@ -7366,6 +7403,7 @@
           : []
         if (!configuredGroups.length) flowIssues.push('Nenhum grupo foi configurado.')
         else {
+          const groupScanStartedAt = Date.now()
           const groupResult = await selectConfiguredGroups(configuredGroups, observeGroups)
           selectedGroups = groupResult.selected
           missingGroups = groupResult.missing
@@ -7376,6 +7414,7 @@
             expected: Math.min(configuredGroups.length, MAX_MARKETPLACE_GROUPS),
             existingSelected: groupResult.existingSelected || 0,
             limitReached: groupResult.limitReached ? 1 : 0,
+            durationMs: Date.now() - groupScanStartedAt,
             ...(audienceObservationSummary
               ? {
                   visibleCheckboxCount: audienceObservationSummary.visibleCheckboxCount,
@@ -7389,10 +7428,18 @@
             flowIssues.push(
               'O limite de 20 grupos do Facebook foi atingido antes de concluir todos os grupos configurados.',
             )
+          else if (audienceObservationSummary?.incompleteCount > 0)
+            flowIssues.push('A lista de grupos não concluiu a descoberta dos destinos.')
           else if (missingGroups.length)
             flowIssues.push('A seleção de todos os grupos não foi confirmada.')
         }
         const collected = observeGroups()
+        if (
+          typeof audienceViewport === 'function' &&
+          !audienceViewport().busy &&
+          !executionCancelled
+        )
+          setExecutionStage('audience_ready')
         if (jobId && collected.length > 0) {
           // Complementary telemetry: fire-and-forget so metadata failures never block publication.
           void runtimeMessage({
@@ -7417,7 +7464,7 @@
           }).catch(() => {})
         }
       }
-      if (advanced && validationOnly && !automation.fillGroups)
+      if (advanced && validationOnly && groupsRequired && !automation.fillGroups)
         flowIssues.push('Nenhum grupo permitido foi configurado para validar a audiência.')
       const configuredGroupsForGate = Array.isArray(automation.targetGroups)
         ? automation.targetGroups.filter((item) => Boolean(String(item || '').trim()))
@@ -7426,12 +7473,19 @@
       const hasUnknownPermissionOrUnconfirmed = groupOutcomes.some(
         (item) => item && item.status !== 'confirmed',
       )
+      unexpectedGroupsSelected =
+        advanced &&
+        typeof hasUnexpectedSelectedGroups === 'function' &&
+        hasUnexpectedSelectedGroups(expectedTargetCount, groupOutcomes)
+      if (unexpectedGroupsSelected)
+        flowIssues.push('Há grupos selecionados fora do plano autorizado.')
       groupsReady =
-        !groupsRequired ||
-        (expectedTargetCount > 0 &&
-          selectedGroups.length >= expectedTargetCount &&
-          missingGroups.length === 0 &&
-          !hasUnknownPermissionOrUnconfirmed)
+        !unexpectedGroupsSelected &&
+        (!groupsRequired ||
+          (expectedTargetCount > 0 &&
+            selectedGroups.length === expectedTargetCount &&
+            missingGroups.length === 0 &&
+            !hasUnknownPermissionOrUnconfirmed))
       const fieldsReady =
         [...resultMap.values()].every((item) => item[1]) &&
         expectedImageCount > 0 &&
@@ -7440,14 +7494,15 @@
       // Quando a audiência/grupos é obrigatória, exigir confirmação positiva explícita de estabilidade
       // e controles montados (nunca aprovar quando audienceEvidence estiver ausente).
       // Para trabalhos legitimamente sem grupos (groupsRequired === false), preservar o fluxo normal.
-      const audienceStableForGate = groupsRequired
-        ? Boolean(
-            audienceEvidence &&
-            audienceEvidence.stable === true &&
-            audienceEvidence.controlsConfirmed === true,
-          )
-        : !audienceEvidence ||
-          (audienceEvidence.stable !== false && audienceEvidence.controlsConfirmed !== false)
+      const audienceStableForGate =
+        groupsRequired || automation.marketplaceOnlyAuthorized === true
+          ? Boolean(
+              audienceEvidence &&
+              audienceEvidence.stable === true &&
+              audienceEvidence.controlsConfirmed === true,
+            )
+          : !audienceEvidence ||
+            (audienceEvidence.stable !== false && audienceEvidence.controlsConfirmed !== false)
       const deadlineMsForGate = task.maxExecutionDeadlineAt
         ? Date.parse(task.maxExecutionDeadlineAt)
         : NaN
@@ -7537,6 +7592,16 @@
           if (id && !preStartItemIds.includes(id)) preStartItemIds.push(id)
         }
         const revalidateBeforeClick = () => {
+          if (typeof inspectMarketplaceStage === 'function') {
+            const liveStage = inspectMarketplaceStage()
+            if (liveStage.stage !== 'groups' || liveStage.audienceBusy)
+              return { ok: false, reason: 'audience_not_stable' }
+          }
+          if (
+            typeof hasUnexpectedSelectedGroups === 'function' &&
+            hasUnexpectedSelectedGroups(expectedTargetCount, groupOutcomes)
+          )
+            return { ok: false, reason: 'unexpected_groups_selected' }
           if (groupsRequired) {
             if (
               !audienceEvidence ||
@@ -7566,6 +7631,22 @@
               liveSelectedCount < expectedTargetCount
             ) {
               return { ok: false, reason: 'groups_selection_lost_before_click' }
+            }
+            if (typeof readGroupRows === 'function') {
+              const rows = readGroupRows()
+              if (
+                configuredGroupsForGate.some((configured) => {
+                  const match = groupRow(groupTarget(configured), rows)
+                  return Boolean(
+                    match &&
+                    (!match.checkbox ||
+                      !checkboxState(match.checkbox) ||
+                      checkboxDisabled(match.checkbox) ||
+                      rowRestrictionReason(match.row)),
+                  )
+                })
+              )
+                return { ok: false, reason: 'groups_selection_lost_before_click' }
             }
           }
           return { ok: true }
@@ -7862,6 +7943,8 @@
       missingGroups,
       published,
       flowIssues,
+      validationOnly,
+      groupsReady,
     })
     if (!jobId) return true
     trace('form_finished', { count: imageCount, expected: expectedImageCount })
@@ -7925,12 +8008,17 @@
       ),
       inputFound: Boolean(finalPhotoState?.inputFound),
     }
-    const transitionPending = [
-      'advance_dispatched',
-      'audience_loading',
-      'audience_mounted',
-      'groups_validating',
-    ].includes(currentExecutionStage)
+    const liveAudienceStage =
+      typeof inspectMarketplaceStage === 'function' ? inspectMarketplaceStage() : null
+    const transitionPending =
+      ['advance_dispatched', 'audience_loading', 'audience_mounted', 'groups_validating'].includes(
+        currentExecutionStage,
+      ) ||
+      Boolean(
+        liveAudienceStage?.audienceBusy ||
+        (currentExecutionStage === 'stage_transition_timeout' &&
+          liveAudienceStage?.urlMatched === 1),
+      )
     const groupsStageReached = Boolean(
       advanced && audienceEvidence?.stable === true && audienceEvidence.controlsConfirmed === true,
     )
@@ -7976,6 +8064,7 @@
           // partial group failure never causes a false contradiction with `advanced: true`.
           groupsStageRecognized: groupsStageReached,
           groupsSelectionComplete: Boolean(groupsReady),
+          unexpectedGroupsSelected,
           validationOnly,
           validationCompleted: true,
           validationTerminal: Boolean(
@@ -7987,12 +8076,16 @@
             controlsConfirmed: audienceEvidence?.controlsConfirmed === true,
             stabilityObservations: Number(audienceEvidence?.stabilityObservations) || 0,
             hasGroupControls: Number(audienceEvidence?.hasGroupControls) || 0,
-            buttonState: Number(audienceEvidence?.buttonState) || 0,
+            buttonState:
+              Number(liveAudienceStage?.buttonState ?? audienceEvidence?.buttonState) || 0,
             urlMatched: Number(audienceEvidence?.urlMatched) || 0,
             transitionPending,
           },
           tabCloseReason:
-            audienceEvidence?.stable === true && groupsReady
+            !transitionPending &&
+            audienceEvidence?.stable === true &&
+            groupsReady &&
+            flowIssues.length === 0
               ? 'audience_ready_groups_validated'
               : !transitionPending && (flowIssues.length > 0 || !advanced)
                 ? 'terminal_validation_failure'
@@ -8118,13 +8211,17 @@
           : `${flow.selectedGroups.length} grupo(s) selecionado(s).`,
       )
     else if (flow.advanced) details.push('Seleção automática de grupos desativada.')
-    if (flow.automation.autoPublish)
+    if (flow.validationOnly)
       details.push(
-        flow.published
-          ? 'Publicação confirmada.'
-          : 'Publicação automática interrompida; revise manualmente.',
+        flow.advanced && flow.groupsReady && !flow.flowIssues?.length
+          ? 'Rascunho verificado. Aguardando a decisão do servidor.'
+          : 'Validação do rascunho incompleta.',
       )
-    else details.push('Publicação final manual.')
+    else if (flow.automation.autoPublish)
+      details.push(
+        flow.published ? 'Publicação confirmada.' : 'Publicação automática interrompida.',
+      )
+    else details.push('Publicação automática desativada para esta execução.')
     if (flow.flowIssues?.length) details.push(flow.flowIssues.join(' '))
     const title = document.createElement('strong')
     title.style.cssText = 'display:block;margin-bottom:4px'

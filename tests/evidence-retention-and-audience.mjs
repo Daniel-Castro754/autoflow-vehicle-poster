@@ -219,6 +219,7 @@ function makeRichValidationReport({
       controlsConfirmed: true,
       urlMatched: 1,
       stabilityObservations: 3,
+      hasGroupControls: 1,
     },
     locationEvidence: {
       controlFound: true,
@@ -545,6 +546,7 @@ function assertEssentialEvidenceIntact(parsed, label, expectedJobId = 5) {
 
   // Tests 7, 13, 14: recordDraftValidationStartedInTx -> updateDraftValidationExpectedPhotosInTx -> completeDraftValidationInTx (failed)
   const f = makeRichValidationReport({ groupCount: 20, diagCount: 65 })
+  f.report.photoEvidence.executionBinding.jobId = jobId
   recordDraftValidationStartedInTx(db, {
     organizationId: orgId,
     accountId: accId,
@@ -664,7 +666,7 @@ console.log(
 const contentSource = readFileSync(join(process.cwd(), 'extension/content.js'), 'utf8')
 
 // Extract selectConfiguredGroups + groupRow + helpers in an isolated synthetic DOM context
-function runAudienceScenario(rowsSpec, targetGroups) {
+function runAudienceScenario(rowsSpec, targetGroups, { pages = null, hydrationMs = 0 } = {}) {
   let clickCount = 0
   let scrollEvents = 0
   const makeCheckbox = (rowSpec) => {
@@ -745,14 +747,18 @@ function runAudienceScenario(rowsSpec, targetGroups) {
     return { row, cb }
   })
 
+  let visibleRows = pages ? pages[0].map((index) => rowNodes[index]) : rowNodes
+  let hydration
+  let busy = false
   const scroller = {
     tagName: 'DIV',
     scrollTop: 0,
-    scrollHeight: 600,
+    scrollHeight: pages ? 900 : 600,
     clientHeight: 600,
     parentElement: null,
     closest: () => null,
-    querySelectorAll: (sel) => (sel.includes('checkbox') ? rowNodes.map((r) => r.cb) : []),
+    querySelector: () => (busy ? {} : null),
+    querySelectorAll: (sel) => (sel.includes('checkbox') ? visibleRows.map((r) => r.cb) : []),
     getBoundingClientRect: () => ({
       left: 10,
       top: 100,
@@ -763,6 +769,15 @@ function runAudienceScenario(rowsSpec, targetGroups) {
     }),
     dispatchEvent: () => {
       scrollEvents++
+      if (pages) {
+        clearTimeout(hydration)
+        busy = true
+        const page = scroller.scrollTop > 0 ? 1 : 0
+        hydration = setTimeout(() => {
+          visibleRows = pages[page].map((index) => rowNodes[index])
+          busy = false
+        }, hydrationMs)
+      }
       return true
     },
   }
@@ -774,8 +789,8 @@ function runAudienceScenario(rowsSpec, targetGroups) {
     scrollingElement: scroller,
     querySelector: () => null,
     querySelectorAll: (sel) => {
-      if (sel.includes('checkbox')) return rowNodes.map((r) => r.cb)
-      if (sel === 'div') return [scroller, ...rowNodes.map((r) => r.row)]
+      if (sel.includes('checkbox')) return visibleRows.map((r) => r.cb)
+      if (sel === 'div') return [scroller, ...visibleRows.map((r) => r.row)]
       return []
     },
     getElementById: () => null,
@@ -784,7 +799,7 @@ function runAudienceScenario(rowsSpec, targetGroups) {
   // Expose selectConfiguredGroups and publishListing for direct deterministic testing
   const instrumented = contentSource.replace(
     'window.__autoflowLoaded = true',
-    'window.__autoflowLoaded = true; globalThis.__TEST_EXPORTS = () => ({ selectConfiguredGroups, groupRow, publishListing });',
+    'window.__autoflowLoaded = true; globalThis.__TEST_EXPORTS = () => ({ selectConfiguredGroups, groupRow, publishListing, hasUnexpectedSelectedGroups });',
   )
   const sandbox = {
     window: { innerWidth: 1440, innerHeight: 900 },
@@ -832,6 +847,7 @@ function runAudienceScenario(rowsSpec, targetGroups) {
   return {
     runSelect: () => api.selectConfiguredGroups(targetGroups),
     publishListing: api.publishListing,
+    hasUnexpectedSelectedGroups: api.hasUnexpectedSelectedGroups,
     getClickCount: () => clickCount,
     getScrollEvents: () => scrollEvents,
   }
@@ -863,7 +879,7 @@ function runAudienceScenario(rowsSpec, targetGroups) {
         disabled: true,
         rowText: 'Grupo Restrito Admin\nSomente administradores podem publicar',
       },
-      // 5. Disabled without restriction text -> permission_denied
+      // 5. Disabled without restriction text -> permission remains unknown
       { label: 'Grupo Desabilitado Sem Motivo', href: '/groups/disabled-5/', disabled: true },
       // 6. Click rejected / unchecked -> confirmation_unknown
       { label: 'Grupo Clique Rejeitado', href: '/groups/click-fail-6/', rejectClick: true },
@@ -903,8 +919,8 @@ function runAudienceScenario(rowsSpec, targetGroups) {
     'Individual restricted group must NOT trigger global 20-group limitReached',
   )
 
-  // 4: Disabled without restriction text -> permission_denied
-  assert.equal(byId['disabled-5'].status, 'permission_denied')
+  assert.equal(byId['disabled-5'].status, 'permission_unverified')
+  assert.equal(byId['disabled-5'].permission, 'unknown')
 
   // 6: Unchecked / rejected click -> confirmation_unknown
   assert.equal(byId['click-fail-6'].status, 'confirmation_unknown')
@@ -919,7 +935,7 @@ function runAudienceScenario(rowsSpec, targetGroups) {
   assert.equal(result.selected.length, 1)
   assert.equal(result.observationSummary.visibleWithoutIdCount, 1)
   assert.equal(result.observationSummary.ambiguousCount, 1)
-  assert.equal(result.observationSummary.restrictedCount, 2)
+  assert.equal(result.observationSummary.restrictedCount, 1)
   assert.equal(result.observationSummary.notFoundCount, 1)
 
   // 13 & 14: Enabled Publish button in draft_validation MUST be blocked (validationOnly=true)
@@ -933,6 +949,159 @@ function runAudienceScenario(rowsSpec, targetGroups) {
   assert.equal(pubRes.clicked, false)
   assert.equal(pubRes.confirmed, false)
   assert.equal(pubRes.validationBlocked, true)
+}
+
+// A virtualized list can replace every checkbox without changing the visible count.
+// A same-name row at the top does not invalidate an exact ID found after hydration.
+{
+  const harness = runAudienceScenario(
+    [
+      { label: 'Clube de veículos', href: '/groups/homonym/' },
+      { label: 'Destino por nome' },
+      { label: 'Clube de veículos', href: '/groups/authorized/' },
+      { label: 'Outro destino' },
+    ],
+    ['Clube de veículos | https://www.facebook.com/groups/authorized', 'Destino por nome'],
+    {
+      pages: [
+        [0, 1],
+        [3, 2],
+      ],
+      hydrationMs: 420,
+    },
+  )
+  const result = await harness.runSelect()
+  assert.equal(result.selected.length, 2)
+  assert.equal(result.observationSummary.matchedByIdCount, 1)
+  assert.equal(result.observationSummary.matchedByNameCount, 1)
+  assert.equal(result.outcomes[0].observedGroupId, 'authorized')
+  assert.equal(result.outcomes[1].identityMethod, 'exact_name')
+  assert.equal(harness.getClickCount(), 2)
+
+  const duplicate = runAudienceScenario(
+    [
+      { label: 'Mesmo nome', href: '/groups/first/' },
+      { label: 'Mesmo nome', href: '/groups/second/' },
+    ],
+    ['Mesmo nome'],
+    { pages: [[0], [1]], hydrationMs: 420 },
+  )
+  const duplicateResult = await duplicate.runSelect()
+  assert.equal(duplicateResult.outcomes[0].status, 'ambiguous_identity')
+  assert.equal(duplicate.getClickCount(), 0)
+
+  const mixedIdentity = runAudienceScenario(
+    [
+      { label: 'Mesmo nome', href: '/groups/first/' },
+      { label: 'Mesmo nome', href: '/groups/second/' },
+    ],
+    ['Mesmo nome', 'Mesmo nome | https://www.facebook.com/groups/first'],
+  )
+  const mixedResult = await mixedIdentity.runSelect()
+  assert.deepEqual(
+    Array.from(mixedResult.outcomes, (item) => item.status),
+    ['ambiguous_identity', 'ambiguous_identity'],
+  )
+  assert.equal(mixedIdentity.getClickCount(), 0)
+}
+
+{
+  const harness = runAudienceScenario(
+    [{ label: 'Destino previamente marcado', href: '/groups/outside-plan/', checked: true }],
+    [],
+  )
+  assert.equal(harness.hasUnexpectedSelectedGroups(0, []), true)
+  assert.equal(
+    harness.hasUnexpectedSelectedGroups(1, [
+      {
+        status: 'confirmed',
+        observedGroupId: 'another-group',
+      },
+    ]),
+    true,
+  )
+  assert.equal(
+    harness.hasUnexpectedSelectedGroups(1, [
+      {
+        status: 'confirmed',
+        observedGroupId: 'outside-plan',
+      },
+    ]),
+    false,
+  )
+  assert.equal(harness.getClickCount(), 0)
+}
+
+{
+  const fixture = makeRichValidationReport({
+    groupCount: 20,
+    statusFn: () => 'confirmed',
+    diagCount: 120,
+  })
+  const longId = 'fleet-' + 'a'.repeat(90)
+  fixture.report.groupOutcomes[0] = {
+    ...fixture.report.groupOutcomes[0],
+    expected: 'Identidade longa | https://www.facebook.com/groups/' + longId,
+    expectedGroupId: longId,
+    observedGroupId: longId,
+  }
+  fixture.report.groupOutcomes[1] = {
+    ...fixture.report.groupOutcomes[1],
+    expected: 'Nome exato',
+    expectedGroupId: '',
+    observedGroupId: '',
+    observedName: 'Nome exato',
+  }
+  fixture.report.publishGate = {
+    allowed: false,
+    conditions: { autoPublish: false, groupsReady: true },
+    blockedReasons: ['validation_only'],
+  }
+  fixture.report.clickDispatched = false
+  fixture.report.publishNotClicked = true
+  fixture.report.diagnostics.push(
+    ...Array.from({ length: 25 }, () => ({ code: 'groups_checked', sample: '🚗'.repeat(400) })),
+  )
+  const stored = validationEvidenceJson(fixture.report)
+  const evidence = JSON.parse(stored)
+  assert.equal(evidence.compaction.storedBytes, Buffer.byteLength(stored))
+  assert.ok(evidence.compaction.storedBytes <= VALIDATION_EVIDENCE_MAX_BYTES)
+  assert.equal(evidence.groupOutcomes[0].observedGroupId, longId)
+  assert.equal(evidence.groupOutcomes[0].identityMethod, 'id')
+  assert.equal(evidence.groupOutcomes[1].identityMethod, 'exact_name')
+  assert.equal(evidence.audienceSummary.observedDomSummary.matchedByIdCount, 19)
+  assert.equal(evidence.audienceSummary.observedDomSummary.executorReportedMatchedByIdCount, 20)
+  assert.equal(evidence.publicationSignals.clickDispatched, false)
+  assert.equal(evidence.publicationSignals.publishNotClicked, true)
+  assert.equal(evidence.publishGate.conditions.groupsReady, true)
+}
+
+// Reproduce the three observed audience outcomes with the same field and photo evidence.
+for (const available of [0, 4, 17]) {
+  const fixture = makeRichValidationReport({
+    groupCount: 20,
+    statusFn: (index) => (index < available ? 'confirmed' : 'not_found'),
+  })
+  const verdict = evaluateDraftValidationReport(
+    fixture.report,
+    BASE_HEALTH,
+    fixture.rawDraftValidation,
+    {
+      expectedPhotoCount: 8,
+      vehicleType: 'Carro/picape',
+      commandPurpose: 'draft_validation',
+      jobId: 5,
+      commandUid: 'cmd_val27_repro',
+      documentId: 'doc_val27_01',
+      authorizedGroupTargets: fixture.groups,
+    },
+  )
+  assert.equal(verdict.passed, false)
+  assert.equal(verdict.nativeFormValid, true)
+  assert.equal(verdict.groupsStageRecognized, true)
+  assert.equal(verdict.groupsConfirmed, available)
+  assert.equal(verdict.audienceSummary.countsByPermission.unknown, 20 - available)
+  assert.equal(verdict.failureDomain, 'audience_availability')
 }
 
 // Tests 7, 8, 11, 12, 15, 16: Server verdict contract (forged counters, missing evidence, native valid + audience unconfirmed, failureDomain accuracy)

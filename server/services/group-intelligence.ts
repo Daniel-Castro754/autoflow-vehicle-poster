@@ -445,9 +445,15 @@ export function ingestGroupObservations(
       (organization_id,group_id,social_account_id,availability_status,last_seen_at,last_collected_at,last_member_count,last_member_count_raw,last_is_approximate,updated_at)
      VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
      ON CONFLICT(organization_id,group_id,social_account_id) DO UPDATE SET
-      availability_status=CASE WHEN excluded.availability_status!='unknown' THEN excluded.availability_status ELSE marketplace_group_profiles.availability_status END,
-      last_seen_at=excluded.last_seen_at,
-      last_collected_at=excluded.last_collected_at,
+      availability_status=CASE WHEN excluded.availability_status!='unknown'
+        AND (marketplace_group_profiles.last_collected_at IS NULL
+          OR datetime(excluded.last_collected_at)>=datetime(marketplace_group_profiles.last_collected_at))
+        THEN excluded.availability_status ELSE marketplace_group_profiles.availability_status END,
+      last_seen_at=MAX(excluded.last_seen_at,marketplace_group_profiles.last_seen_at),
+      last_collected_at=CASE WHEN excluded.availability_status!='unknown'
+        AND (marketplace_group_profiles.last_collected_at IS NULL
+          OR datetime(excluded.last_collected_at)>=datetime(marketplace_group_profiles.last_collected_at))
+        THEN excluded.last_collected_at ELSE marketplace_group_profiles.last_collected_at END,
       last_member_count=CASE WHEN excluded.last_member_count IS NOT NULL AND excluded.last_member_count>0 THEN excluded.last_member_count ELSE marketplace_group_profiles.last_member_count END,
       last_member_count_raw=CASE WHEN excluded.last_member_count IS NOT NULL AND excluded.last_member_count>0 THEN excluded.last_member_count_raw ELSE marketplace_group_profiles.last_member_count_raw END,
       last_is_approximate=CASE WHEN excluded.last_member_count IS NOT NULL AND excluded.last_member_count>0 THEN excluded.last_is_approximate ELSE marketplace_group_profiles.last_is_approximate END,

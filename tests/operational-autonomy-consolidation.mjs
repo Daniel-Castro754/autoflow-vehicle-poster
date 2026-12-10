@@ -76,6 +76,7 @@ function buildDraftPayload({
     status: 'confirmed',
     identityMatched: true,
     availability: 'selected',
+    permission: 'allowed',
   }))
   const report = {
     extensionVersion: '0.14.0',
@@ -141,6 +142,7 @@ function buildDraftPayload({
       state: 'audience_ready',
       stable: true,
       controlsConfirmed: true,
+      hasGroupControls: 1,
       urlMatched: 1,
       stabilityObservations: 3,
     },
@@ -412,8 +414,8 @@ function buildDraftPayload({
 
   // Scenario 29 & 30: Verify extension source contracts (build-info, stage separation, bounded dispatch_failed)
   const contentJs = readFileSync(join(process.cwd(), 'extension/content.js'), 'utf8')
-  assert.match(contentJs, /EXECUTION_ENGINE_VERSION\s*=\s*'2026\.12\.2'/)
-  assert.match(contentJs, /EVIDENCE_CONTRACT_VERSION\s*=\s*'2026\.12\.2'/)
+  assert.match(contentJs, /EXECUTION_ENGINE_VERSION\s*=\s*'2026\.12\.3'/)
+  assert.match(contentJs, /EVIDENCE_CONTRACT_VERSION\s*=\s*'2026\.12\.3'/)
   assert.match(contentJs, /groupsSelectionComplete/)
   assert.match(contentJs, /stage_transition_timeout/)
   const backgroundJs = readFileSync(join(process.cwd(), 'extension/background.js'), 'utf8')
@@ -604,7 +606,7 @@ try {
 
   // Ensure legacy autopilot/auto_publish are off before central management activation
   db.prepare(
-    'UPDATE organization_settings SET autopilot_enabled=0,auto_publish=0,daily_limit=20,execution_interval_minutes=0 WHERE organization_id=?',
+    'UPDATE organization_settings SET autopilot_enabled=0,auto_publish=0,fill_groups=1,daily_limit=20,execution_interval_minutes=0 WHERE organization_id=?',
   ).run(admin.user.organizationId)
 
   const sendPresence = async (accountId, instanceId, revision, extra = {}) =>
@@ -804,9 +806,7 @@ try {
     `UPDATE central_execution_commands SET delivery_state='revoked' WHERE command_uid=?`,
   ).run(danielPollOld.command.commandUid)
 
-  // --- SCENARIO 14: Daniel reloads extension with upgraded build (2026.12.2 engine/contract on 2026.12.6) ---
-  // Reset recovery_state so Daniel Job #5 enters draft_validation on the upgraded build!
-  db.prepare(`UPDATE publication_jobs SET recovery_state='' WHERE id=?`).run(danielJob5)
+  // --- SCENARIO 14: Daniel reloads extension with a relevant engine and evidence upgrade ---
   const danielPollUpgraded = await poll(
     daniel.id,
     'inst_daniel_001',

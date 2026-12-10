@@ -1064,7 +1064,7 @@ function buildStage2Dom(
   // Configure 22 authorized groups (mix of URL|Name and Name-only, plus duplicate of group #1).
   const configured = [
     'Grupo Veículos 1 | https://www.facebook.com/groups/grupo-veiculos-1',
-    'Grupo Veículos 1', // duplicate must be deduplicated
+    'Outro rótulo | https://www.facebook.com/groups/grupo-veiculos-1/', // same ID
     ...Array.from({ length: 21 }, (_, idx) => {
       const n = idx + 2
       return n % 2 === 0

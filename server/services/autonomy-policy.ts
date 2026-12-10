@@ -548,6 +548,17 @@ function profileExecutorDiagnostics(
   if (!blockReason && lastDecision?.decision.startsWith('blocked_')) {
     blockReason = lastDecision.reason
   }
+  if (
+    row.automationPaused &&
+    pauseOrigin === 'selector_circuit_breaker' &&
+    recovery.lastValidation?.status === 'failed' &&
+    ['audience_availability', 'audience_identity'].includes(
+      recovery.lastValidation.failureDomain || '',
+    ) &&
+    recovery.lastValidation.failureReason
+  ) {
+    blockReason = recovery.lastValidation.failureReason
+  }
 
   // Distinct evidence-backed operational diagnostics (never inferred solely from desired config).
   const authConfirmed = extensionConnected && authState === 'ok'

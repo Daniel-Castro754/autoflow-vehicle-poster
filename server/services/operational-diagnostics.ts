@@ -6,12 +6,13 @@ import {
   verifyExtensionDistributionSync,
 } from './build-identity.ts'
 import { classifyJobReconciliation } from './execution-reconciliation.ts'
+import { advisoryConsumerRunSamples } from './execution-diagnostics.ts'
 import { classifyUnresolvedJobBlocking } from './job-lifecycle.ts'
 import { inferIncidentTaxonomy } from './operational-incidents.ts'
 import { operationalHealth } from './operational-health.ts'
 import { classifyOperationalPublicationPhase } from './publication-evidence.ts'
 import { parseSqliteTimestamp } from './profile-capacity.ts'
-import { inspectValidationEvidenceIntegrity } from './selector-recovery.ts'
+import { inspectValidationEvidenceIntegrity, readJobFailureBuild } from './selector-recovery.ts'
 
 // Consolidated, strictly read-only operational diagnostics.
 // Never mutates database state, leases, policies, pauses, or incidents.
@@ -166,6 +167,7 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
       executionEngineVersion: job.executionEngineVersion || null,
       evidenceContractVersion: job.evidenceContractVersion || null,
       buildFingerprint: job.buildFingerprint || null,
+      failureBuild: readJobFailureBuild(db, organizationId, job.id),
     }
     if (job.status === 'error') {
       const exhausted = job.retryCount >= Math.max(1, job.maxRetries)
@@ -466,6 +468,21 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
     serverPaused: p.serverPaused,
     pauseOrigin: p.executor.pauseOrigin,
     extensionConnected: p.executor.extensionConnected,
+    executorReady: p.executor.authConfirmed && p.executor.protocolCompatible,
+    executionState: p.executor.executionState,
+    automationPaused:
+      p.serverPaused ||
+      Boolean(p.synchronization.localPause && p.synchronization.localPause !== 'none'),
+    automationBlocked: p.executor.profileBlocked,
+    consumerTelemetry: {
+      source:
+        autonomy.orchestrationMode === 'server_dispatched'
+          ? 'central_policy_application'
+          : 'legacy_consumer',
+      appliedRunning: p.application?.running ?? null,
+      appliedRevision: p.application?.revision ?? null,
+      advisorySamples: advisoryConsumerRunSamples(db, organizationId, p.accountId, nowMs),
+    },
     operationalState: p.executor.operationalState,
     availability: p.executor.availability,
     buildStatus: p.executor.buildStatus,
