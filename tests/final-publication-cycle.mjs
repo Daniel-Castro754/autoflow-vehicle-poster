@@ -6,7 +6,12 @@ import vm from 'node:vm'
 import { jpegBase64 } from './helpers/images.mjs'
 import { startTestServer, createApiClient } from './helpers/server.mjs'
 import { registerSqliteFunctions } from '../server/database/schema.ts'
-import { audienceTargetKey, readJobAudiencePlan } from '../server/services/audience-plan.ts'
+import {
+  audienceTargetKey,
+  canonicalGroupTarget,
+  readJobAudiencePlan,
+} from '../server/services/audience-plan.ts'
+import { createMarketplaceGroupService } from '../server/services/marketplace-groups.ts'
 import { consolidatedOperationalDiagnostics } from '../server/services/operational-diagnostics.ts'
 import {
   functionalBuildBudgetKey,
@@ -3174,7 +3179,10 @@ try {
     ).run(orgId, campaign, job10, vehicle10, danielAcc.id)
     const campaignTargets = []
     for (let index = 1; index <= 20; index++) {
-      const label = 'Grupo da campanha ' + index
+      const label =
+        index === 1
+          ? 'Vendas e classificados de veículos de cidades vizinhas '.repeat(5).trim()
+          : 'Grupo da campanha ' + index
       const key = 'campaign-recovery-' + index
       const url = 'https://www.facebook.com/groups/' + key
       const group = Number(
@@ -3396,21 +3404,28 @@ try {
     assert.equal(later.command, null)
     assert.match(later.reason, new RegExp('#' + job10))
 
-    // A fresh observation can reopen the same audience only for its own profile after cooldown.
-    insertAttempt.run(
-      orgId,
-      danielAcc.id,
-      job10,
-      'validation_10_same_plan',
-      expectedBuild.selectorConfigVersion,
-      'audience:' + audienceTargetKey(campaignTargets),
-    )
     db.prepare(
-      "UPDATE selector_recovery_validations SET completed_at=datetime('now','-25 hours') WHERE publication_job_id=?",
-    ).run(job10)
-    db.prepare(
-      "UPDATE selector_recovery_validations SET evidence_json=(SELECT evidence_json FROM selector_recovery_validations WHERE command_uid=?) WHERE command_uid='validation_10_same_plan'",
+      "UPDATE selector_recovery_validations SET completed_at=datetime('now','-26 hours') WHERE command_uid=?",
     ).run(candidate.command.commandUid)
+    // A later started validation can time out before observing any group.
+    const second = await poll(danielAcc.id, instance)
+    assert.equal(second.command?.jobId, job10)
+    await startAndBind(second.command, instance, 511, 'doc_campaign_timeout_10')
+    db.prepare(
+      "UPDATE publication_jobs SET execution_stage='groups_validating',execution_stage_updated_at=datetime('now','-10 minutes'),lease_expires_at=datetime('now','-1 minute') WHERE id=?",
+    ).run(job10)
+    expireStaleExecutionCommands(db, orgId)
+    const readValidation = db.prepare(
+      'SELECT status,failure_reason reason,evidence_json evidence FROM selector_recovery_validations WHERE command_uid=?',
+    )
+    const timedOut = readValidation.get(second.command.commandUid)
+    assert.equal(timedOut.status, 'aborted')
+    assert.equal(timedOut.reason, 'draft_validation_stage_timeout')
+    assert.equal(JSON.parse(timedOut.evidence).groupOutcomes, undefined)
+    assert.equal((await poll(danielAcc.id, instance)).command, null)
+    db.prepare(
+      "UPDATE selector_recovery_validations SET completed_at=datetime('now','-25 hours') WHERE command_uid=?",
+    ).run(second.command.commandUid)
     const firstGroup = db
       .prepare(
         "SELECT id FROM marketplace_groups WHERE organization_id=? AND group_key='campaign-recovery-1'",
@@ -3434,6 +3449,17 @@ try {
     observation.run(orgId, firstGroup, paiAcc.id, 'available')
     assert.equal(eligibility().eligible, false)
     observation.run(orgId, firstGroup, danielAcc.id, 'available')
+    const observationTime = db.prepare(
+      'UPDATE marketplace_group_profiles SET last_collected_at=? WHERE organization_id=? AND social_account_id=? AND group_id=?',
+    )
+    observationTime.run(
+      new Date(Date.now() - 25.5 * 3600000).toISOString(),
+      orgId,
+      danielAcc.id,
+      firstGroup,
+    )
+    assert.equal(eligibility().eligible, false)
+    observationTime.run(new Date().toISOString(), orgId, danielAcc.id, firstGroup)
     assert.equal(eligibility().jobId, job10)
     db.prepare(
       "UPDATE marketplace_group_profiles SET availability_status='restricted' WHERE organization_id=? AND social_account_id=? AND group_id=?",
@@ -3442,10 +3468,92 @@ try {
       readJobAudiencePlan(db, orgId, danielAcc.id, job10).restriction,
       'required_target_unavailable',
     )
+    db.prepare(
+      "UPDATE marketplace_group_profiles SET availability_status='available' WHERE organization_id=? AND social_account_id=? AND group_id=?",
+    ).run(orgId, danielAcc.id, firstGroup)
+
+    // Confirm all targets and inspect the persisted outcome for the label that exceeded 240 chars.
+    assert.ok(campaignTargets[0].length > 240)
+    const third = await poll(danielAcc.id, instance)
+    assert.equal(third.command?.jobId, job10)
+    const thirdUid = third.command.commandUid
+    const thirdDocument = 'doc_campaign_long_label_10'
+    const thirdStarted = await startAndBind(third.command, instance, 512, thirdDocument)
+    const confirmedReport = {
+      ...report,
+      commandUid: thirdUid,
+      leaseToken: thirdStarted.leaseToken,
+      documentId: thirdDocument,
+      tabId: 512,
+      selectedGroups: campaignTargets,
+      missingGroups: [],
+      groupOutcomes: campaignTargets.map((expected) => {
+        const id = canonicalGroupTarget(expected).slice(3)
+        return {
+          expected,
+          expectedGroupId: id,
+          observedGroupId: id,
+          observedName: 'Rótulo no formulário',
+          status: 'confirmed',
+          identityMatched: true,
+          availability: 'selected',
+          permission: 'allowed',
+        }
+      }),
+      draftValidation: {
+        ...report.draftValidation,
+        groupsSelectionComplete: true,
+        groupsConfirmed: 20,
+        groupsUnavailable: [],
+        photoEvidence: {
+          ...report.draftValidation.photoEvidence,
+          executionBinding: { jobId: job10, commandUid: thirdUid, documentId: thirdDocument },
+        },
+      },
+    }
+    const validated = await api(`/api/extension/jobs/${job10}/fill-result`, {
+      method: 'PATCH',
+      body: JSON.stringify(confirmedReport),
+    })
+    assert.equal(validated.draftValidation.passed, true, validated.draftValidation.failureReason)
+    const saved = readValidation.get(thirdUid)
+    const retained = JSON.parse(saved.evidence)
+    const firstOutcome = retained.groupOutcomes[0]
+    assert.equal(
+      firstOutcome.targetKey || canonicalGroupTarget(firstOutcome.expected),
+      'id:campaign-recovery-1',
+    )
+    assert.equal(firstOutcome.observedGroupId, 'campaign-recovery-1')
+    assert.equal(firstOutcome.identityMethod, 'id')
+    assert.ok(Buffer.byteLength(saved.evidence) <= 16384)
 
     db.prepare('UPDATE organization_settings SET fill_groups=0 WHERE organization_id=?').run(orgId)
     assert.equal(readJobAudiencePlan(db, orgId, danielAcc.id, job10).restriction, 'groups_disabled')
     db.prepare("UPDATE publication_jobs SET status='canceled' WHERE id IN (?,?)").run(job5, job10)
+  }
+
+  {
+    const name = 'Classificados do Vale'
+    const requiredTargets = [
+      name,
+      name + ' | https://www.facebook.com/groups/classificados-do-vale',
+    ]
+    db.prepare('UPDATE organization_settings SET fill_groups=1 WHERE organization_id=?').run(orgId)
+    createMarketplaceGroupService(db).replaceMarketplaceGroups(orgId, requiredTargets)
+    const jobId = enqueue(await createVehicleWithPhoto('Grupo homônimo'), danielAcc.id)
+    const plan = readJobAudiencePlan(db, orgId, danielAcc.id, jobId)
+    assert.ok(requiredTargets.every((target) => plan.requiredTargets.includes(target)))
+    assert.equal(plan.restriction, 'ambiguous_required_targets')
+    const blocked = await poll(danielAcc.id, 'inst_daniel_pub_01')
+    assert.equal(blocked.decision, 'blocked_audience')
+    assert.equal(blocked.command, null)
+    assert.match(blocked.reason, /Classificados do Vale/)
+    assert.equal(
+      db.prepare('SELECT status FROM publication_jobs WHERE id=?').get(jobId).status,
+      'pending',
+    )
+    db.prepare('UPDATE organization_settings SET fill_groups=0 WHERE organization_id=?').run(orgId)
+    db.prepare("UPDATE publication_jobs SET status='canceled' WHERE id=?").run(jobId)
   }
 
   // 3.11 Final External Confirmation Contract (Server E2E):

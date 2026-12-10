@@ -24,6 +24,7 @@ import {
 import { sanitizeBuildIdentity } from '../services/build-identity.ts'
 import {
   audienceTargetKey,
+  canonicalGroupTarget,
   groupOutcomeIdentityMethod,
   matchesAuthorizedAudience,
   readCampaignReservationTargets,
@@ -3201,15 +3202,23 @@ export async function handleExtensionRoute(
       selectedGroups: incomingSelectedGroups.map(String).slice(0, 20),
       groupOutcomes: incomingGroupOutcomes.slice(0, 20).map((item) => {
         const value = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
+        const expected = typeof value.expected === 'string' ? value.expected : ''
+        const targetKey = canonicalGroupTarget(expected)
+        const hasId = targetKey.startsWith('id:')
+        const observedName = typeof value.observedName === 'string' ? value.observedName : ''
         return {
-          expected: String(value.expected || '').slice(0, 240),
-          expectedGroupId: String(value.expectedGroupId || '').slice(0, 140),
-          observedGroupId: String(value.observedGroupId || '').slice(0, 140),
+          // Keep the complete identity when the display label would cut through the URL.
+          expected:
+            hasId && expected.length > 240
+              ? 'https://www.facebook.com/groups/' + targetKey.slice(3)
+              : expected,
+          expectedGroupId: typeof value.expectedGroupId === 'string' ? value.expectedGroupId : '',
+          observedGroupId: typeof value.observedGroupId === 'string' ? value.observedGroupId : '',
           status: String(value.status || '').slice(0, 32),
           identityMatched: value.identityMatched === true,
           identityMethod: groupOutcomeIdentityMethod(value),
           availability: String(value.availability || '').slice(0, 32),
-          observedName: String(value.observedName || '').slice(0, 240),
+          observedName: hasId ? observedName.slice(0, 240) : observedName,
           permission: String(value.permission || '').slice(0, 24),
           failureReason: String(value.failureReason || '').slice(0, 64),
           durationMs:
@@ -3337,12 +3346,13 @@ export async function handleExtensionRoute(
       const unobservableTargets = new Set(
         report.groupOutcomes
           .filter((item) => item.status === 'identity_unobservable')
-          .map((item) => item.expected),
+          .map((item) => canonicalGroupTarget(item.expected))
+          .filter(Boolean),
       )
       for (const target of latePublished ? [] : report.missingGroups) {
         // Do not penalize catalog failure_count when the group WAS visually present and only DOM ID
         // could not be observed (not proven absent or unavailable).
-        if (unobservableTargets.has(target)) continue
+        if (unobservableTargets.has(canonicalGroupTarget(target))) continue
         const parsed = parseGroupTarget(target),
           group = registeredGroups.find(
             (item) =>

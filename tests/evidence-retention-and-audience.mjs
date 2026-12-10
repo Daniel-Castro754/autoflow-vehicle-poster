@@ -989,6 +989,20 @@ function runAudienceScenario(rowsSpec, targetGroups, { pages = null, hydrationMs
   const duplicateResult = await duplicate.runSelect()
   assert.equal(duplicateResult.outcomes[0].status, 'ambiguous_identity')
   assert.equal(duplicate.getClickCount(), 0)
+
+  const mixedIdentity = runAudienceScenario(
+    [
+      { label: 'Mesmo nome', href: '/groups/first/' },
+      { label: 'Mesmo nome', href: '/groups/second/' },
+    ],
+    ['Mesmo nome', 'Mesmo nome | https://www.facebook.com/groups/first'],
+  )
+  const mixedResult = await mixedIdentity.runSelect()
+  assert.deepEqual(
+    Array.from(mixedResult.outcomes, (item) => item.status),
+    ['ambiguous_identity', 'ambiguous_identity'],
+  )
+  assert.equal(mixedIdentity.getClickCount(), 0)
 }
 
 {

@@ -98,7 +98,9 @@ export type AudiencePlan = {
     | 'targets_not_configured'
     | 'incomplete_historical_targets'
     | 'required_target_unavailable'
+    | 'ambiguous_required_targets'
     | null
+  ambiguityReason?: string
 }
 
 type GroupObservation = {
@@ -114,24 +116,11 @@ const targetValue = (group: { name: string; url: string }) =>
 
 function targetList(value: unknown): string[] {
   if (!Array.isArray(value)) return []
-  const idAliases = new Map<string, Set<string>>()
-  for (const target of value) {
-    const key = canonicalGroupTarget(target)
-    if (!key.startsWith('id:')) continue
-    const label = String(target)
-      .split('|')
-      .find((part) => part.trim() && !/^https?:/i.test(part.trim()))
-    const name = canonicalGroupTarget(label)
-    if (!name) continue
-    const ids = idAliases.get(name) || new Set()
-    ids.add(key)
-    idAliases.set(name, ids)
-  }
   const seen = new Set<string>()
   return value
     .filter((target): target is string => {
       const key = canonicalGroupTarget(target)
-      if (!key || seen.has(key) || idAliases.get(key)?.size === 1) return false
+      if (!key || seen.has(key)) return false
       seen.add(key)
       return true
     })
@@ -286,6 +275,18 @@ export function readJobAudiencePlan(
           ? active.map(targetValue)
           : configured,
   )
+  const labelsWithIds = new Set(
+    requiredTargets
+      .filter((target) => canonicalGroupTarget(target).startsWith('id:'))
+      .map((target) =>
+        canonicalGroupTarget(
+          target.split('|').find((part) => part.trim() && !/^https?:/i.test(part.trim())),
+        ),
+      ),
+  )
+  const ambiguousTargets = requiredTargets.filter((target) =>
+    labelsWithIds.has(canonicalGroupTarget(target)),
+  )
   const byKey = new Map(groups.map((group) => [canonicalGroupTarget(targetValue(group)), group]))
   const hasUnavailable = requiredTargets.some((target) => {
     const observation = byKey.get(canonicalGroupTarget(target))
@@ -304,6 +305,14 @@ export function readJobAudiencePlan(
     campaignId: campaign?.id ?? null,
     requiredTargets,
     targetKey: audienceTargetKey(requiredTargets),
+    ...(ambiguousTargets.length
+      ? {
+          ambiguityReason:
+            'Identidade ambígua nos destinos obrigatórios ' +
+            ambiguousTargets.map((target) => '"' + target.slice(0, 120) + '"').join(', ') +
+            '. Confirme o ID de cada grupo.',
+        }
+      : {}),
     restriction:
       historical.incomplete || (campaign && campaign.assignedCount > requiredTargets.length)
         ? 'incomplete_historical_targets'
@@ -311,9 +320,11 @@ export function readJobAudiencePlan(
           ? 'groups_disabled'
           : requiredTargets.length === 0
             ? 'targets_not_configured'
-            : hasUnavailable
-              ? 'required_target_unavailable'
-              : null,
+            : ambiguousTargets.length
+              ? 'ambiguous_required_targets'
+              : hasUnavailable
+                ? 'required_target_unavailable'
+                : null,
   }
 }
 

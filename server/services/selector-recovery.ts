@@ -1709,19 +1709,39 @@ function audienceValidationBudget(
   if (attempts >= MAX_VALIDATION_ATTEMPTS_PER_VERSION) {
     // A fresh positive observation of a previously missing target can justify one probe.
     // Never grant a fresh availability budget solely because the executor was rebuilt.
-    const latestEvidence = parseEvidenceRecord(latest.evidenceJson)
-    const unavailable = new Set<string>()
-    const outcomes = Array.isArray(latestEvidence.groupOutcomes) ? latestEvidence.groupOutcomes : []
-    for (const item of outcomes) {
-      const outcome = asRecord(item)
-      if (!outcome || (outcome.status ?? outcome.st) === 'confirmed') continue
-      const expected =
-        typeof outcome.targetKey === 'string'
-          ? outcome.targetKey
-          : canonicalGroupTarget(outcome.expected)
-      const id = String(outcome.expectedGroupId || outcome.eId || '')
-      if (id) unavailable.add('id:' + id.toLowerCase())
-      else if (expected) unavailable.add(expected)
+    const targets = new Set(plan.requiredTargets.map(canonicalGroupTarget))
+    // A timeout still consumes an attempt, but it cannot erase the latest observed audience.
+    let unavailable = new Set<string>()
+    for (const row of matching) {
+      const evidence = parseEvidenceRecord(row.evidenceJson)
+      const outcomes =
+        Array.isArray(evidence.groupOutcomes) && evidence.groupOutcomes.length
+          ? evidence.groupOutcomes
+          : Array.isArray(evidence.sampleUnconfirmedGroups)
+            ? evidence.sampleUnconfirmedGroups
+            : []
+      const observed = new Map<string, string>()
+      for (const item of outcomes) {
+        const outcome = asRecord(item)
+        const status = outcome?.status ?? outcome?.st
+        if (!outcome || typeof status !== 'string' || !status) continue
+        const id = String(outcome.expectedGroupId || outcome.eId || '')
+          .trim()
+          .toLowerCase()
+        const target =
+          typeof outcome.targetKey === 'string'
+            ? outcome.targetKey
+            : id && targets.has('id:' + id)
+              ? 'id:' + id
+              : canonicalGroupTarget(outcome.expected)
+        if (targets.has(target)) observed.set(target, status)
+      }
+      if (observed.size) {
+        unavailable = new Set(
+          [...observed].filter(([, status]) => status !== 'confirmed').map(([target]) => target),
+        )
+        break
+      }
     }
     const recentAttempts = matching.filter((row) => {
       const at = parseSqliteTimestamp(row.completedAt)
@@ -2167,11 +2187,12 @@ export function evaluateSelectorRecoveryCandidate(
     if (plan.restriction || (audience && plan.source === 'marketplace_only')) {
       return reject(
         'audience_blocked',
-        'Destinos obrigatórios do trabalho #' +
-          job.id +
-          ' indisponíveis na configuração atual (' +
-          (plan.restriction || 'historical_audience_unavailable') +
-          ').',
+        plan.ambiguityReason ||
+          'Destinos obrigatórios do trabalho #' +
+            job.id +
+            ' indisponíveis na configuração atual (' +
+            (plan.restriction || 'historical_audience_unavailable') +
+            ').',
       )
     }
     if (audience) {

@@ -4963,20 +4963,21 @@
     await waitForDom(() => groupCheckboxes().length > 0, 5000)
     const existingSelected = countSelectedGroups()
     const targets = new Map()
-    const configured = groups.map(groupTarget)
-    const idAliases = new Map()
-    for (const target of configured) {
-      if (!target.groupId || !target.normalizedName) continue
-      const ids = idAliases.get(target.normalizedName) || new Set()
-      ids.add(target.groupId)
-      idAliases.set(target.normalizedName, ids)
-    }
-    for (const target of configured) {
-      if (!target.groupId && idAliases.get(target.normalizedName)?.size === 1) continue
+    for (const target of groups.map(groupTarget)) {
       const key = target.groupId ? 'id:' + target.groupId : 'name:' + target.normalizedName
       if (!targets.has(key) && key !== 'name:') targets.set(key, target)
       if (targets.size >= MAX_MARKETPLACE_GROUPS) break
     }
+    const linkedNames = new Set(
+      [...targets.values()]
+        .filter((target) => target.groupId)
+        .map((target) => target.normalizedName),
+    )
+    const ambiguousNames = new Set(
+      [...targets.values()]
+        .filter((target) => !target.groupId && linkedNames.has(target.normalizedName))
+        .map((target) => target.normalizedName),
+    )
     const outcomes = new Map()
     const selectedIdentities = new Set()
     const hints = new Map()
@@ -5038,7 +5039,7 @@
 
     const namedTargets = new Set(
       [...targets.values()]
-        .filter((target) => !target.groupId)
+        .filter((target) => !target.groupId && !ambiguousNames.has(target.normalizedName))
         .map((target) => target.normalizedName),
     )
     const nameIdentities = new Map()
@@ -5074,6 +5075,17 @@
     const discoveryComplete = await scan(async (rows) => {
       for (const target of targets.values()) {
         if (!canScan() || outcomes.has(target.raw)) continue
+        if (ambiguousNames.has(target.normalizedName)) {
+          record(
+            target,
+            null,
+            'ambiguous_identity',
+            'ambiguous',
+            'unknown',
+            'configured_name_conflict',
+          )
+          continue
+        }
         const match = groupRow(target, rows)
         if (!target.groupId && (nameIdentities.get(target.normalizedName)?.size || 0) > 1) {
           hints.set(target.raw, { ambiguous: true, candidates: match?.candidates || [match] })

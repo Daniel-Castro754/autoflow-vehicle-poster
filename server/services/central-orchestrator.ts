@@ -2519,6 +2519,7 @@ export function pollExecutionCommand(
       if (audience.restriction) {
         blockedAudienceJob = candidate.id
         lastSkipReason =
+          audience.ambiguityReason ||
           'Destinos obrigatórios indisponíveis para o trabalho #' + candidate.id + '.'
         continue
       }
@@ -3480,7 +3481,7 @@ export function startExecutionCommand(
     ) {
       throw new CentralCommandError(
         409,
-        'O plano de destinos obrigatórios mudou ou está indisponível.',
+        plan.ambiguityReason || 'O plano de destinos obrigatórios mudou ou está indisponível.',
         'audience_plan_unavailable',
       )
     }
