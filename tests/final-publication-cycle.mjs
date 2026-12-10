@@ -6,6 +6,8 @@ import vm from 'node:vm'
 import { jpegBase64 } from './helpers/images.mjs'
 import { startTestServer, createApiClient } from './helpers/server.mjs'
 import { registerSqliteFunctions } from '../server/database/schema.ts'
+import { audienceTargetKey, readJobAudiencePlan } from '../server/services/audience-plan.ts'
+import { consolidatedOperationalDiagnostics } from '../server/services/operational-diagnostics.ts'
 import {
   functionalBuildBudgetKey,
   getExpectedExtensionBuildIdentity,
@@ -17,6 +19,7 @@ import {
 } from '../server/services/publication-evidence.ts'
 import { sanitizeExecutionDiagnostics } from '../server/services/execution-diagnostics.ts'
 import {
+  AUTOMOBILE_REQUIRED_FIELDS,
   validationEvidenceJson,
   validationBudgetForVersion,
   evaluateSelectorRecoveryCandidate,
@@ -1127,11 +1130,13 @@ function createBackgroundHarness({
           leaseToken: 'lease_val_4',
           version: 'v1',
           payload: {
+            documentId: 'doc_val_4',
             published: false,
             publishAttempted: false,
             draftValidation: {
               validationCompleted: true,
-              tabCloseReason: 'terminal_validation_failure',
+              validationTerminal: true,
+              tabCloseReason: 'audience_ready_groups_validated',
               audienceStage: { state: 'audience_ready', transitionPending: false },
             },
           },
@@ -1139,7 +1144,11 @@ function createBackgroundHarness({
       },
     },
   })
-  await h.exports.acknowledgeResult(h.stored.pendingResults['4:lease_val_4'])
+  await h.exports.acknowledgeResult(h.stored.pendingResults['4:lease_val_4'], {
+    ok: true,
+    status: 'pending',
+    draftValidation: { passed: true },
+  })
   assert.deepEqual(h.removedTabs, [77])
   assert.equal(h.stored.lastValidationTabClosure.closed, true)
   assert.equal(h.stored.lastValidationTabClosure.requested, true)
@@ -1177,10 +1186,12 @@ function createBackgroundHarness({
           leaseToken: 'lease_val_fail',
           version: 'v1',
           payload: {
+            documentId: 'doc_val_fail',
             published: false,
             publishAttempted: false,
             draftValidation: {
               validationCompleted: true,
+              validationTerminal: true,
               tabCloseReason: 'terminal_validation_failure',
               audienceStage: { state: 'audience_ready', transitionPending: false },
             },
@@ -1189,7 +1200,11 @@ function createBackgroundHarness({
       },
     },
   })
-  await h.exports.acknowledgeResult(h.stored.pendingResults['4:lease_val_fail'])
+  await h.exports.acknowledgeResult(h.stored.pendingResults['4:lease_val_fail'], {
+    ok: true,
+    status: 'awaiting_confirmation',
+    draftValidation: { passed: false },
+  })
   assert.equal(h.stored.lastValidationTabClosure.requested, true)
   assert.equal(h.stored.lastValidationTabClosure.closed, false)
   assert.equal(h.stored.lastValidationTabClosure.closedAt, null)
@@ -1950,7 +1965,7 @@ try {
   })
   const policyRevision = policy.revision
 
-  async function createVehicleWithPhoto(model) {
+  async function createVehicleWithPhoto(model, photoCount = 1) {
     const v = await api('/api/vehicles', {
       method: 'POST',
       headers,
@@ -1973,21 +1988,23 @@ try {
         status: 'Pronto',
       }),
     })
-    await api(`/api/vehicles/${v.id}/images`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        name: 'front.jpg',
-        mimeType: 'image/jpeg',
-        dataBase64: jpegBase64('pub-' + model),
-      }),
-    })
+    for (let index = 0; index < photoCount; index++) {
+      await api(`/api/vehicles/${v.id}/images`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: 'photo-' + index + '.jpg',
+          mimeType: 'image/jpeg',
+          dataBase64: jpegBase64('pub-' + model + index),
+        }),
+      })
+    }
     const cur = await api(`/api/vehicles/${v.id}/photos/curation`, { headers })
     await api(`/api/vehicles/${v.id}/photos/selection`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        photoIds: cur.recommendation.slice(0, 1),
+        photoIds: cur.recommendation.slice(0, photoCount),
         fingerprint: cur.fingerprint,
       }),
     })
@@ -2088,6 +2105,7 @@ try {
     const started = await startAndBind(polled.command, 'inst_daniel_pub_01', 501, 'doc_pub_e2e_01')
     assert.equal(started.automation.autoPublish, true)
     assert.equal(started.automation.fillGroups, false)
+    assert.equal(started.automation.marketplaceOnlyAuthorized, true)
 
     // Heartbeat at filling_location before jumping to publish
     await api(`/api/extension/jobs/${job1}/heartbeat`, {
@@ -2396,8 +2414,7 @@ try {
     assert.equal(j10View.publicationPhase.code, 'blocked_before_publish')
     assert.equal(j10View.publicationPhase.clickDispatched, false)
 
-    // Authorized state-machine transition (awaiting_confirmation -> pending with confirmNoPublication)
-    // does NOT delete the job, increments retry_count legitimately, and allows a real publish command!
+    // Acknowledging a pre-click failure never reconstructs missing mandatory destinations.
     await api(`/api/publications/${job10}`, {
       method: 'PATCH',
       headers,
@@ -2410,10 +2427,8 @@ try {
     assert.equal(j10Row.retry_count, 1)
 
     const polledAfterReconcile = await poll(danielAcc.id, 'inst_daniel_pub_01')
-    assert.equal(polledAfterReconcile.decision, 'dispatched')
-    assert.equal(polledAfterReconcile.command.jobId, job10)
-    assert.equal(polledAfterReconcile.command.autoPublish, true)
-    assert.equal(polledAfterReconcile.command.validationOnly, undefined)
+    assert.equal(polledAfterReconcile.decision, 'blocked_audience')
+    assert.equal(polledAfterReconcile.command, null)
   }
 
   // 3.5 Pre-start expired command closes stuck 'pending' validation AND triggers progressive backoff
@@ -3068,8 +3083,7 @@ try {
     assert.equal(pubsAfter.jobs.find((j) => j.id === jManUnc).publicationOrigin, 'manual_confirmed')
   }
 
-  // 3.10 P1.3: Autonomous bounded recovery for future Job #10 equivalent on SAME build
-  //      (pre-click failure auto-requeued after backoff; uncertain publish NEVER released!)
+  // 3.10 P1.3: Bounded same-build recovery for a technical pre-click failure.
   {
     // Clear Daniel unresolved jobs first
     db.prepare(
@@ -3095,15 +3109,13 @@ try {
       expectedBuild.selectorConfigVersion,
       expectedBuild.buildFingerprint,
       JSON.stringify({
-        filledCount: 15,
+        filledCount: 14,
         totalCount: 15,
         imageCount: 1,
-        advanced: true,
+        advanced: false,
         published: false,
         publishAttempted: false,
-        groupsExpected: 20,
-        groupsConfirmed: 17,
-        missingGroups: ['Grupo X'],
+        missing: ['Localização'],
         selectorConfigVersion: expectedBuild.selectorConfigVersion,
         buildFingerprint: expectedBuild.buildFingerprint,
       }),
@@ -3114,7 +3126,7 @@ try {
     assert.equal(
       autoPoll.decision,
       'dispatched',
-      'Future Job #10 equivalent on same build must auto-requeue after backoff without manual intervention',
+      'Technical pre-click failures on the same build can requeue after backoff',
     )
     assert.equal(autoPoll.command.jobId, jobAutoRec)
     assert.equal(autoPoll.command.autoPublish, true)
@@ -3134,6 +3146,306 @@ try {
     const blockedUncertain = await poll(danielAcc.id, 'inst_daniel_pub_01')
     assert.equal(blockedUncertain.command, null)
     assert.equal(blockedUncertain.decision, 'blocked_unresolved_work')
+  }
+
+  // 3.10b Distinct episodes on Daniel: 17/20 backoff, historical 0/20 campaign, same-vehicle fencing.
+  {
+    const instance = 'inst_daniel_pub_01'
+    db.prepare(
+      "UPDATE publication_jobs SET status='canceled' WHERE social_account_id=? AND status IN ('pending','filling','awaiting_confirmation')",
+    ).run(danielAcc.id)
+    db.prepare('UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=?').run(
+      danielAcc.id,
+    )
+    db.prepare('UPDATE organization_settings SET fill_groups=1 WHERE organization_id=?').run(orgId)
+    const job5 = enqueue(await createVehicleWithPhoto('Audiência Daniel 17 de 20'), danielAcc.id)
+    const vehicle10 = await createVehicleWithPhoto('Campanha Daniel 0 de 20', 8)
+    const job10 = enqueue(vehicle10, danielAcc.id)
+    const related = enqueue(vehicle10, paiAcc.id)
+    const campaign = Number(
+      db
+        .prepare(
+          "INSERT INTO campaigns(organization_id,name,idempotency_key) VALUES (?,'Fixture Campanha 3','campaign-recovery-fixture')",
+        )
+        .run(orgId).lastInsertRowid,
+    )
+    db.prepare(
+      "INSERT INTO campaign_jobs(organization_id,campaign_id,publication_job_id,vehicle_id,social_account_id,disposition,assigned_groups_count) VALUES (?,?,?,?,?,'created',20)",
+    ).run(orgId, campaign, job10, vehicle10, danielAcc.id)
+    const campaignTargets = []
+    for (let index = 1; index <= 20; index++) {
+      const label = 'Grupo da campanha ' + index
+      const key = 'campaign-recovery-' + index
+      const url = 'https://www.facebook.com/groups/' + key
+      const group = Number(
+        db
+          .prepare(
+            'INSERT INTO marketplace_groups(organization_id,name,url,group_key,active,priority) VALUES (?,?,?,?,1,?)',
+          )
+          .run(orgId, label, url, key, index).lastInsertRowid,
+      )
+      const target = label + ' | ' + url
+      campaignTargets.push(target)
+      db.prepare(
+        "INSERT INTO campaign_job_group_assignments(organization_id,campaign_id,publication_job_id,social_account_id,group_id,group_key,group_name,group_url,target_value,rank_position,status) VALUES (?,?,?,?,?,?,?,?,?,?,'released')",
+      ).run(orgId, campaign, job10, danielAcc.id, group, key, label, url, target, index)
+      db.prepare(
+        "INSERT INTO campaign_group_reservations(organization_id,group_id,group_key,campaign_id,publication_job_id,social_account_id,status,expires_at,release_reason) VALUES (?,?,?,?,?,?,'active',datetime('now','-10 minutes'),'')",
+      ).run(orgId, group, key, campaign, job10, danielAcc.id)
+    }
+    const otherTargets = Array.from({ length: 20 }, (_, ix) => 'Grupo de outro veículo ' + ix)
+    const putHistoricalFailure = (jobId, destinations, count) => {
+      const json = JSON.stringify({
+        filledCount: 15,
+        totalCount: 15,
+        imageCount: 8,
+        advanced: true,
+        published: false,
+        publishAttempted: false,
+        groupsExpected: 20,
+        groupsConfirmed: count,
+        selectedGroups: destinations.slice(0, count),
+        missingGroups: destinations.slice(count),
+        selectorConfigVersion: '2026.12.6',
+        buildFingerprint: 'a602519ac4408bcb',
+      })
+      db.prepare(
+        "UPDATE publication_jobs SET status='awaiting_confirmation',build_fingerprint='',selector_config_version='2026.12.6',fill_report=?,recovery_attempts=0,retry_count=0 WHERE id=?",
+      ).run(json, jobId)
+      return json
+    }
+    putHistoricalFailure(job5, otherTargets, 17)
+    const originalFill = putHistoricalFailure(job10, campaignTargets, 0)
+    const budget = 'audience:' + audienceTargetKey(otherTargets)
+    const insertAttempt = db.prepare(
+      "INSERT INTO selector_recovery_validations(organization_id,social_account_id,publication_job_id,command_uid,previous_selector_version,loaded_selector_version,status,budget_key,failure_domain,completed_at) VALUES (?,?,?,?,'2026.12.6',?,'failed',?,'audience_availability',CURRENT_TIMESTAMP)",
+    )
+    insertAttempt.run(
+      orgId,
+      danielAcc.id,
+      job5,
+      'validation_5_backoff',
+      expectedBuild.selectorConfigVersion,
+      budget,
+    )
+    db.prepare(
+      "UPDATE publication_jobs SET status='filling',lease_token='test_related_lease',lease_expires_at=datetime('now','+2 minutes') WHERE id=?",
+    ).run(related)
+    const conflict = await poll(danielAcc.id, instance)
+    assert.equal(conflict.command, null)
+    assert.equal(
+      readJobAudiencePlan(db, orgId, danielAcc.id, job10).targetKey,
+      audienceTargetKey(campaignTargets),
+    )
+    db.prepare(
+      "UPDATE publication_jobs SET status='canceled',lease_token=NULL,lease_expires_at=NULL WHERE id=?",
+    ).run(related)
+    insertAttempt.run(orgId, danielAcc.id, job5, 'validation_5_exhausted', '2026.12.6', budget)
+
+    const candidate = await poll(danielAcc.id, instance)
+    assert.equal(candidate.command?.jobId, job10)
+    assert.equal(candidate.command.commandPurpose, 'draft_validation')
+    assert.equal(candidate.command.autoPublish, false)
+    assert.equal(
+      db
+        .prepare(
+          "SELECT COUNT(*) count FROM campaign_group_reservations WHERE publication_job_id=? AND status='expired'",
+        )
+        .get(job10).count,
+      20,
+    )
+    const documentId = 'doc_campaign_recovery_10'
+    const started = await startAndBind(candidate.command, instance, 510, documentId)
+    assert.deepEqual(started.automation.targetGroups, campaignTargets)
+    assert.equal(started.vehicle.images.length, 8)
+    assert.equal(
+      db
+        .prepare(
+          "SELECT COUNT(*) count FROM campaign_group_reservations WHERE publication_job_id=? AND status='active'",
+        )
+        .get(job10).count,
+      0,
+    )
+
+    await api('/api/extension/presence', {
+      method: 'POST',
+      body: JSON.stringify({ accountId: danielAcc.id, autoRun: false }),
+    })
+    await poll(danielAcc.id, instance, { autoRun: true, hasPendingWork: true })
+    const current = await api('/api/operations/diagnostics')
+    const profile = current.profiles.find((item) => item.accountId === danielAcc.id)
+    assert.equal(profile.recovery.state, 'validating')
+    assert.equal(profile.consumerTelemetry.source, 'central_policy_application')
+    assert.equal(
+      profile.consumerTelemetry.advisorySamples.find((sample) => sample.source === 'presence')
+        .autoRun,
+      false,
+    )
+    assert.equal(
+      profile.consumerTelemetry.advisorySamples.find((sample) => sample.source === 'commands_poll')
+        .autoRun,
+      true,
+    )
+    assert.equal(current.autonomy.revision, policyRevision)
+
+    const readonlyDb = new DatabaseSync(join(srv.dataDir, 'autoflow.db'), { readOnly: true })
+    try {
+      registerSqliteFunctions(readonlyDb)
+      readonlyDb.exec('PRAGMA query_only=ON')
+      const diagnostics = consolidatedOperationalDiagnostics(readonlyDb, orgId)
+      assert.equal(diagnostics.readOnly, true)
+      const historical = diagnostics.jobs.blockingJobs.find((job) => job.jobId === job10)
+      assert.equal(historical.failureBuild.buildFingerprint, 'a602519ac4408bcb')
+      assert.equal(readonlyDb.prepare('SELECT total_changes() count').get().count, 0)
+    } finally {
+      readonlyDb.close()
+    }
+
+    const report = {
+      leaseToken: started.leaseToken,
+      tabId: 510,
+      document: '/marketplace/create/vehicle',
+      commandUid: candidate.command.commandUid,
+      instanceId: instance,
+      policyRevision,
+      documentId,
+      selectorConfigVersion: expectedBuild.selectorConfigVersion,
+      buildFingerprint: expectedBuild.buildFingerprint,
+      fields: AUTOMOBILE_REQUIRED_FIELDS.map((key) => ({ key, ok: true })),
+      filledCount: 15,
+      totalCount: 15,
+      imageCount: 8,
+      advanced: true,
+      published: false,
+      publishAttempted: false,
+      selectedGroups: [],
+      missingGroups: campaignTargets,
+      groupOutcomes: campaignTargets.map((expected) => ({
+        expected,
+        status: 'not_found',
+        availability: 'not_visible_or_unavailable',
+        permission: 'unknown',
+      })),
+      draftValidation: {
+        fieldsConfirmed: 15,
+        fieldsTotal: 15,
+        locationOk: true,
+        optionsOk: true,
+        dependenciesOk: true,
+        photosOk: true,
+        nativeFormValid: true,
+        formInvalidCount: 0,
+        groupsStageRecognized: true,
+        groupsExpected: 20,
+        groupsConfirmed: 0,
+        groupsUnavailable: campaignTargets,
+        audienceStage: {
+          state: 'audience_ready',
+          stable: true,
+          controlsConfirmed: true,
+          stabilityObservations: 3,
+          hasGroupControls: 1,
+          transitionPending: false,
+        },
+        locationEvidence: {
+          controlFound: true,
+          matched: true,
+          invalid: false,
+          listOpen: false,
+          listBusy: false,
+          nativeValid: 2,
+          proofState: 2,
+          geoKind: 1,
+          matchMode: 1,
+        },
+        photoEvidence: {
+          expectedCount: 8,
+          selectedCount: 8,
+          acceptedCount: 8,
+          verified: true,
+          inputFound: true,
+          uploadCompleted: true,
+          uploadMode: 'individual',
+          completedImageCount: 8,
+          pendingImageCount: 0,
+          currentInputFileCount: 1,
+          cumulativeSelectedCount: 8,
+          cumulativeAcceptedCount: 8,
+          executionBinding: { jobId: job10, commandUid: candidate.command.commandUid, documentId },
+        },
+      },
+    }
+    // Even an omitted validationOnly flag cannot turn this authorized draft into a publish.
+    const result = await api(`/api/extension/jobs/${job10}/fill-result`, {
+      method: 'PATCH',
+      body: JSON.stringify(report),
+    })
+    assert.equal(result.draftValidation.passed, false)
+    assert.equal(result.draftValidation.photosOk, true)
+    assert.equal(result.draftValidation.groupsStageRecognized, true)
+    assert.equal(result.draftValidation.failureDomain, 'audience_availability')
+    const job = db
+      .prepare(
+        'SELECT fill_report report,retry_count retries,publish_attempt_at attempted FROM publication_jobs WHERE id=?',
+      )
+      .get(job10)
+    assert.equal(job.report, originalFill)
+    assert.equal(job.retries, 0)
+    assert.equal(job.attempted, null)
+    const later = await poll(danielAcc.id, instance)
+    assert.equal(later.command, null)
+    assert.match(later.reason, new RegExp('#' + job10))
+
+    // A fresh observation can reopen the same audience only for its own profile after cooldown.
+    insertAttempt.run(
+      orgId,
+      danielAcc.id,
+      job10,
+      'validation_10_same_plan',
+      expectedBuild.selectorConfigVersion,
+      'audience:' + audienceTargetKey(campaignTargets),
+    )
+    db.prepare(
+      "UPDATE selector_recovery_validations SET completed_at=datetime('now','-25 hours') WHERE publication_job_id=?",
+    ).run(job10)
+    db.prepare(
+      "UPDATE selector_recovery_validations SET evidence_json=(SELECT evidence_json FROM selector_recovery_validations WHERE command_uid=?) WHERE command_uid='validation_10_same_plan'",
+    ).run(candidate.command.commandUid)
+    const firstGroup = db
+      .prepare(
+        "SELECT id FROM marketplace_groups WHERE organization_id=? AND group_key='campaign-recovery-1'",
+      )
+      .get(orgId).id
+    const observation = db.prepare(
+      'INSERT INTO marketplace_group_profiles(organization_id,group_id,social_account_id,availability_status,last_collected_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP)',
+    )
+    const eligibility = () =>
+      evaluateSelectorRecoveryCandidate(
+        db,
+        orgId,
+        { id: danielAcc.id, paused: 0, mode: 'full' },
+        expectedBuild.selectorConfigVersion,
+        {
+          quarantinedJobIds: new Set(),
+          publicationDuplicateRisk: () => null,
+          loadedBuild: expectedBuild,
+        },
+      )
+    observation.run(orgId, firstGroup, paiAcc.id, 'available')
+    assert.equal(eligibility().eligible, false)
+    observation.run(orgId, firstGroup, danielAcc.id, 'available')
+    assert.equal(eligibility().jobId, job10)
+    db.prepare(
+      "UPDATE marketplace_group_profiles SET availability_status='restricted' WHERE organization_id=? AND social_account_id=? AND group_id=?",
+    ).run(orgId, danielAcc.id, firstGroup)
+    assert.equal(
+      readJobAudiencePlan(db, orgId, danielAcc.id, job10).restriction,
+      'required_target_unavailable',
+    )
+
+    db.prepare('UPDATE organization_settings SET fill_groups=0 WHERE organization_id=?').run(orgId)
+    assert.equal(readJobAudiencePlan(db, orgId, danielAcc.id, job10).restriction, 'groups_disabled')
+    db.prepare("UPDATE publication_jobs SET status='canceled' WHERE id IN (?,?)").run(job5, job10)
   }
 
   // 3.11 Final External Confirmation Contract (Server E2E):

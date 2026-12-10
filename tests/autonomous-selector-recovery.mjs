@@ -133,12 +133,14 @@ function buildValidAutomobileDraftPayload({
         status: 'confirmed',
         identityMatched: true,
         availability: 'selected',
+        permission: 'allowed',
       })),
       audienceStage: {
         state: 'audience_ready',
         stable: true,
         controlsConfirmed: true,
         stabilityObservations: 2,
+        hasGroupControls: 1,
       },
       formInvalidCount: 0,
       unexpectedPublishSignal: false,
@@ -683,7 +685,7 @@ try {
     ).run(acc.id)
   }
   db.prepare(
-    'UPDATE organization_settings SET autopilot_enabled=0,auto_publish=0,auto_advance=1,execution_interval_minutes=0,daily_limit=20,stuck_timeout_minutes=15 WHERE organization_id=?',
+    'UPDATE organization_settings SET autopilot_enabled=0,auto_publish=0,auto_advance=1,fill_groups=1,execution_interval_minutes=0,daily_limit=20,stuck_timeout_minutes=15 WHERE organization_id=?',
   ).run(owner.org)
   db.prepare(
     'INSERT INTO marketplace_groups (organization_id,name,url,group_key,active,priority) VALUES (?,?,?,?,1,?)',

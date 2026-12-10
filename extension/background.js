@@ -2606,7 +2606,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
         if (pendingJob?.tabId === tabId) {
           if (pendingJob.commandPurpose === 'draft_validation') {
             const resultReceived = Object.values(pendingResults || {}).some(
-              (entry) => entry?.jobId === pendingJob.jobId,
+              (entry) =>
+                entry?.jobId === pendingJob.jobId && entry?.leaseToken === pendingJob.leaseToken,
             )
             const transitionPending = [
               'advance_dispatched',
@@ -3225,13 +3226,18 @@ async function acknowledgeResult(entry, serverResponse = null) {
     const isDraftValidation = pendingJob.commandPurpose === 'draft_validation'
     const closeValidationTab =
       isDraftValidation &&
+      hasExplicitServerDecision &&
+      typeof resp.draftValidation?.passed === 'boolean' &&
       !entry.payload.published &&
       !entry.payload.publishAttempted &&
+      entry.payload.clickDispatched !== true &&
       entry.payload.draftValidation?.validationCompleted === true &&
+      entry.payload.draftValidation?.validationTerminal === true &&
       ['audience_ready_groups_validated', 'terminal_validation_failure'].includes(
         entry.payload.draftValidation?.tabCloseReason,
       ) &&
-      entry.payload.draftValidation?.audienceStage?.transitionPending !== true &&
+      entry.payload.draftValidation?.audienceStage?.transitionPending === false &&
+      (!pendingJob.documentId || pendingJob.documentId === entry.payload.documentId) &&
       Number.isInteger(pendingJob.tabId)
     if (
       !isDraftValidation ||
@@ -3260,6 +3266,12 @@ async function acknowledgeResult(entry, serverResponse = null) {
           reason: closeReason,
           stage,
           resultReceived: true,
+          transitionPending: false,
+          serverDecision: resp.draftValidation.aborted
+            ? 'aborted'
+            : resp.draftValidation.passed
+              ? 'passed'
+              : 'failed',
           requested: closeResult.requested,
           closed: closeResult.closed,
           ...(closeResult.error ? { closeError: closeResult.error } : {}),

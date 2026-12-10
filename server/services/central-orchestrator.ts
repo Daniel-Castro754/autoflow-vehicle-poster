@@ -33,10 +33,16 @@ import {
   classifyJobReconciliation,
   fullHistoryPublicationMayExist,
 } from './execution-reconciliation.ts'
-import { isSelectorCircuitBreakerPause, sanitizeVersionToken } from './selector-health.ts'
+import {
+  backfillLegacySelectorPauseMetadata,
+  isSelectorCircuitBreakerPause,
+  latestSelectorFailureVersionForAccount,
+  sanitizeVersionToken,
+} from './selector-health.ts'
 import {
   abortDraftValidationInTx,
   evaluateSelectorRecoveryCandidate,
+  readPendingValidationRecord,
   readPriorRecoveryStateForCommand,
   recordDraftValidationStartedInTx,
   updateDraftValidationExpectedPhotosInTx,
@@ -53,11 +59,18 @@ import {
 } from './duplicate-checker.ts'
 import {
   reconcileCampaignReservationsInTx,
+  extendCampaignReservationsInTx,
   releaseCampaignReservationsForJobInTx,
   reserveCampaignGroupsForJobInTx,
 } from './campaign-distribution.ts'
 import { sanitizeBuildIdentity } from './build-identity.ts'
 import { classifyUnresolvedJobBlocking, markJobIsolatedExhaustedInTx } from './job-lifecycle.ts'
+import {
+  audienceTargetKey,
+  readCampaignReservationTargets,
+  readCommandAudienceSnapshot,
+  readJobAudiencePlan,
+} from './audience-plan.ts'
 import { recordOperationalSignal } from './operational-incidents.ts'
 
 export const CENTRAL_PROTOCOL_VERSION = 3
@@ -1113,9 +1126,11 @@ export function expireStaleExecutionCommandsInTx(
             .prepare(
               `SELECT v.organization_id organizationId, v.social_account_id accountId,
                       v.command_uid commandUid, c.delivery_state deliveryState,
-                      COALESCE(c.decision_reason,'') decisionReason
+                      COALESCE(c.decision_reason,'') decisionReason,c.started_at startedAt
                FROM selector_recovery_validations v
                JOIN central_execution_commands c ON c.command_uid=v.command_uid
+                 AND c.organization_id=v.organization_id AND c.publication_job_id=v.publication_job_id
+                 AND c.social_account_id=v.social_account_id AND c.command_purpose='draft_validation'
                WHERE v.organization_id=? AND v.status='pending'
                  AND c.delivery_state IN ('expired','revoked','completed')`,
             )
@@ -1124,9 +1139,11 @@ export function expireStaleExecutionCommandsInTx(
             .prepare(
               `SELECT v.organization_id organizationId, v.social_account_id accountId,
                       v.command_uid commandUid, c.delivery_state deliveryState,
-                      COALESCE(c.decision_reason,'') decisionReason
+                      COALESCE(c.decision_reason,'') decisionReason,c.started_at startedAt
                FROM selector_recovery_validations v
                JOIN central_execution_commands c ON c.command_uid=v.command_uid
+                 AND c.organization_id=v.organization_id AND c.publication_job_id=v.publication_job_id
+                 AND c.social_account_id=v.social_account_id AND c.command_purpose='draft_validation'
                WHERE v.status='pending'
                  AND c.delivery_state IN ('expired','revoked','completed')`,
             )
@@ -1137,12 +1154,13 @@ export function expireStaleExecutionCommandsInTx(
       commandUid: string
       deliveryState: string
       decisionReason: string
+      startedAt: string | null
     }>
     for (const stale of stalePendingValidations) {
       const abortReason =
-        stale.deliveryState === 'expired'
+        stale.deliveryState === 'expired' && !stale.startedAt
           ? 'pre_start_command_expired'
-          : stale.decisionReason || `command_${stale.deliveryState}`
+          : stale.decisionReason || 'command_' + stale.deliveryState
       abortDraftValidationInTx(
         db,
         stale.organizationId,
@@ -1297,7 +1315,11 @@ export function pollExecutionCommand(
     accountId,
     auth.organizationId,
   )
-  recordConsumerState(db, auth.organizationId, accountId, body.autoRun, now)
+  recordConsumerState(db, auth.organizationId, accountId, body.autoRun, now, {
+    source: 'commands_poll',
+    diagnostic: body.diagnostic,
+    policyRevision: receivedRevision,
+  })
   recordConsumerDecision(db, auth.organizationId, accountId, body.diagnostic, now)
   try {
     persistConsumerHistory(
@@ -1320,6 +1342,9 @@ export function pollExecutionCommand(
       organizationId: auth.organizationId,
       accountId,
       protocol,
+      autoRun: typeof body.autoRun === 'boolean' ? body.autoRun : null,
+      autoRunSource: 'commands_poll',
+      policyRevision: receivedRevision,
       ...diagnostic,
     })
   }
@@ -1446,6 +1471,7 @@ export function pollExecutionCommand(
       recordOrchestratorDecision(db, {
         organizationId: auth.organizationId,
         accountId,
+        jobId: typeof extra?.blockingJobId === 'number' ? extra.blockingJobId : undefined,
         decision,
         reason,
         policyRevision: policy?.revision ?? null,
@@ -1685,6 +1711,22 @@ export function pollExecutionCommand(
 
     if (account.paused !== 0 && !activeDraftValidationOnPausedProfile) {
       if (
+        isSelectorCircuitBreakerPause(account) &&
+        (!account.pauseSource || !account.pauseSelectorVersion)
+      ) {
+        backfillLegacySelectorPauseMetadata(
+          db,
+          auth.organizationId,
+          accountId,
+          latestSelectorFailureVersionForAccount(
+            db,
+            auth.organizationId,
+            accountId,
+            account.pauseSelectorVersion,
+          ),
+        )
+      }
+      if (
         ['supervised', 'full'].includes(account.mode) &&
         localPause === 'none' &&
         !hasPendingWork &&
@@ -1733,7 +1775,10 @@ export function pollExecutionCommand(
           }
           if (recovery.state !== 'manual_pause' && recovery.state !== 'idle') {
             return finishNoCommand('blocked_pause', recovery.reason, account.mode, {
+              blockingJobId: recovery.blockingJobId,
               recoveryState: recovery.state,
+              failureDomain: recovery.failureDomain,
+              buildRelevance: recovery.buildRelevance,
               previousSelectorVersion: recovery.previousSelectorVersion,
               loadedSelectorVersion: recovery.loadedSelectorVersion,
               nextEligibleAt: recovery.nextEligibleAt,
@@ -2152,6 +2197,7 @@ export function pollExecutionCommand(
       hasActiveLease: number
     }>
     const isolatedVehicleIds = new Set<number>()
+    let recoveryResult: ReturnType<typeof evaluateSelectorRecoveryCandidate> | null = null
     if (unresolvedRows.length > 0) {
       const activeOrLeased = unresolvedRows.find(
         (row) => row.status === 'filling' || row.hasActiveLease === 1,
@@ -2165,7 +2211,6 @@ export function pollExecutionCommand(
         )
       }
 
-      let recoveryResult: ReturnType<typeof evaluateSelectorRecoveryCandidate> | null = null
       if (facebookReady !== false) {
         recoveryResult = evaluateSelectorRecoveryCandidate(
           db,
@@ -2191,8 +2236,10 @@ export function pollExecutionCommand(
         }
       }
 
-      const decisions = unresolvedRows.map((row) =>
-        classifyUnresolvedJobBlocking(
+      const recoveryFor = (jobId: number) => recoveryResult?.jobDecisions?.get(jobId)
+      const decisions = unresolvedRows.map((row) => {
+        const recovery = recoveryFor(row.id)
+        return classifyUnresolvedJobBlocking(
           db,
           auth.organizationId,
           {
@@ -2206,28 +2253,34 @@ export function pollExecutionCommand(
           },
           {
             selectorRecoveryEligible: false,
-            validationExhaustedOnCurrentBuild: recoveryResult?.state === 'validation_exhausted',
+            validationExhaustedOnCurrentBuild:
+              recovery?.eligible === false && recovery.state === 'validation_exhausted',
+            audienceBlocked:
+              recovery?.eligible === false &&
+              recovery.failureDomain === 'audience_availability' &&
+              (recovery.state === 'audience_blocked' || recovery.state === 'validation_backoff'),
           },
-        ),
-      )
+        )
+      })
 
       // P1.3: Autonomous bounded recovery for proven pre-click technical failures on the
       // same build (e.g. future Job #10 equivalents with publishAttempted=false, published=false,
       // publish_attempt_at IS NULL). Respects auto_retry, max_retries, full autonomy mode and
       // progressive backoff; NEVER releases uncertain publications, open conflicts or platform restrictions.
-      const sameBuildPreClickCandidate =
-        account.mode === 'full' &&
-        account.paused === 0 &&
-        recoveryResult?.state === 'outdated_extension' &&
-        recoveryResult?.buildRelevance === 'same_build'
-      if (sameBuildPreClickCandidate) {
+      if (account.mode === 'full' && account.paused === 0) {
         const orgRetryRow = db
           .prepare('SELECT auto_retry autoRetry FROM organization_settings WHERE organization_id=?')
           .get(auth.organizationId) as { autoRetry?: number } | undefined
         if (orgRetryRow?.autoRetry === 1) {
           for (let i = 0; i < decisions.length; i++) {
             const item = decisions[i]
+            const recovery = recoveryFor(item.jobId)
             if (
+              recovery?.eligible !== false ||
+              recovery.state !== 'outdated_extension' ||
+              recovery.buildRelevance !== 'same_build' ||
+              recovery.failureDomain === 'audience_availability' ||
+              recovery.failureDomain === 'audience_identity' ||
               !item.blocksOtherVehicles ||
               item.status !== 'awaiting_confirmation' ||
               !item.assessment ||
@@ -2264,7 +2317,7 @@ export function pollExecutionCommand(
                      execution_stage='',execution_stage_updated_at=NULL,
                      updated_at=CURRENT_TIMESTAMP
                  WHERE id=? AND organization_id=? AND status='awaiting_confirmation'
-                   AND paused=0 AND publish_attempt_at IS NULL`,
+                   AND paused=0 AND extension_visible=1 AND publish_attempt_at IS NULL`,
               )
               .run(item.jobId, auth.organizationId)
             if (requeued.changes === 1) {
@@ -2305,28 +2358,29 @@ export function pollExecutionCommand(
 
       const blockingDecision = decisions.find((item) => item.blocksOtherVehicles)
       if (blockingDecision) {
+        const recovery =
+          recoveryFor(blockingDecision.jobId) ||
+          (recoveryResult?.eligible === false &&
+          recoveryResult.blockingJobId === blockingDecision.jobId
+            ? recoveryResult
+            : null)
         const useRecoveryReason =
-          recoveryResult &&
-          (recoveryResult.state === 'outdated_extension' ||
-            recoveryResult.state === 'validation_backoff' ||
-            recoveryResult.state === 'validation_exhausted' ||
-            recoveryResult.state === 'fenced_uncertain')
+          recovery?.eligible === false && blockingDecision.blocking === 'recoverable_via_validation'
         return finishNoCommand(
           'blocked_unresolved_work',
-          useRecoveryReason
-            ? recoveryResult!.reason
-            : `Trabalho #${blockingDecision.jobId} (${blockingDecision.status}) impede novo despacho neste perfil.`,
+          useRecoveryReason ? recovery.reason : blockingDecision.reason,
           account.mode,
           {
             blockingJobId: blockingDecision.jobId,
             blockingStatus: blockingDecision.status,
             blockingKind: blockingDecision.blocking,
-            recoveryState: recoveryResult?.state ?? null,
-            classification:
-              recoveryResult?.classification ?? blockingDecision.assessment?.classification ?? null,
-            previousSelectorVersion: recoveryResult?.previousSelectorVersion ?? null,
-            loadedSelectorVersion: recoveryResult?.loadedSelectorVersion ?? null,
-            nextEligibleAt: recoveryResult?.nextEligibleAt ?? null,
+            recoveryState: recovery?.eligible === false ? recovery.state : null,
+            failureDomain: recovery?.failureDomain ?? null,
+            buildRelevance: recovery?.eligible === false ? (recovery.buildRelevance ?? null) : null,
+            classification: blockingDecision.assessment?.classification ?? null,
+            previousSelectorVersion: recovery?.previousSelectorVersion ?? null,
+            loadedSelectorVersion: recovery?.loadedSelectorVersion ?? null,
+            nextEligibleAt: recovery?.eligible === false ? recovery.nextEligibleAt : null,
           },
         )
       }
@@ -2419,6 +2473,7 @@ export function pollExecutionCommand(
 
     let selected: (typeof candidates)[number] | null = null
     let lastSkipReason = ''
+    let blockedAudienceJob: number | null = null
     for (const candidate of candidates) {
       if (isolatedVehicleIds.has(candidate.vehicleId)) {
         lastSkipReason = `Veículo do trabalho #${candidate.id} possui falha pré-publicação isolada aguardando revisão ou correção de build.`
@@ -2460,13 +2515,27 @@ export function pollExecutionCommand(
         lastSkipReason = `Trabalho #${candidate.id} já possui comando ativo.`
         continue
       }
+      const audience = readJobAudiencePlan(db, auth.organizationId, accountId, candidate.id, now)
+      if (audience.restriction) {
+        blockedAudienceJob = candidate.id
+        lastSkipReason =
+          'Destinos obrigatórios indisponíveis para o trabalho #' + candidate.id + '.'
+        continue
+      }
       selected = candidate
       break
     }
 
     if (!selected) {
       if (candidates.length > 0 && lastSkipReason) {
-        return finishNoCommand('no_eligible_job', lastSkipReason, account.mode)
+        return finishNoCommand(
+          blockedAudienceJob ? 'blocked_audience' : 'no_eligible_job',
+          lastSkipReason,
+          account.mode,
+          blockedAudienceJob
+            ? { blockingJobId: blockedAudienceJob, failureDomain: 'audience_availability' }
+            : undefined,
+        )
       }
       if (nextScheduledAt) {
         return finishNoCommand(
@@ -2475,6 +2544,20 @@ export function pollExecutionCommand(
           account.mode,
           { nextScheduledAt },
         )
+      }
+      if (
+        recoveryResult?.eligible === false &&
+        recoveryResult.blockingJobId &&
+        ['audience_blocked', 'validation_exhausted', 'validation_backoff'].includes(
+          recoveryResult.state,
+        )
+      ) {
+        return finishNoCommand('blocked_unresolved_work', recoveryResult.reason, account.mode, {
+          blockingJobId: recoveryResult.blockingJobId,
+          recoveryState: recoveryResult.state,
+          failureDomain: recoveryResult.failureDomain,
+          nextEligibleAt: recoveryResult.nextEligibleAt,
+        })
       }
       return finishNoCommand(
         'queue_empty',
@@ -3381,23 +3464,89 @@ export function startExecutionCommand(
   }
 
   const settings = db
-    .prepare(
-      'SELECT auto_advance autoAdvance,fill_groups fillGroups,target_groups targetGroups FROM organization_settings WHERE organization_id=?',
-    )
-    .get(auth.organizationId) as Record<string, unknown> | undefined
-  let targetGroups: string[] = []
-  try {
-    const parsed = JSON.parse(String(settings?.targetGroups || '[]'))
-    if (Array.isArray(parsed)) targetGroups = parsed.map(String)
-  } catch {
-    /* ignore legacy malformed groups */
-  }
-  if (deps.marketplaceGroups && deps.groupTarget) {
-    const configuredGroups = deps.marketplaceGroups(auth.organizationId, true)
-    if (configuredGroups.length) targetGroups = configuredGroups.map(deps.groupTarget)
-  }
+    .prepare('SELECT auto_advance autoAdvance FROM organization_settings WHERE organization_id=?')
+    .get(auth.organizationId) as { autoAdvance: number } | undefined
 
   const leaseSeconds = 120
+  const leaseExpiresAt = new Date(now + leaseSeconds * 1000).toISOString()
+  const prepareAudience = (draft: boolean, recovering: boolean) => {
+    const plan = readJobAudiencePlan(db, auth.organizationId, accountId, job.id, now)
+    const budgetKey = draft
+      ? readPendingValidationRecord(db, auth.organizationId, commandUid)?.budgetKey
+      : ''
+    if (
+      plan.restriction ||
+      (budgetKey?.startsWith('audience:') && budgetKey !== 'audience:' + plan.targetKey)
+    ) {
+      throw new CentralCommandError(
+        409,
+        'O plano de destinos obrigatórios mudou ou está indisponível.',
+        'audience_plan_unavailable',
+      )
+    }
+    let reservedGroupCount = 0
+    if (recovering) {
+      const snapshot = readCommandAudienceSnapshot(db, auth.organizationId, job.id, commandUid)
+      if (
+        typeof snapshot.audienceTargetKey === 'string' &&
+        snapshot.audienceTargetKey !== plan.targetKey
+      ) {
+        throw new CentralCommandError(
+          409,
+          'O plano mudou depois do início da execução.',
+          'audience_plan_changed',
+        )
+      }
+    }
+    if (!draft && plan.campaignId !== null) {
+      if (recovering) {
+        const targets = readCampaignReservationTargets(
+          db,
+          auth.organizationId,
+          accountId,
+          job.id,
+          reservationToken,
+          plan.campaignId,
+        )
+        if (audienceTargetKey(targets) === plan.targetKey) reservedGroupCount = targets.length
+        if (reservedGroupCount === plan.requiredTargets.length) {
+          extendCampaignReservationsInTx(
+            db,
+            auth.organizationId,
+            job.id,
+            reservationToken,
+            leaseExpiresAt,
+          )
+        }
+      } else {
+        const reserved = reserveCampaignGroupsForJobInTx(
+          db,
+          auth.organizationId,
+          job.id,
+          accountId,
+          reservationToken,
+          leaseExpiresAt,
+          { groupTarget: deps.groupTarget, now, keepAssignedTargets: true },
+        )
+        if (audienceTargetKey(reserved.targetGroups) === plan.targetKey) {
+          reservedGroupCount = reserved.reservedGroupIds.length
+        }
+      }
+      if (reservedGroupCount !== plan.requiredTargets.length) {
+        throw new CentralCommandError(
+          409,
+          'As reservas de todos os destinos obrigatórios não estão disponíveis.',
+          'audience_reservation_conflict',
+        )
+      }
+    }
+    return {
+      plan,
+      reservedGroupCount,
+      targetGroups: plan.requiredTargets,
+      fillGroups: plan.source !== 'marketplace_only',
+    }
+  }
   db.exec('BEGIN IMMEDIATE')
   let inTx = true
   let guardResult: Extract<
@@ -3534,36 +3683,14 @@ export function startExecutionCommand(
       if (isRecoveryValidation) {
         updateDraftValidationExpectedPhotosInTx(db, auth.organizationId, commandUid, images.length)
       }
-      const campaignGroups = isRecoveryValidation
-        ? {
-            hasCampaignAssignments: targetGroups.length > 0,
-            campaignId: null,
-            targetGroups: targetGroups.slice(0, 20),
-            reservedGroupIds: [] as number[],
-            skippedLockedGroupIds: [] as number[],
-          }
-        : reserveCampaignGroupsForJobInTx(
-            db,
-            auth.organizationId,
-            job.id,
-            accountId,
-            reservationToken,
-            new Date(now + leaseSeconds * 1000).toISOString(),
-            { groupTarget: deps.groupTarget, now },
-          )
-      const effectiveTargetGroups = isRecoveryValidation
-        ? targetGroups.slice(0, 20)
-        : campaignGroups.hasCampaignAssignments
-          ? campaignGroups.targetGroups
-          : targetGroups
+      const {
+        plan,
+        targetGroups: effectiveTargetGroups,
+        fillGroups,
+      } = prepareAudience(isRecoveryValidation, true)
       const autoPublish =
         !isRecoveryValidation && liveCmd.autonomyMode === 'full' && liveCmd.autoPublish === 1
       const autoAdvance = isRecoveryValidation || Boolean(settings?.autoAdvance) || autoPublish
-      const fillGroups = isRecoveryValidation
-        ? effectiveTargetGroups.length > 0
-        : campaignGroups.hasCampaignAssignments
-          ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
-          : Boolean(settings?.fillGroups)
       deps.recordJobEvent(auth.organizationId, job.id, 'execution_start_recovered', null, {
         accountId,
         instanceId,
@@ -3573,10 +3700,10 @@ export function startExecutionCommand(
         centralRevision: livePolicy.revision,
         centralMode: liveCmd.autonomyMode,
         ...(isRecoveryValidation ? { commandPurpose: 'draft_validation' } : {}),
-        ...(campaignGroups.campaignId ? { campaignId: campaignGroups.campaignId } : {}),
-        ...(isRecoveryValidation
-          ? { authorizedGroupTargets: effectiveTargetGroups.slice(0, 20) }
-          : {}),
+        ...(plan.campaignId ? { campaignId: plan.campaignId } : {}),
+        authorizedGroupTargets: effectiveTargetGroups,
+        audienceTargetKey: plan.targetKey,
+        audiencePlanSource: plan.source,
       })
       recordOrchestratorDecision(db, {
         organizationId: auth.organizationId,
@@ -3616,6 +3743,7 @@ export function startExecutionCommand(
           fillGroups,
           targetGroups: effectiveTargetGroups,
           autoPublish,
+          ...(plan.source === 'marketplace_only' ? { marketplaceOnlyAuthorized: true } : {}),
           ...(isRecoveryValidation ? { validationOnly: true } : {}),
         },
       }
@@ -3821,35 +3949,14 @@ export function startExecutionCommand(
       )
     }
 
-    const campaignGroups = startIsDraftValidation
-      ? {
-          hasCampaignAssignments: targetGroups.length > 0,
-          campaignId: null,
-          targetGroups: targetGroups.slice(0, 20),
-          reservedGroupIds: [] as number[],
-          skippedLockedGroupIds: [] as number[],
-        }
-      : reserveCampaignGroupsForJobInTx(
-          db,
-          auth.organizationId,
-          job.id,
-          accountId,
-          reservationToken,
-          new Date(now + leaseSeconds * 1000).toISOString(),
-          { groupTarget: deps.groupTarget, now },
-        )
-    const effectiveTargetGroups = startIsDraftValidation
-      ? targetGroups.slice(0, 20)
-      : campaignGroups.hasCampaignAssignments
-        ? campaignGroups.targetGroups
-        : targetGroups
+    const {
+      plan,
+      reservedGroupCount,
+      targetGroups: effectiveTargetGroups,
+      fillGroups,
+    } = prepareAudience(startIsDraftValidation, false)
     const autoAdvance =
       startIsDraftValidation || Boolean(settings?.autoAdvance) || guardResult.autoPublish
-    const fillGroups = startIsDraftValidation
-      ? effectiveTargetGroups.length > 0
-      : campaignGroups.hasCampaignAssignments
-        ? Boolean(settings?.fillGroups) && effectiveTargetGroups.length > 0
-        : Boolean(settings?.fillGroups)
     if (startIsDraftValidation) {
       updateDraftValidationExpectedPhotosInTx(db, auth.organizationId, commandUid, images.length)
     }
@@ -3873,16 +3980,15 @@ export function startExecutionCommand(
               expectedPhotoCount: images.length,
             }
           : {}),
-        ...(campaignGroups.campaignId
+        ...(plan.campaignId
           ? {
-              campaignId: campaignGroups.campaignId,
-              reservedGroupCount: campaignGroups.reservedGroupIds.length,
-              skippedLockedGroupCount: campaignGroups.skippedLockedGroupIds.length,
+              campaignId: plan.campaignId,
+              reservedGroupCount,
             }
           : {}),
-        ...(startIsDraftValidation
-          ? { authorizedGroupTargets: effectiveTargetGroups.slice(0, 20) }
-          : {}),
+        authorizedGroupTargets: effectiveTargetGroups,
+        audienceTargetKey: plan.targetKey,
+        audiencePlanSource: plan.source,
         automation: {
           autoAdvance,
           fillGroups,
@@ -3909,10 +4015,10 @@ export function startExecutionCommand(
         commandPurpose: guardResult.commandPurpose,
         maxExecutionDeadlineAt,
         triggerSource: guardResult.triggerSource,
-        ...(campaignGroups.campaignId
+        ...(plan.campaignId
           ? {
-              campaignId: campaignGroups.campaignId,
-              reservedGroupCount: campaignGroups.reservedGroupIds.length,
+              campaignId: plan.campaignId,
+              reservedGroupCount,
             }
           : {}),
       },
@@ -3949,6 +4055,7 @@ export function startExecutionCommand(
         fillGroups,
         targetGroups: effectiveTargetGroups,
         autoPublish: guardResult.autoPublish,
+        ...(plan.source === 'marketplace_only' ? { marketplaceOnlyAuthorized: true } : {}),
         ...(startIsDraftValidation ? { validationOnly: true } : {}),
       },
     }

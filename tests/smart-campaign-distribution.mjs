@@ -650,6 +650,24 @@ try {
     'Failed profile must release its active group reservations',
   )
 
+  const confirmedGroupsReport = (execution) => ({
+    selectedGroups: execution.automation.targetGroups,
+    missingGroups: [],
+    groupOutcomes: execution.automation.targetGroups.map((expected) => {
+      const id = expected.match(/\/groups\/([^/?#]+)/)?.[1] || ''
+      return {
+        expected,
+        expectedGroupId: id,
+        observedGroupId: id,
+        observedName: expected.split('|')[0].trim(),
+        status: 'confirmed',
+        identityMatched: true,
+        availability: 'selected',
+        permission: 'allowed',
+      }
+    }),
+  })
+
   // Complete P1 V1 and P3 V1!
   for (const [accId, exec, itemNum] of [
     [p1.id, exec1, 550001],
@@ -667,16 +685,39 @@ try {
         policyRevision: rev,
       }),
     })
+    const intent = {
+      leaseToken: exec.leaseToken,
+      tabId: exec.tabId,
+      document: '/marketplace/create/vehicle',
+      documentId: exec.documentId,
+      commandUid: exec.commandUid,
+      instanceId: instances[accId],
+      policyRevision: rev,
+    }
+    await assert.rejects(
+      api(`/extension/jobs/${exec.jobId}/publish-started`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...intent,
+          report: {
+            selectedGroups: exec.automation.targetGroups,
+            groupOutcomes: confirmedGroupsReport(exec).groupOutcomes.slice(1),
+          },
+        }),
+      }),
+      (error) => error.status === 409 && error.body.reason === 'authorized_groups_not_confirmed',
+    )
+    assert.equal(
+      db
+        .prepare('SELECT publish_attempt_at attempt FROM publication_jobs WHERE id=?')
+        .get(exec.jobId).attempt,
+      null,
+    )
     await api(`/extension/jobs/${exec.jobId}/publish-started`, {
       method: 'POST',
       body: JSON.stringify({
-        leaseToken: exec.leaseToken,
-        tabId: exec.tabId,
-        document: '/marketplace/create/vehicle',
-        documentId: exec.documentId,
-        commandUid: exec.commandUid,
-        instanceId: instances[accId],
-        policyRevision: rev,
+        ...intent,
+        report: confirmedGroupsReport(exec),
       }),
     })
     await api(`/extension/jobs/${exec.jobId}/fill-result`, {
@@ -737,6 +778,7 @@ try {
       commandUid: exec1V2.commandUid,
       instanceId: instances[p1.id],
       policyRevision: rev,
+      report: confirmedGroupsReport(exec1V2),
     }),
   })
   await api(`/extension/jobs/${exec1V2.jobId}/fill-result`, {
@@ -787,6 +829,7 @@ try {
       commandUid: exec3V2.commandUid,
       instanceId: instances[p3.id],
       policyRevision: rev,
+      report: confirmedGroupsReport(exec3V2),
     }),
   })
   const uncertainRes = await api(`/extension/jobs/${exec3V2.jobId}/fill-result`, {
@@ -1047,6 +1090,7 @@ try {
       commandUid: execP2V4.commandUid,
       instanceId: instances[p2.id],
       policyRevision: rev,
+      report: confirmedGroupsReport(execP2V4),
     }),
   })
 

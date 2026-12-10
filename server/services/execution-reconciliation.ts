@@ -17,6 +17,36 @@ export type ReconciliationClassification =
   | 'pre_publish_fill_failure'
   | 'manual_review_required'
 
+// Recovery cannot compete with an active execution for the same vehicle.
+export function vehicleRecoveryConflict(
+  db: DatabaseSync,
+  org: number,
+  vehicleId: number,
+  jobId: number,
+  draft: boolean,
+) {
+  const siblings = db
+    .prepare(
+      `SELECT j.id,j.status,
+        EXISTS(SELECT 1 FROM central_execution_commands c
+          WHERE c.organization_id=j.organization_id AND c.publication_job_id=j.id
+            AND c.command_purpose='draft_validation' AND c.delivery_state='started'
+            AND c.reservation_token=j.lease_token) validating
+      FROM publication_jobs j WHERE j.organization_id=? AND j.vehicle_id=? AND j.id<>?
+      AND (j.status IN ('filling','awaiting_confirmation')
+        OR (j.lease_token IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP))`,
+    )
+    .all(org, vehicleId, jobId) as Array<{ id: number; status: string; validating: number }>
+  return siblings.some(
+    (other) =>
+      other.validating === 1 ||
+      (draft &&
+        (other.status !== 'awaiting_confirmation' ||
+          openResultConflict(db, org, other.id) ||
+          fullHistoryPublicationMayExist(db, org, other.id))),
+  )
+}
+
 export type JobReconciliationAssessment = {
   jobId: number
   status: string
@@ -720,15 +750,8 @@ export function classifyJobReconciliation(
         Boolean(item && typeof item === 'object' && !Array.isArray(item)),
       )
     : []
-  const groupStatuses = groupOutcomes.map((item) => String(item.status || '')).filter(Boolean)
   const flowIssues = Array.isArray(report.flowIssues) ? report.flowIssues.map(String) : []
   if (flowIssues.some(hasRestrictionSignal)) platformRestrictionObserved = true
-  if (
-    groupStatuses.some((status) =>
-      ['limit_reached', 'permission_denied', 'restricted', 'unavailable'].includes(status),
-    )
-  )
-    platformRestrictionObserved = true
 
   const filledCount = Math.max(0, Number(report.filledCount) || 0)
   const totalCount = Math.max(0, Number(report.totalCount) || 0)
@@ -897,7 +920,7 @@ export function classifyJobReconciliation(
 
   const groupReview = groupSelectionReview(report)
   const explicitPrePublishGroupProof =
-    groupReview === 'recoverable' &&
+    groupReview !== null &&
     hasStructuredReport &&
     report.published === false &&
     report.publishAttempted === false &&

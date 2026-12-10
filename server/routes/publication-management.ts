@@ -4,6 +4,7 @@ import { openResultConflict } from '../services/result-conflicts.ts'
 import { organizationScheduleHistory } from '../services/schedule-history.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
+import { readJobAudiencePlan } from '../services/audience-plan.ts'
 import { calculateOptimalSchedule } from '../services/smart-scheduler.ts'
 import { profileCapacity } from '../services/profile-capacity.ts'
 import { findBestAccountForVehicle } from '../modules/accounts.ts'
@@ -779,6 +780,10 @@ export async function handlePublicationManagementRoute(
           error: 'Há resultado em conflito. Verifique o Facebook antes de alterar o trabalho.',
         })
       }
+      const priorAudience =
+        nextStatus === 'pending'
+          ? readJobAudiencePlan(db, auth.organizationId, job.accountId, Number(publication[1]))
+          : null
       if (nextStatus === 'pending')
         db.prepare(
           "UPDATE publication_jobs SET status='pending',paused=0,extension_visible=1,error_code=NULL,fill_report='',publish_attempt_at=NULL,last_lease_token=NULL,started_at=NULL,filled_at=NULL,removed_at=NULL,retry_count=retry_count+1,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?",
@@ -847,6 +852,14 @@ export async function handlePublicationManagementRoute(
           status: nextStatus,
           retryConsumed: nextStatus === 'pending',
           confirmedNoPublication: b.confirmNoPublication === true,
+          ...(priorAudience
+            ? {
+                audiencePlanSource: priorAudience.source,
+                authorizedGroupTargets: priorAudience.requiredTargets,
+                requiredTargetsIncomplete:
+                  priorAudience.restriction === 'incomplete_historical_targets',
+              }
+            : {}),
           ...(nextStatus === 'completed'
             ? { confirmationSource: 'manual_admin', automaticPublication: false }
             : {}),

@@ -7,6 +7,7 @@ import { isSelectorCircuitBreakerPause } from './selector-health.ts'
 import {
   classifyJobReconciliation,
   fullHistoryPublicationMayExist,
+  vehicleRecoveryConflict,
 } from './execution-reconciliation.ts'
 
 export type AutonomyMode = 'disabled' | 'manual' | 'supervised' | 'full'
@@ -285,6 +286,8 @@ export function centralReservationGuard(
     )
     .get(jobId, org, accountId) as
     { vehicleId: number; status: string; paused: number; visible: number } | undefined
+  if (job && vehicleRecoveryConflict(db, org, job.vehicleId, jobId, isDraftValidation))
+    return deny('same_vehicle_recovery_conflict')
   if (isDraftValidation) {
     if (
       !job ||
@@ -318,6 +321,8 @@ export function centralReservationGuard(
   } else {
     if (!job || job.status !== 'pending' || job.paused !== 0 || job.visible !== 1)
       return deny('pending_only')
+    if (fullHistoryPublicationMayExist(db, org, jobId) || openResultConflict(db, org, jobId))
+      return deny('publication_uncertain')
     const unresolvedOthers = db
       .prepare(
         `SELECT id, vehicle_id vehicleId, status, COALESCE(recovery_state,'') recoveryState
@@ -553,6 +558,8 @@ export function centralPublishGuard(
   if (account.sessionActive !== 1) return deny('session_invalid')
   if (account.mode !== 'full') return deny('supervised_only')
   if (openResultConflict(db, org, jobId)) return deny('result_conflict')
+  if (vehicleRecoveryConflict(db, org, job.vehicleId, jobId, false))
+    return deny('same_vehicle_recovery_conflict')
   let authorizedMultiProfileCampaign: boolean
   try {
     authorizedMultiProfileCampaign = Boolean(

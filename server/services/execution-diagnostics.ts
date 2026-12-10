@@ -297,12 +297,31 @@ export function consumerOperationalBlock(
 // Last observed consumer state is advisory, scoped to this server/database.
 // A restart or stale heartbeat means unknown, never permission to publish.
 const consumerStates = new WeakMap<object, Map<string, { enabled: boolean; reportedAt: number }>>()
+type ConsumerRunSource = 'presence' | 'commands_poll'
+const consumerRunSamples = new WeakMap<
+  object,
+  Map<
+    string,
+    Partial<
+      Record<
+        ConsumerRunSource,
+        {
+          autoRun: boolean
+          receivedAt: number
+          diagnosticAt: number | null
+          policyRevision: number | null
+        }
+      >
+    >
+  >
+>()
 export function recordConsumerState(
   db: object,
   org: number,
   accountId: number,
   value: unknown,
   now = Date.now(),
+  observation?: { source: ConsumerRunSource; diagnostic: unknown; policyRevision: unknown },
 ) {
   let states = consumerStates.get(db)
   if (!states) {
@@ -316,6 +335,42 @@ export function recordConsumerState(
     return
   }
   states.set(key, { enabled: value, reportedAt: now })
+  if (observation) {
+    let samples = consumerRunSamples.get(db)
+    if (!samples) {
+      samples = new Map()
+      consumerRunSamples.set(db, samples)
+    }
+    for (const [id, records] of samples) {
+      if (Object.values(records).every((sample) => now - sample.receivedAt > 300000))
+        samples.delete(id)
+    }
+    const records = samples.get(key) || {}
+    const at = sanitizeConsumerDiagnostic(observation.diagnostic)?.at
+    records[observation.source] = {
+      autoRun: value,
+      receivedAt: now,
+      diagnosticAt: typeof at === 'number' ? at : null,
+      policyRevision:
+        typeof observation.policyRevision === 'number' &&
+        Number.isSafeInteger(observation.policyRevision)
+          ? observation.policyRevision
+          : null,
+    }
+    samples.set(key, records)
+  }
+}
+
+export function advisoryConsumerRunSamples(
+  db: object,
+  org: number,
+  accountId: number,
+  now = Date.now(),
+) {
+  const records = consumerRunSamples.get(db)?.get(org + ':' + accountId) || {}
+  return Object.entries(records)
+    .filter(([, sample]) => now - sample.receivedAt <= 300000)
+    .map(([source, sample]) => ({ source, ...sample }))
 }
 export function consumerState(db: object, org: number, accountId: number, now = Date.now()) {
   const state = consumerStates.get(db)?.get(org + ':' + accountId)

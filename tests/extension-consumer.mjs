@@ -224,6 +224,8 @@ async function runConsumer(queue, network = {}, settings = {}) {
           status: 409,
           json: async () => ({ error: 'Conflito', conflictCode: 'lease_expired', conflictId: 71 }),
         }
+      if (outcome && typeof outcome === 'object')
+        return { ok: true, status: 200, json: async () => outcome }
       return { ok: true, status: 200, json: async () => ({ ok: true, status: 'completed' }) }
     }
     if (String(url).includes('/extension/conflicts/status')) {
@@ -661,7 +663,15 @@ console.log('✓ Queue consumer ignores non-retryable errors and uncertain publi
 }
 
 {
-  const result = await runConsumer({ jobs: [] }, {})
+  const result = await runConsumer(
+    { jobs: [] },
+    {
+      fillResults: [
+        { ok: true, status: 'awaiting_confirmation', draftValidation: { passed: false } },
+        { ok: true, status: 'pending', draftValidation: { passed: true } },
+      ],
+    },
+  )
   result.stored.pendingJob = {
     jobId: 78,
     leaseToken: 'lease-78',
@@ -708,6 +718,7 @@ console.log('✓ Queue consumer ignores non-retryable errors and uncertain publi
       draftValidation: {
         validationCompleted: true,
         tabCloseReason: 'audience_ready_groups_validated',
+        validationTerminal: true,
         audienceStage: { state: 'audience_ready', transitionPending: false },
       },
     },
@@ -716,6 +727,7 @@ console.log('✓ Queue consumer ignores non-retryable errors and uncertain publi
   assert.deepEqual(result.removedTabs, [78])
   assert.equal(result.stored.lastValidationTabClosure.reason, 'audience_ready_groups_validated')
   assert.equal(result.stored.lastValidationTabClosure.resultReceived, true)
+  assert.equal(result.stored.lastValidationTabClosure.transitionPending, false)
   console.log(
     '✓ Fechamento de validação registra motivo e nunca ocorre durante transição pendente.',
   )
