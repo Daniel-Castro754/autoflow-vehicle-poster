@@ -342,7 +342,7 @@ async function checkAndRecordNavigationBudget(accountId, cmd, meta = {}) {
   return { allowed: true, attempts, elapsedMs }
 }
 
-async function marketplaceReady(tabId, attempts = 50) {
+async function marketplaceReady(tabId, attempts = 50, commandDeadline = Infinity) {
   const maxAttempts =
     Number.isInteger(globalThis.__AUTOFLOW_READY_ATTEMPTS) &&
     globalThis.__AUTOFLOW_READY_ATTEMPTS > 0
@@ -358,11 +358,21 @@ async function marketplaceReady(tabId, attempts = 50) {
   let sawComplete = false
   let contentScriptResponded = false
   let lastState = null
-  for (let i = 0; i < maxAttempts; i++) {
-    const tab = await new Promise((resolve) =>
-      chrome.tabs.get(tabId, (item) => resolve(chrome.runtime.lastError ? null : item)),
-    )
-    if (!tab) {
+  const deadline = Math.min(commandDeadline, startedAt + maxAttempts * pollMs)
+  const callbackResult = (send) =>
+    new Promise((resolve) => {
+      const timer = setTimeout(
+        () => resolve(undefined),
+        Math.max(0, Math.min(1000, deadline - Date.now())),
+      )
+      send((value) => {
+        clearTimeout(timer)
+        resolve(chrome.runtime.lastError || !value ? null : value)
+      })
+    })
+  for (let i = 0; i < maxAttempts && Date.now() < deadline; i++) {
+    const tab = await callbackResult((done) => chrome.tabs.get(tabId, done))
+    if (tab === null) {
       return {
         ready: false,
         tabClosed: true,
@@ -371,14 +381,12 @@ async function marketplaceReady(tabId, attempts = 50) {
         reason: 'A aba do Facebook foi fechada.',
       }
     }
-    if (tab.status === 'loading') {
+    if (tab?.status === 'loading') {
       sawLoading = true
-    } else if (tab.status === 'complete') {
+    } else if (tab?.status === 'complete') {
       sawComplete = true
-      const state = await new Promise((resolve) =>
-        chrome.tabs.sendMessage(tabId, { type: 'AUTOFLOW_MARKETPLACE_SESSION_STATUS' }, (value) =>
-          resolve(chrome.runtime.lastError ? null : value),
-        ),
+      const state = await callbackResult((done) =>
+        chrome.tabs.sendMessage(tabId, { type: 'AUTOFLOW_MARKETPLACE_SESSION_STATUS' }, done),
       )
       if (state && typeof state === 'object') {
         contentScriptResponded = true
@@ -409,9 +417,14 @@ async function marketplaceReady(tabId, attempts = 50) {
         }
       }
     }
-    await new Promise((resolve) => setTimeout(resolve, pollMs))
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.max(0, Math.min(pollMs, deadline - Date.now()))),
+    )
   }
   const elapsedMs = Math.max(0, Date.now() - startedAt)
+  if (Date.now() >= commandDeadline) {
+    return { ready: false, failureCode: 'pre_start_command_expired', elapsedMs }
+  }
   if (sawLoading && !sawComplete) {
     return {
       ready: false,
@@ -1773,6 +1786,18 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
       return
     }
 
+    const initCheckpoint = {
+      ...matchingInit,
+      commandUid: cmd.commandUid,
+      jobId: cmd.jobId,
+      accountId,
+      instanceId: state.instanceId,
+      attempts: nextAttempts,
+      startedAt: initStartedAt,
+      updatedAt: Date.now(),
+      buildFingerprint,
+    }
+    await chrome.storage.local.set({ activeCommandInit: initCheckpoint })
     const ackResponse = await acknowledgeCentralCommand(
       cmd.commandUid,
       accountId,
@@ -1805,9 +1830,7 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
       reusedTab = true
       knownMarketplaceTabIds.add(tabId)
       const reusedRecord = {
-        ...matchingInit,
-        attempts: nextAttempts,
-        updatedAt: Date.now(),
+        ...initCheckpoint,
         previousStage: matchingInit.executionStage || 'tab_created',
         executionStage: 'tab_reused',
         buildFingerprint,
@@ -1861,11 +1884,19 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
         })
         return
       }
-      const tab = await chrome.tabs.create({
-        url: 'https://www.facebook.com/marketplace/create/vehicle',
-        active: true,
-      })
+      const tab = await chrome.tabs
+        .create({
+          url: 'https://www.facebook.com/marketplace/create/vehicle',
+          active: true,
+        })
+        .catch(() => null)
       if (!tab?.id) {
+        await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+        await recordConsumerDecision(accountId, 'command_init_aborted', {
+          jobId: cmd.jobId,
+          commandUid: cmd.commandUid,
+          abortReason: 'tab_create_failed',
+        })
         await acknowledgeCentralCommand(
           cmd.commandUid,
           accountId,
@@ -1874,7 +1905,7 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
           'tab_create_failed',
           cmd.policyRevision,
         ).catch(() => {})
-        throw new Error('O navegador não retornou o identificador da aba do Marketplace.')
+        return
       }
       tabId = tab.id
       knownMarketplaceTabIds.add(tabId)
@@ -1897,10 +1928,37 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
 
     let startInitiated = false
     try {
-      const status = await marketplaceReady(tabId)
-      if (!status.ready) {
+      const commandDeadline = Date.parse(cmd.expiresAt)
+      const status = await marketplaceReady(tabId, 50, commandDeadline)
+      if (!status.ready || Date.now() >= commandDeadline) {
         await chrome.storage.local.remove('activeCommandInit').catch(() => {})
-        const failureCode = String(status.failureCode || '')
+        const failureCode =
+          Date.now() >= commandDeadline
+            ? 'pre_start_command_expired'
+            : String(status.failureCode || '')
+        if (failureCode === 'pre_start_command_expired') {
+          await recordConsumerDecision(accountId, 'command_init_aborted', {
+            jobId: cmd.jobId,
+            commandUid: cmd.commandUid,
+            tabId,
+            abortReason: failureCode,
+          })
+          await acknowledgeCentralCommand(
+            cmd.commandUid,
+            accountId,
+            state.instanceId,
+            'rejected',
+            failureCode,
+            cmd.policyRevision,
+          ).catch(() => {})
+          await safeRemoveTab(tabId, {
+            jobId: cmd.jobId,
+            accountId,
+            commandUid: cmd.commandUid,
+            reason: failureCode,
+          })
+          return
+        }
         const isTechnicalInitFailure =
           status.buildMismatch === true ||
           failureCode === 'content_script_build_mismatch' ||
@@ -2023,12 +2081,48 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
         return
       }
 
+      if (Date.now() >= commandDeadline) {
+        await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+        await recordConsumerDecision(accountId, 'command_init_aborted', {
+          jobId: cmd.jobId,
+          commandUid: cmd.commandUid,
+          tabId,
+          abortReason: 'pre_start_command_expired',
+        })
+        await safeRemoveTab(tabId, {
+          jobId: cmd.jobId,
+          accountId,
+          commandUid: cmd.commandUid,
+          reason: 'pre_start_command_expired',
+        })
+        return
+      }
       startInitiated = true
       await executeCentralStart(state, cmd, tabId, { isRecovery: false })
     } catch (error) {
       await chrome.storage.local.remove('activeCommandInit').catch(() => {})
-      if (!startInitiated) await safeRemoveTab(tabId)
-      throw error
+      if (startInitiated) throw error
+      const reason = 'pre_start_readiness_failed'
+      await recordConsumerDecision(accountId, 'command_init_aborted', {
+        jobId: cmd.jobId,
+        commandUid: cmd.commandUid,
+        tabId,
+        abortReason: reason,
+      })
+      await acknowledgeCentralCommand(
+        cmd.commandUid,
+        accountId,
+        state.instanceId,
+        'rejected',
+        reason,
+        cmd.policyRevision,
+      ).catch(() => {})
+      await safeRemoveTab(tabId, {
+        reason,
+        jobId: cmd.jobId,
+        accountId,
+        commandUid: cmd.commandUid,
+      })
     }
   } finally {
     if (initializingCommandUid === cmd.commandUid) initializingCommandUid = null

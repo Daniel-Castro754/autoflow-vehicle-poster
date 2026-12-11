@@ -433,18 +433,18 @@ function createRealDomHarness(initialUrl = 'https://www.facebook.com/marketplace
       'const sleep = async (ms) => { __advanceClock(ms) }',
     )
     .replace(
-      '  function waitForDom(test, timeout = 20000) {',
-      `  async function waitForDom(test, timeout = 20000) {
+      '  function waitForDom(test, timeout = 20000, pollInterval = 350) {',
+      `  async function waitForDom(test, timeout = 20000, pollInterval = 350) {
     const end = Date.now() + timeout
     while (Date.now() <= end) {
       __tickHooks()
       const current = test()
       if (current) return current
-      __advanceClock(100)
+      __advanceClock(Math.min(100, pollInterval))
     }
     return null
   }
-  function __unusedWaitForDom(test, timeout = 20000) {`,
+  function __unusedWaitForDom(test, timeout = 20000, pollInterval = 350) {`,
     )
     .replace(
       '  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {',

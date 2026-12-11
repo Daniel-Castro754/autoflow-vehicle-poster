@@ -750,6 +750,8 @@ function runAudienceScenario(rowsSpec, targetGroups, { pages = null, hydrationMs
   let visibleRows = pages ? pages[0].map((index) => rowNodes[index]) : rowNodes
   let hydration
   let busy = false
+  const hiddenProgress = rowsSpec.some((item) => item.hiddenProgress)
+  const blockingProgress = rowsSpec.some((item) => item.blockingProgress)
   const scroller = {
     tagName: 'DIV',
     scrollTop: 0,
@@ -757,8 +759,21 @@ function runAudienceScenario(rowsSpec, targetGroups, { pages = null, hydrationMs
     clientHeight: 600,
     parentElement: null,
     closest: () => null,
-    querySelector: () => (busy ? {} : null),
-    querySelectorAll: (sel) => (sel.includes('checkbox') ? visibleRows.map((r) => r.cb) : []),
+    querySelector: (sel) => (sel.includes('progressbar') && (busy || hiddenProgress) ? {} : null),
+    querySelectorAll: (sel) => {
+      if (sel.includes('progressbar'))
+        return busy || hiddenProgress || blockingProgress
+          ? [
+              {
+                getBoundingClientRect: () => ({
+                  width: busy || blockingProgress ? 20 : 0,
+                  height: busy || blockingProgress ? 20 : 0,
+                }),
+              },
+            ]
+          : []
+      return sel.includes('checkbox') ? visibleRows.map((r) => r.cb) : []
+    },
     getBoundingClientRect: () => ({
       left: 10,
       top: 100,
@@ -951,6 +966,39 @@ function runAudienceScenario(rowsSpec, targetGroups, { pages = null, hydrationMs
   assert.equal(pubRes.validationBlocked, true)
 }
 
+// A hidden progress indicator is unrelated to an already populated audience.
+{
+  const harness = runAudienceScenario(
+    [
+      { label: 'Visível', hiddenProgress: true, href: '/groups/visible/' },
+      { label: 'Depois da rolagem', href: '/groups/scroll/' },
+      { label: 'Não autorizado' },
+    ],
+    ['Visível', 'Depois da rolagem', 'Ausente'],
+    {
+      pages: [
+        [0, 2],
+        [1, 2],
+      ],
+      hydrationMs: 420,
+    },
+  )
+  const result = await harness.runSelect()
+  assert.equal(result.selected.length, 2, JSON.stringify(result.outcomes))
+  assert.equal(result.outcomes[2].status, 'not_found')
+  assert.equal(result.observationSummary.discoveryComplete, true)
+}
+{
+  const harness = runAudienceScenario(
+    [{ label: 'Grupo ainda carregando', blockingProgress: true, href: '/groups/loading/' }],
+    ['Grupo ainda carregando', 'Destino desconhecido'],
+  )
+  const result = await harness.runSelect()
+  assert.equal(harness.getClickCount(), 0)
+  assert.equal(result.observationSummary.discoveryStopReason, 'visible_loading')
+  assert.equal(result.observationSummary.discoveryComplete, false)
+  assert.ok(result.outcomes.every((item) => item.status === 'list_incomplete'))
+}
 // A virtualized list can replace every checkbox without changing the visible count.
 // A same-name row at the top does not invalidate an exact ID found after hydration.
 {

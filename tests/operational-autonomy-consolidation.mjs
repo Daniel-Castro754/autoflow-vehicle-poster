@@ -414,8 +414,8 @@ function buildDraftPayload({
 
   // Scenario 29 & 30: Verify extension source contracts (build-info, stage separation, bounded dispatch_failed)
   const contentJs = readFileSync(join(process.cwd(), 'extension/content.js'), 'utf8')
-  assert.match(contentJs, /EXECUTION_ENGINE_VERSION\s*=\s*'2026\.12\.3'/)
-  assert.match(contentJs, /EVIDENCE_CONTRACT_VERSION\s*=\s*'2026\.12\.3'/)
+  assert.match(contentJs, /EXECUTION_ENGINE_VERSION\s*=\s*'2026\.12\.4'/)
+  assert.match(contentJs, /EVIDENCE_CONTRACT_VERSION\s*=\s*'2026\.12\.4'/)
   assert.match(contentJs, /groupsSelectionComplete/)
   assert.match(contentJs, /stage_transition_timeout/)
   const backgroundJs = readFileSync(join(process.cwd(), 'extension/background.js'), 'utf8')
