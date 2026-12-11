@@ -4,8 +4,8 @@
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
   const randomDelay = (min, max) => sleep(min + Math.random() * (max - min))
-  const EXECUTION_ENGINE_VERSION = '2026.12.3'
-  const EVIDENCE_CONTRACT_VERSION = '2026.12.3'
+  const EXECUTION_ENGINE_VERSION = '2026.12.4'
+  const EVIDENCE_CONTRACT_VERSION = '2026.12.4'
   const buildInfo = globalThis.AUTOFLOW_EXTENSION_BUILD || null
   const selectorConfig = globalThis.AUTOFLOW_SELECTOR_CONFIG || {
     version: 'embedded',
@@ -3953,7 +3953,7 @@
     return { button: null, state: 'missing', stateCode: 0 }
   }
 
-  function waitForDom(test, timeout = 20000) {
+  function waitForDom(test, timeout = 20000, pollInterval = 350) {
     const current = test()
     if (current) return Promise.resolve(current)
     return new Promise((resolve) => {
@@ -3976,6 +3976,7 @@
         childList: true,
         attributes: true,
         attributeFilter: [
+          'aria-busy',
           'aria-disabled',
           'aria-checked',
           'aria-expanded',
@@ -3992,7 +3993,7 @@
           'value',
         ],
       })
-      const poll = setInterval(check, 350)
+      const poll = setInterval(check, pollInterval)
       const deadline = setTimeout(() => finish(null), timeout)
     })
   }
@@ -4952,7 +4953,9 @@
     const rows = readGroupRows(controls)
     const busy =
       scroller?.getAttribute?.('aria-busy') === 'true' ||
-      Boolean(scroller?.querySelector?.('[aria-busy="true"],[role="progressbar"]')) ||
+      [...(scroller?.querySelectorAll?.('[aria-busy="true"],[role="progressbar"]') || [])].some(
+        visible,
+      ) ||
       controls.some((control) => Boolean(control.closest?.('[aria-busy="true"]')))
     const signature = JSON.stringify([busy, rows.map((row) => [row.distinctIds, row.name])])
     return { controls, scroller, rows, busy, signature }
@@ -4986,6 +4989,8 @@
     let maxVisibleCheckboxes = 0
     let scrollerFound = false
     let limitReached = false
+    let scanStopReason = ''
+    let lastObservedSignature = ''
 
     const canScan = () => !executionCancelled && Date.now() < deadline && scrollOperations < 90
     const scrollTo = (scroller, top) => {
@@ -4997,16 +5002,27 @@
       maxVisibleCheckboxes = Math.max(maxVisibleCheckboxes, viewport.controls.length)
       scrollerFound ||= Boolean(viewport.scroller)
       try {
-        onObserve?.()
+        if (viewport.signature !== lastObservedSignature && !viewport.busy) {
+          lastObservedSignature = viewport.signature
+          onObserve?.()
+        }
       } catch {
         /* Complementary telemetry cannot interrupt selection. */
       }
     }
+    const waitForViewport = (test, ms) =>
+      waitForDom(
+        () => executionCancelled || test(),
+        Math.max(0, Math.min(ms, deadline - Date.now())),
+        50,
+      )
+
     async function scan(visit) {
+      scanStopReason = ''
       let viewport = audienceViewport()
       if (viewport.scroller?.scrollTop > 0) {
         scrollTo(viewport.scroller, 0)
-        await waitForDom(() => audienceViewport().signature !== viewport.signature, 240)
+        await waitForViewport(() => audienceViewport().signature !== viewport.signature, 300)
       }
       while (canScan()) {
         viewport = audienceViewport()
@@ -5025,15 +5041,27 @@
           )
         }
         if (busy) {
-          if (!(await waitForDom(changed, 1600))) return false
+          if (!(await waitForViewport(changed, 1600))) {
+            scanStopReason = 'visible_loading'
+            return false
+          }
         } else if (scroller && before + 1 < bottom) {
           scrollTo(scroller, Math.min(bottom, before + Math.max(32, scroller.clientHeight * 0.65)))
-          if (scroller.scrollTop <= before && !(await waitForDom(changed, 750))) return false
-          await waitForDom(changed, 300)
-        } else if (!(await waitForDom(changed, 850))) {
+          if (scroller.scrollTop <= before) {
+            if (await waitForViewport(changed, 750)) continue
+            scanStopReason = 'scroll_stalled'
+            return false
+          }
+          await waitForViewport(changed, 300)
+        } else if (!(await waitForViewport(changed, 850)) && canScan()) {
           return true
         }
       }
+      scanStopReason = executionCancelled
+        ? 'execution_cancelled'
+        : scrollOperations >= 90
+          ? 'scroll_limit'
+          : 'time_limit'
       return false
     }
 
@@ -5054,6 +5082,7 @@
         }
         return false
       }))
+    const nameScanStopReason = scanStopReason
 
     const record = (target, item, status, availability, permission, failureReason = '') => {
       const identityMethod = item?.checkbox ? (target.groupId ? 'id' : 'exact_name') : ''
@@ -5183,6 +5212,7 @@
       }
       return allVerified
     }
+    const discoveryStopReason = scanStopReason || nameScanStopReason
     const finalViewport = audienceViewport()
     if (finalViewport.busy || !checkConfirmed(finalViewport.rows)) await scan(checkConfirmed)
 
@@ -5274,7 +5304,9 @@
         restrictedCount: results.filter((item) => item.permission === 'denied').length,
         notFoundCount: results.filter((item) => item.status === 'not_found').length,
         incompleteCount: results.filter((item) => item.status === 'list_incomplete').length,
-        discoveryComplete: discoveryComplete && maxVisibleCheckboxes > 0,
+        discoveryComplete: discoveryComplete && nameScanComplete && maxVisibleCheckboxes > 0,
+        discoveryStopReason:
+          discoveryStopReason || (maxVisibleCheckboxes === 0 ? 'no_controls' : ''),
       },
     }
   }

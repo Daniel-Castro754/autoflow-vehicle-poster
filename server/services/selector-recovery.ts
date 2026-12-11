@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { truncateUtf8String, utf8ByteLength } from '../lib/bounded-json.ts'
 import {
   classifyJobReconciliation,
+  conflictingVehicleRecoveryJob,
   fullHistoryPublicationMayExist,
   isPublicationResultUrl,
   vehicleRecoveryConflict,
@@ -9,6 +10,7 @@ import {
 } from './execution-reconciliation.ts'
 import { selectedPublicationPhotoIds } from './photo-curation.ts'
 import { openResultConflict } from './result-conflicts.ts'
+import { publicationDuplicateRisk } from './publication-policy.ts'
 import {
   closeSelectorCircuitBreaker,
   getCompiledSelectorConfigVersion,
@@ -296,6 +298,8 @@ type JobRecoveryDecision =
       budgetKey?: string
       buildRelevance?: string
       failureDomain?: FailureDomain
+      recoveryBlockCode?: string
+      conflictingJobId?: number
     }
 
 export type SelectorRecoveryDecision = JobRecoveryDecision & {
@@ -314,6 +318,7 @@ export type AudienceOutcomesSummary = {
 
 export type DraftValidationVerdict = {
   passed: boolean
+  audienceOnlyFailure?: boolean
   fieldsConfirmed: number
   fieldsTotal: number
   locationOk: boolean
@@ -387,6 +392,7 @@ export type LatestValidationRecord = {
   startedAt: string
   completedAt: string | null
   failureDomain?: string
+  planningFailureDomain?: string
 }
 
 function hasValidationTable(db: DatabaseSync): boolean {
@@ -466,6 +472,20 @@ export function parseEvidenceRecord(value: unknown): Record<string, unknown> {
   }
 }
 
+export function sanitizeAudienceScanStopReason(value: unknown) {
+  return typeof value === 'string' &&
+    [
+      'visible_loading',
+      'scroll_stalled',
+      'time_limit',
+      'scroll_limit',
+      'execution_cancelled',
+      'no_controls',
+    ].includes(value)
+    ? value
+    : ''
+}
+
 export function summarizeAudienceOutcomes(
   outcomes: unknown[],
   expectedCount: number,
@@ -524,6 +544,13 @@ export function summarizeAudienceOutcomes(
             ),
           ),
           scrollerFound: observedDomSummary.scrollerFound === true,
+          ...(sanitizeAudienceScanStopReason(observedDomSummary.discoveryStopReason)
+            ? {
+                discoveryStopReason: sanitizeAudienceScanStopReason(
+                  observedDomSummary.discoveryStopReason,
+                ),
+              }
+            : {}),
           ...(typeof observedDomSummary.discoveryComplete === 'boolean'
             ? { discoveryComplete: observedDomSummary.discoveryComplete }
             : {}),
@@ -989,6 +1016,10 @@ export function validationEvidenceJson(
     },
     audienceSummary,
     technicalFailures: {
+      ...(extra.audienceOnlyFailure === true ? { audienceOnlyFailure: true } : {}),
+      ...(typeof evidence.planningFailureDomain === 'string'
+        ? { planningFailureDomain: evidence.planningFailureDomain.slice(0, 40) }
+        : {}),
       failureDomain: truncateUtf8String(
         String(extra.failureDomain || draftVal?.failureDomain || evidence.failureDomain || ''),
         40,
@@ -1206,7 +1237,11 @@ export function validationEvidenceJson(
         countsByStatus: audienceSummary.countsByStatus,
       },
       timingSummary: { diagnosticCount: diagnosticsArr.length, elapsedMs: timingSummary.elapsedMs },
-      technicalFailures: { failureDomain: tech?.failureDomain },
+      technicalFailures: {
+        failureDomain: tech?.failureDomain,
+        audienceOnlyFailure: tech?.audienceOnlyFailure,
+        planningFailureDomain: tech?.planningFailureDomain,
+      },
       publicationSignals,
       compaction: {
         compacted: true,
@@ -1648,7 +1683,7 @@ function jobReportFailureDomain(
   })
 }
 
-function latestJobValidationDomain(
+function latestJobValidationFailure(
   db: DatabaseSync,
   org: number,
   accountId: number,
@@ -1657,10 +1692,37 @@ function latestJobValidationDomain(
   if (!hasValidationBuildColumns(db)) return null
   const row = db
     .prepare(
-      "SELECT status,failure_domain domain FROM selector_recovery_validations WHERE organization_id=? AND social_account_id=? AND publication_job_id=? AND status IN ('passed','failed') ORDER BY id DESC LIMIT 1",
+      `SELECT status,failure_domain domain,loaded_selector_version selectorConfigVersion,
+              execution_engine_version executionEngineVersion,evidence_contract_version evidenceContractVersion,
+              build_fingerprint buildFingerprint
+       FROM selector_recovery_validations
+       WHERE organization_id=? AND social_account_id=? AND publication_job_id=? AND status IN ('passed','failed')
+       ORDER BY id DESC LIMIT 1`,
     )
-    .get(org, accountId, jobId) as { status: string; domain: FailureDomain } | undefined
-  return row?.status === 'failed' ? row.domain : null
+    .get(org, accountId, jobId) as
+    ({ status: string; domain: FailureDomain } & Partial<ExtensionBuildIdentity>) | undefined
+  return row?.status === 'failed' ? row : null
+}
+
+export function jobHasUnresolvedAudienceValidation(
+  db: DatabaseSync,
+  org: number,
+  accountId: number,
+  jobId: number,
+) {
+  if (!hasValidationBuildColumns(db)) return false
+  const row = db
+    .prepare(
+      "SELECT status,failure_domain domain,evidence_json evidence FROM selector_recovery_validations WHERE organization_id=? AND social_account_id=? AND publication_job_id=? AND status IN ('passed','failed') ORDER BY id DESC LIMIT 1",
+    )
+    .get(org, accountId, jobId) as { status: string; domain: string; evidence: string } | undefined
+  if (row?.status !== 'failed') return false
+  if (row.domain === 'audience_availability' || row.domain === 'audience_identity') return true
+  const evidence = parseEvidenceRecord(row.evidence)
+  return (
+    evidence.audienceOnlyFailure === true ||
+    asRecord(evidence.technicalFailures)?.audienceOnlyFailure === true
+  )
 }
 
 function audienceValidationBudget(
@@ -2113,8 +2175,12 @@ export function evaluateSelectorRecoveryCandidate(
     },
     assessment?: JobReconciliationAssessment,
   ): JobRecoveryDecision => {
-    const previous = assessment?.failedSelectorVersion || pausedBaseline
-    const lastDomain = latestJobValidationDomain(db, organizationId, account.id, job.id)
+    const lastFailure = latestJobValidationFailure(db, organizationId, account.id, job.id)
+    const pendingBaseline =
+      job.status === 'pending' && !circuitBreaker ? sanitizeBuildIdentity(lastFailure) : {}
+    const previous =
+      pendingBaseline.selectorConfigVersion || assessment?.failedSelectorVersion || pausedBaseline
+    const lastDomain = lastFailure?.domain
     const historicalDomain = jobReportFailureDomain(parseEvidenceRecord(job.fillReport), assessment)
     const domain =
       lastDomain && lastDomain !== 'unknown'
@@ -2135,26 +2201,44 @@ export function evaluateSelectorRecoveryCandidate(
         ...rest,
       })
 
-    if (
-      (assessment && !assessment.safeForSelectorRecovery) ||
-      job.vehicleStatus === 'Vendido' ||
-      job.soldAt !== null ||
-      job.paused !== 0 ||
-      job.visible !== 1 ||
-      options.quarantinedJobIds.has(job.id) ||
-      (!assessment && fullHistoryPublicationMayExist(db, organizationId, job.id)) ||
-      openResultConflict(db, organizationId, job.id) ||
-      options.publicationDuplicateRisk(organizationId, job.vehicleId, job.id) ||
-      vehicleRecoveryConflict(db, organizationId, job.vehicleId, job.id, true)
-    ) {
-      return reject(
-        'not_recoverable',
-        assessment && !assessment.safeForSelectorRecovery
-          ? assessment.reason
-          : 'Trabalho #' + job.id + ' indisponível para validação controlada.',
+    const block = (code: string, detail: string, conflictingJobId?: number) =>
+      reject('not_recoverable', `Trabalho #${job.id}: ${detail}`, {
+        recoveryBlockCode: code,
+        ...(conflictingJobId ? { conflictingJobId } : {}),
+      })
+    if (assessment && !assessment.safeForSelectorRecovery)
+      return block('reconciliation', assessment.reason)
+    if (job.vehicleStatus === 'Vendido' || job.soldAt !== null)
+      return block('vehicle_sold', 'veículo marcado como vendido.')
+    if (job.paused !== 0) return block('job_paused', 'trabalho pausado.')
+    if (job.visible !== 1) return block('job_hidden', 'trabalho oculto para o executor.')
+    if (options.quarantinedJobIds.has(job.id))
+      return block('quarantined_result', 'resultado local em quarentena.')
+    if (openResultConflict(db, organizationId, job.id))
+      return block('result_conflict', 'conflito de resultado em aberto.')
+    if (!assessment && fullHistoryPublicationMayExist(db, organizationId, job.id))
+      return block('publication_history', 'o histórico indica possível publicação.')
+    const duplicate = options.publicationDuplicateRisk(organizationId, job.vehicleId, job.id)
+    if (duplicate)
+      return block(
+        typeof duplicate.type === 'string' ? duplicate.type : 'duplicate_risk',
+        `risco de duplicidade. ${duplicate.message}`,
+        typeof duplicate.jobId === 'number' ? duplicate.jobId : undefined,
       )
-    }
-    const baseline = readJobFailureBuild(db, organizationId, job.id)
+    const competingJobId = conflictingVehicleRecoveryJob(
+      db,
+      organizationId,
+      job.vehicleId,
+      job.id,
+      true,
+    )
+    if (competingJobId !== null)
+      return block(
+        'vehicle_execution_conflict',
+        `o trabalho #${competingJobId} do mesmo veículo tem execução, reserva ou resultado pendente de reconciliação.`,
+        competingJobId,
+      )
+    const baseline = { ...readJobFailureBuild(db, organizationId, job.id), ...pendingBaseline }
     const buildCheck = compareBuildRelevance(
       loadedBuildClean,
       { ...baseline, selectorConfigVersion: previous || '' },
@@ -2274,7 +2358,7 @@ export function evaluateSelectorRecoveryCandidate(
     if (decision.eligible) return { ...decision, jobDecisions }
   }
 
-  if (circuitBreaker) {
+  if (circuitBreaker || withRecoveryCols) {
     const pending = db
       .prepare(
         `SELECT j.id,j.vehicle_id vehicleId,j.status,j.paused,j.extension_visible visible,
@@ -2282,12 +2366,18 @@ export function evaluateSelectorRecoveryCandidate(
        FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
        WHERE j.organization_id=? AND j.social_account_id=? AND j.status='pending'
          AND j.paused=0 AND j.extension_visible=1 AND j.publish_attempt_at IS NULL
+         ${circuitBreaker ? '' : "AND j.recovery_state IN ('validation_failed','validation_aborted','isolated_exhausted')"}
          AND (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at)<=CURRENT_TIMESTAMP)
        ORDER BY j.recovery_attempts,j.queue_priority,COALESCE(j.scheduled_at,j.created_at),j.id
        LIMIT 15`,
       )
       .all(organizationId, account.id) as Array<Parameters<typeof evaluateJob>[0]>
     for (const job of pending) {
+      if (
+        !circuitBreaker &&
+        !jobHasUnresolvedAudienceValidation(db, organizationId, account.id, job.id)
+      )
+        continue
       const decision = evaluateJob(job)
       jobDecisions.set(job.id, decision)
       if (decision.eligible) return { ...decision, jobDecisions }
@@ -2835,6 +2925,7 @@ export function evaluateDraftValidationReport(
     observedDomSummary,
   )
 
+  const reasonsBeforeAudience = reasons.length
   if (groupsStageContradiction) {
     reasons.push(
       'Contradição entre avanço de etapa (advanced) e reconhecimento da etapa de grupos.',
@@ -2873,6 +2964,9 @@ export function evaluateDraftValidationReport(
       if (st.confirmation_unknown) {
         breakdown.push(`confirmação do controle incerta: ${st.confirmation_unknown}`)
       }
+      if (st.list_incomplete) {
+        breakdown.push(`lista de audiência sem conclusão: ${st.list_incomplete}`)
+      }
       if (st.not_found) {
         breakdown.push(`ausentes na lista visível: ${st.not_found}`)
       }
@@ -2888,6 +2982,7 @@ export function evaluateDraftValidationReport(
     }
   }
 
+  const audienceReasonCount = reasons.length - reasonsBeforeAudience
   if (report.layoutDriftSuspected || selectorHealth.severe) {
     reasons.push('Sinal de deriva severa de seletores ainda presente.')
   }
@@ -3009,8 +3104,30 @@ export function evaluateDraftValidationReport(
                 : 'pre_publish_fill_failure',
           })
 
+  const audienceOnlyFailure =
+    ctx.commandPurpose === 'draft_validation' &&
+    technicalProofComplete &&
+    groupsStageRecognized &&
+    !groupsSelectionConfirmed &&
+    authorizedGroups.size > 0 &&
+    groupOutcomes.some((rawOutcome) => {
+      const outcome = asRecord(rawOutcome)
+      return (
+        outcome &&
+        authorizedGroups.has(canonicalGroupTarget(outcome.expected)) &&
+        typeof outcome.status === 'string' &&
+        outcome.status !== 'confirmed'
+      )
+    }) &&
+    audienceReasonCount > 0 &&
+    reasons.length === audienceReasonCount &&
+    raw.unexpectedGroupsSelected !== true &&
+    !audienceSummary.countsByPermission.denied &&
+    Boolean(expectedFingerprint && executedFingerprint === expectedFingerprint)
+
   return {
     passed: reasons.length === 0,
+    ...(audienceOnlyFailure ? { audienceOnlyFailure } : {}),
     fieldsConfirmed,
     fieldsTotal,
     locationOk,
@@ -3105,6 +3222,7 @@ export function recordDraftValidationStartedInTx(
   if (input.buildFingerprint) {
     initialEvidenceObj.expectedBuildFingerprint = input.buildFingerprint
   }
+  if (input.failureDomain) initialEvidenceObj.planningFailureDomain = input.failureDomain
   if (input.priorRecoveryState) {
     initialEvidenceObj.priorRecoveryState = String(input.priorRecoveryState).slice(0, 40)
   }
@@ -3262,6 +3380,43 @@ export function readPendingValidationRecord(
   }
 }
 
+export function readValidationPlanningDomain(
+  status: unknown,
+  storedDomain: unknown,
+  rawEvidence: unknown,
+) {
+  const evidence = parseEvidenceRecord(rawEvidence)
+  const planned =
+    evidence.planningFailureDomain ?? asRecord(evidence.technicalFailures)?.planningFailureDomain
+  if (typeof planned === 'string' && planned) return planned
+  return status !== 'failed' && typeof storedDomain === 'string' && storedDomain
+    ? storedDomain
+    : undefined
+}
+
+export function draftAbortFailureDomain(reason: string): FailureDomain {
+  if (
+    reason.startsWith('pre_start_') ||
+    [
+      'acknowledged_never_started',
+      'content_script_unavailable',
+      'page_load_timeout',
+      'tab_create_failed',
+      'tab_closed',
+      'init_attempts_exhausted',
+      'start_response_lost_tab_closed',
+      'marketplace_form_timeout',
+    ].includes(reason)
+  )
+    return 'background_dispatch'
+  if (
+    reason === 'draft_validation_stage_timeout' ||
+    reason === 'draft_validation_deadline_exceeded'
+  )
+    return 'engine'
+  return 'unknown'
+}
+
 export function abortDraftValidationInTx(
   db: DatabaseSync,
   organizationId: number,
@@ -3290,6 +3445,7 @@ export function abortDraftValidationInTx(
   if (!row) return
   const evidenceJson = validationEvidenceJson(evidence, parseEvidenceRecord(row.evidenceJson), {
     status: 'aborted',
+    failureDomain: draftAbortFailureDomain(reason),
     failureReason: reason.slice(0, 500),
   })
   db.prepare(
@@ -3346,11 +3502,13 @@ export function completeDraftValidationInTx(
   // Re-check live administrative pause / policy state inside the write transaction before
   // ever approving or requeuing: a manual pause or policy change applied mid-validation
   // MUST abort recovery and remain strictly intact.
-  if (input.verdict.passed) {
+  let closeCircuitOnAudienceFailure = false
+  if (input.verdict.passed || input.verdict.audienceOnlyFailure) {
     const acc = db
       .prepare(
         `SELECT a.automation_paused paused, a.automation_pause_source pauseSource,
-          a.automation_pause_reason pauseReason, a.status, COALESCE(u.active, 0) ownerActive,
+          a.automation_pause_reason pauseReason, a.automation_pause_selector_version pauseSelectorVersion,
+          a.status, COALESCE(u.active, 0) ownerActive,
           COALESCE(ap.mode,'disabled') mode
          FROM social_accounts a
          LEFT JOIN users u ON u.id=a.user_id AND u.organization_id=a.organization_id
@@ -3363,6 +3521,7 @@ export function completeDraftValidationInTx(
           paused: number
           pauseSource?: string
           pauseReason?: string
+          pauseSelectorVersion?: string
           status?: string
           ownerActive?: number
           mode?: string
@@ -3449,6 +3608,13 @@ export function completeDraftValidationInTx(
         summary: `Recuperação abortada (${abortReason}); pausa administrativa ou política vigente preservada.`,
       }
     }
+    closeCircuitOnAudienceFailure = Boolean(
+      input.verdict.audienceOnlyFailure &&
+      acc &&
+      isSelectorCircuitBreakerPause(acc) &&
+      acc.pauseSelectorVersion &&
+      isNewerSelectorVersion(cleanSelectorVersion, acc.pauseSelectorVersion),
+    )
   }
 
   const summary = input.verdict.passed
@@ -3485,6 +3651,7 @@ export function completeDraftValidationInTx(
       }
       const persistedEvidenceJson = validationEvidenceJson(input.report, parsedExisting, {
         status: input.verdict.passed ? 'passed' : 'failed',
+        audienceOnlyFailure: input.verdict.audienceOnlyFailure === true,
         failureReason: input.verdict.failureReason,
         failureDomain: input.verdict.failureDomain || '',
         fieldsConfirmed: input.verdict.fieldsConfirmed,
@@ -3579,8 +3746,8 @@ export function completeDraftValidationInTx(
     summary,
   })
 
-  if (input.verdict.passed) {
-    let circuitBreakerClosed = false
+  let circuitBreakerClosed = false
+  if (input.verdict.passed || closeCircuitOnAudienceFailure) {
     const acc = db
       .prepare(
         `SELECT automation_paused paused, automation_pause_source pauseSource,
@@ -3603,10 +3770,12 @@ export function completeDraftValidationInTx(
           commandUid: input.commandUid,
           fieldsConfirmed: input.verdict.fieldsConfirmed,
           fieldsTotal: input.verdict.fieldsTotal,
+          audienceOnlyFailure: closeCircuitOnAudienceFailure && !input.verdict.passed,
         },
       )
     }
-
+  }
+  if (input.verdict.passed) {
     // Requeue the validated job cleanly back to pending (zero real publication happened).
     if (hasRecoveryColumns(db)) {
       db.prepare(
@@ -3664,7 +3833,8 @@ export function completeDraftValidationInTx(
         otherDomain === 'audience_availability' ||
         otherDomain === 'audience_identity' ||
         ['audience_availability', 'audience_identity'].includes(
-          latestJobValidationDomain(db, input.organizationId, input.accountId, other.id) || '',
+          latestJobValidationFailure(db, input.organizationId, input.accountId, other.id)?.domain ||
+            '',
         )
       )
         continue
@@ -3799,7 +3969,7 @@ export function completeDraftValidationInTx(
     passed: false,
     nextJobStatus,
     recoveredJobIds: [],
-    circuitBreakerClosed: false,
+    circuitBreakerClosed,
     summary,
   }
 }
@@ -3824,6 +3994,7 @@ export function latestValidationForAccount(
               build_fingerprint buildFingerprint,
               budget_key budgetKey,
               failure_domain failureDomain,
+              evidence_json evidenceJson,
               status,
               fields_confirmed fieldsConfirmed, fields_total fieldsTotal,
               location_ok locationOk, options_ok optionsOk, dependencies_ok dependenciesOk,
@@ -3872,6 +4043,7 @@ export function latestValidationForAccount(
           missingFields: string
           failureReason: string
           failureDomain?: string
+          evidenceJson?: string
           startedAt: string
           completedAt: string | null
         }
@@ -3906,7 +4078,17 @@ export function latestValidationForAccount(
       groupsStageRecognized: Boolean(row.groupsStageRecognized),
       missingFields,
       failureReason: row.failureReason,
-      failureDomain: row.failureDomain || undefined,
+      failureDomain:
+        row.status === 'aborted'
+          ? draftAbortFailureDomain(row.failureReason)
+          : row.status === 'failed'
+            ? row.failureDomain || undefined
+            : undefined,
+      planningFailureDomain: readValidationPlanningDomain(
+        row.status,
+        row.failureDomain,
+        row.evidenceJson,
+      ),
       startedAt: row.startedAt,
       completedAt: row.completedAt,
     }
@@ -4075,7 +4257,8 @@ export function summarizeProfileRecoveryState(
     loadedSelectorVersion,
     {
       quarantinedJobIds: new Set<number>(),
-      publicationDuplicateRisk: () => null,
+      publicationDuplicateRisk: (org, vehicle, job) =>
+        publicationDuplicateRisk(db, org, vehicle, job, true),
       now,
       loadedBuild: cleanLoadedBuild,
       expectedBuild,
@@ -4108,6 +4291,8 @@ export function summarizeProfileRecoveryState(
 
   return {
     state: recoveredRecently || decision.state,
+    recoveryBlockCode: decision.recoveryBlockCode,
+    conflictingJobId: decision.conflictingJobId,
     reason: recoveredRecently
       ? `Recuperado automaticamente após validação em rascunho (${lastValidation!.fieldsConfirmed}/${lastValidation!.fieldsTotal} campos em ${lastValidation!.loadedSelectorVersion}).`
       : decision.reason,
