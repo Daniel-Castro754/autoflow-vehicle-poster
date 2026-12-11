@@ -1711,18 +1711,27 @@ export function jobHasUnresolvedAudienceValidation(
   jobId: number,
 ) {
   if (!hasValidationBuildColumns(db)) return false
+  // Only an approved draft can supersede an earlier audience failure.
   const row = db
     .prepare(
-      "SELECT status,failure_domain domain,evidence_json evidence FROM selector_recovery_validations WHERE organization_id=? AND social_account_id=? AND publication_job_id=? AND status IN ('passed','failed') ORDER BY id DESC LIMIT 1",
+      `SELECT status
+       FROM selector_recovery_validations
+       WHERE organization_id=? AND social_account_id=? AND publication_job_id=?
+         AND (
+           status='passed' OR (
+             status='failed' AND (
+               failure_domain IN ('audience_availability','audience_identity') OR
+               CASE WHEN json_valid(evidence_json) THEN
+                 json_type(evidence_json,'$.audienceOnlyFailure')='true' OR
+                 json_type(evidence_json,'$.technicalFailures.audienceOnlyFailure')='true'
+               ELSE 0 END
+             )
+           )
+         )
+       ORDER BY id DESC LIMIT 1`,
     )
-    .get(org, accountId, jobId) as { status: string; domain: string; evidence: string } | undefined
-  if (row?.status !== 'failed') return false
-  if (row.domain === 'audience_availability' || row.domain === 'audience_identity') return true
-  const evidence = parseEvidenceRecord(row.evidence)
-  return (
-    evidence.audienceOnlyFailure === true ||
-    asRecord(evidence.technicalFailures)?.audienceOnlyFailure === true
-  )
+    .get(org, accountId, jobId) as { status: string } | undefined
+  return row?.status === 'failed'
 }
 
 function audienceValidationBudget(
@@ -1913,10 +1922,10 @@ export function validationBudgetForVersion(
   )
   const useLegacyFallbackKey = Boolean(withBuildCols && budgetKey && !isModernBuildBudgetKey)
   const buildFilter = isModernBuildBudgetKey
-    ? 'budget_key=?'
+    ? 'v.budget_key=?'
     : useLegacyFallbackKey
-      ? "(budget_key=? OR (budget_key='' AND loaded_selector_version=?))"
-      : 'loaded_selector_version=?'
+      ? "(v.budget_key=? OR (v.budget_key='' AND v.loaded_selector_version=?))"
+      : 'v.loaded_selector_version=?'
   const buildParams = isModernBuildBudgetKey
     ? [budgetKey!]
     : useLegacyFallbackKey
@@ -1924,12 +1933,18 @@ export function validationBudgetForVersion(
       : [loadedSelectorVersion]
   const rows = db
     .prepare(
-      `SELECT id,status,failure_reason failureReason,COALESCE(completed_at,started_at,created_at) at
-     FROM selector_recovery_validations
-     WHERE organization_id=? AND social_account_id=? AND ${buildFilter}
-       ${jobId === undefined ? '' : 'AND publication_job_id=?'}
-       AND status IN ('failed','aborted')
-     ORDER BY id DESC`,
+      `SELECT v.status,v.failure_reason failureReason,
+              COALESCE(v.completed_at,v.started_at,v.created_at) at,
+              c.id commandId,c.started_at commandStartedAt
+       FROM selector_recovery_validations v
+       LEFT JOIN central_execution_commands c
+         ON c.organization_id=v.organization_id AND c.command_uid=v.command_uid
+         AND c.social_account_id=v.social_account_id AND c.publication_job_id=v.publication_job_id
+         AND c.command_purpose='draft_validation'
+       WHERE v.organization_id=? AND v.social_account_id=? AND ${buildFilter}
+         ${jobId === undefined ? '' : 'AND v.publication_job_id=?'}
+         AND v.status IN ('failed','aborted')
+       ORDER BY v.id DESC`,
     )
     .all(
       organizationId,
@@ -1937,20 +1952,20 @@ export function validationBudgetForVersion(
       ...buildParams,
       ...(jobId === undefined ? [] : [jobId]),
     ) as Array<{
-    id: number
     status: string
     failureReason: string | null
     at: string | null
+    commandId: number | null
+    commandStartedAt: string | null
   }>
 
-  // Pre-start command expirations and pre-start init rejections (command never even
-  // reached /start or executed a form field) do not burn the 2-attempt selector validation
-  // failure budget, but are bounded separately (max 4) to prevent loops.
-  const PRE_START_ABORT_REASONS = new Set([
+  // Preserve reason-based classification for legacy validations without a command record.
+  const LEGACY_PRE_START_ABORT_REASONS = new Set([
     'pre_start_command_expired',
     'content_script_unavailable',
     'content_script_build_mismatch',
     'page_load_timeout',
+    'marketplace_form_timeout',
     'tab_closed',
     'init_attempts_exhausted',
     'navigation_loop_detected',
@@ -1959,10 +1974,12 @@ export function validationBudgetForVersion(
     'local_pause',
     'executor_busy',
   ])
-  const isPreStartAbort = (row: { status: string; failureReason: string | null }) =>
-    row.status === 'aborted' &&
-    typeof row.failureReason === 'string' &&
-    (PRE_START_ABORT_REASONS.has(row.failureReason) || row.failureReason.startsWith('pre_start_'))
+  const isPreStartAbort = (row: (typeof rows)[number]) => {
+    if (row.status !== 'aborted') return false
+    if (row.commandId !== null) return row.commandStartedAt === null
+    const reason = row.failureReason ?? ''
+    return LEGACY_PRE_START_ABORT_REASONS.has(reason) || reason.startsWith('pre_start_')
+  }
   const preStartRows = rows.filter(isPreStartAbort)
   const effectiveRows = rows.filter((r) => !isPreStartAbort(r))
   const attempts = effectiveRows.length
@@ -3776,11 +3793,11 @@ export function completeDraftValidationInTx(
     }
   }
   if (input.verdict.passed) {
-    // Requeue the validated job cleanly back to pending (zero real publication happened).
+    // Requeue the validated job while retaining its publication schedule.
     if (hasRecoveryColumns(db)) {
       db.prepare(
         `UPDATE publication_jobs
-         SET status='pending',error_code=NULL,scheduled_at=NULL,started_at=NULL,filled_at=NULL,
+         SET status='pending',error_code=NULL,started_at=NULL,filled_at=NULL,
              last_lease_token=COALESCE(lease_token,last_lease_token),
              lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
              execution_stage='',execution_stage_updated_at=NULL,
@@ -3791,7 +3808,7 @@ export function completeDraftValidationInTx(
     } else {
       db.prepare(
         `UPDATE publication_jobs
-         SET status='pending',error_code=NULL,scheduled_at=NULL,started_at=NULL,filled_at=NULL,
+         SET status='pending',error_code=NULL,started_at=NULL,filled_at=NULL,
              last_lease_token=COALESCE(lease_token,last_lease_token),
              lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
          WHERE id=? AND organization_id=?`,
@@ -3832,10 +3849,7 @@ export function completeDraftValidationInTx(
       if (
         otherDomain === 'audience_availability' ||
         otherDomain === 'audience_identity' ||
-        ['audience_availability', 'audience_identity'].includes(
-          latestJobValidationFailure(db, input.organizationId, input.accountId, other.id)?.domain ||
-            '',
-        )
+        jobHasUnresolvedAudienceValidation(db, input.organizationId, input.accountId, other.id)
       )
         continue
       const otherSelectorNewer = isNewerSelectorVersion(
@@ -3868,7 +3882,7 @@ export function completeDraftValidationInTx(
       if (hasRecoveryColumns(db)) {
         db.prepare(
           `UPDATE publication_jobs
-           SET status='pending',error_code=NULL,scheduled_at=NULL,started_at=NULL,filled_at=NULL,
+           SET status='pending',error_code=NULL,started_at=NULL,filled_at=NULL,
                lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,
                recovery_state='validated_recovered',last_recovery_at=CURRENT_TIMESTAMP,
                last_recovery_selector_version=?,updated_at=CURRENT_TIMESTAMP
@@ -3877,7 +3891,7 @@ export function completeDraftValidationInTx(
       } else {
         db.prepare(
           `UPDATE publication_jobs
-           SET status='pending',error_code=NULL,scheduled_at=NULL,started_at=NULL,filled_at=NULL,
+           SET status='pending',error_code=NULL,started_at=NULL,filled_at=NULL,
                lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
            WHERE id=? AND organization_id=? AND status='awaiting_confirmation'`,
         ).run(other.id, input.organizationId)

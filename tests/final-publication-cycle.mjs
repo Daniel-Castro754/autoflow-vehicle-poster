@@ -28,6 +28,7 @@ import {
   validationEvidenceJson,
   validationBudgetForVersion,
   evaluateSelectorRecoveryCandidate,
+  jobHasUnresolvedAudienceValidation,
   recordDraftValidationStartedInTx,
 } from '../server/services/selector-recovery.ts'
 import {
@@ -3458,6 +3459,34 @@ try {
     const pendingWithoutAudience = await poll(danielAcc.id, instance)
     assert.equal(pendingWithoutAudience.command, null)
     assert.equal(pendingWithoutAudience.decision, 'blocked_audience')
+
+    // A later form failure contains no positive proof about the previously missing groups.
+    const technicalFailure = db
+      .prepare(
+        `INSERT INTO selector_recovery_validations (
+           organization_id,social_account_id,publication_job_id,command_uid,
+           previous_selector_version,loaded_selector_version,execution_engine_version,
+           evidence_contract_version,build_fingerprint,status,failure_domain,failure_reason
+         )
+         SELECT organization_id,social_account_id,publication_job_id,?,
+                previous_selector_version,loaded_selector_version,execution_engine_version,
+                evidence_contract_version,build_fingerprint,'failed','engine',
+                'Validação nativa do formulário não confirmada'
+         FROM selector_recovery_validations
+         WHERE command_uid=?`,
+      )
+      .run('campaign_10_later_form_failure', candidate.command.commandUid)
+    const afterTechnicalFailure = await poll(danielAcc.id, instance)
+    assert.equal(
+      afterTechnicalFailure.command,
+      null,
+      'A later form failure cannot reopen automatic publication',
+    )
+    assert.equal(afterTechnicalFailure.decision, 'blocked_audience')
+    // Continue the timeout and availability scenario using the original audience episode.
+    db.prepare('DELETE FROM selector_recovery_validations WHERE id=?').run(
+      technicalFailure.lastInsertRowid,
+    )
     db.prepare("UPDATE publication_jobs SET status='awaiting_confirmation' WHERE id=?").run(job10)
 
     db.prepare(
@@ -3483,6 +3512,26 @@ try {
       'engine',
     )
     assert.equal(timeoutEvidence.groupOutcomes, undefined)
+    const readRecoveryBudget = () =>
+      validationBudgetForVersion(
+        db,
+        orgId,
+        danielAcc.id,
+        expectedBuild.selectorConfigVersion,
+        Date.now(),
+        'audience:' + audienceTargetKey(campaignTargets),
+        job10,
+      )
+    assert.equal(readRecoveryBudget().attempts, 2)
+    assert.equal(readRecoveryBudget().preStartAborts, 0)
+    // A misleading legacy reason must not override the command's recorded start.
+    const setTimeoutReason = db.prepare(
+      'UPDATE selector_recovery_validations SET failure_reason=? WHERE command_uid=?',
+    )
+    setTimeoutReason.run('pre_start_command_expired', second.command.commandUid)
+    assert.equal(readRecoveryBudget().attempts, 2)
+    assert.equal(readRecoveryBudget().preStartAborts, 0)
+    setTimeoutReason.run(timedOut.reason, second.command.commandUid)
     assert.equal((await poll(danielAcc.id, instance)).command, null)
     db.prepare(
       "UPDATE selector_recovery_validations SET completed_at=datetime('now','-25 hours') WHERE command_uid=?",
@@ -3535,8 +3584,50 @@ try {
 
     // Confirm all targets and inspect the persisted outcome for the label that exceeded 240 chars.
     assert.ok(campaignTargets[0].length > 240)
+    const scheduledAt = new Date(Date.now() + 120 * 60_000).toISOString()
+    db.prepare("UPDATE publication_jobs SET status='pending',scheduled_at=? WHERE id=?").run(
+      scheduledAt,
+      job10,
+    )
+
+    const budgetBeforeTimeout = readRecoveryBudget()
+    const unstarted = await poll(danielAcc.id, instance)
+    assert.equal(unstarted.command?.jobId, job10)
+    assert.equal(unstarted.command.commandPurpose, 'draft_validation')
+    const ackContext = {
+      protocol: 3,
+      accountId: danielAcc.id,
+      instanceId: instance,
+      policyRevision,
+      ...expectedBuild,
+    }
+    const ackPath = `/api/extension/commands/${unstarted.command.commandUid}/ack`
+    await api(ackPath, {
+      method: 'POST',
+      body: JSON.stringify({ ...ackContext, status: 'accepted' }),
+    })
+    await api(ackPath, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...ackContext,
+        status: 'rejected',
+        reason: 'marketplace_form_timeout',
+      }),
+    })
+    const timedOutBeforeStart = db
+      .prepare(
+        'SELECT started_at startedAt,decision_reason reason FROM central_execution_commands WHERE command_uid=?',
+      )
+      .get(unstarted.command.commandUid)
+    assert.equal(timedOutBeforeStart.startedAt, null)
+    assert.equal(timedOutBeforeStart.reason, 'marketplace_form_timeout')
+    const budgetAfterTimeout = readRecoveryBudget()
+    assert.equal(budgetAfterTimeout.attempts, budgetBeforeTimeout.attempts)
+    assert.equal(budgetAfterTimeout.preStartAborts, budgetBeforeTimeout.preStartAborts + 1)
+
     const third = await poll(danielAcc.id, instance)
     assert.equal(third.command?.jobId, job10)
+    assert.equal(third.command.commandPurpose, 'draft_validation')
     const thirdUid = third.command.commandUid
     const thirdDocument = 'doc_campaign_long_label_10'
     const thirdStarted = await startAndBind(third.command, instance, 512, thirdDocument)
@@ -3587,6 +3678,19 @@ try {
     assert.equal(firstOutcome.observedGroupId, 'campaign-recovery-1')
     assert.equal(firstOutcome.identityMethod, 'id')
     assert.ok(Buffer.byteLength(saved.evidence) <= 16384)
+    assert.equal(jobHasUnresolvedAudienceValidation(db, orgId, danielAcc.id, job10), false)
+    const afterScheduledValidation = db
+      .prepare('SELECT status,scheduled_at scheduledAt FROM publication_jobs WHERE id=?')
+      .get(job10)
+    assert.equal(afterScheduledValidation.status, 'pending')
+    assert.equal(
+      afterScheduledValidation.scheduledAt,
+      scheduledAt,
+      'Draft recovery must preserve the schedule',
+    )
+    const pollBeforeSchedule = await poll(danielAcc.id, instance)
+    assert.equal(pollBeforeSchedule.command, null)
+    assert.equal(pollBeforeSchedule.nextScheduledAt, scheduledAt)
 
     db.prepare('UPDATE organization_settings SET fill_groups=0 WHERE organization_id=?').run(orgId)
     assert.equal(readJobAudiencePlan(db, orgId, danielAcc.id, job10).restriction, 'groups_disabled')
