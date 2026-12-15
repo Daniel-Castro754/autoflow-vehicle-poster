@@ -53,6 +53,8 @@ jobs:
       - run: npm run build
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
+      - name: Exercise the compiled extension against the offline Marketplace
+        run: npm run test:marketplace-publication
       - name: Generate isolated E2E credentials
         run: |
           echo "AUTOFLOW_E2E_ADMIN_EMAIL=admin-e2e-$GITHUB_RUN_ID@autoflow.local" >> "$GITHUB_ENV"
