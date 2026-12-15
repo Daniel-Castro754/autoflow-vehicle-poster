@@ -175,6 +175,20 @@ export function readCampaignReservationTargets(
   return rows.map((row) => row.target || targetValue(row))
 }
 
+// Only an explicit choice at creation can opt a managed job out of configured groups.
+// Retries, campaigns and incomplete historical evidence cannot remove required targets.
+export function marketplaceOnlyRequested(db: DatabaseSync, org: number, jobId: number) {
+  return Boolean(
+    db
+      .prepare(
+        `SELECT 1 FROM publication_job_events WHERE organization_id=? AND publication_job_id=?
+       AND event_type='created' AND json_valid(details)=1
+       AND json_extract(details,'$.audienceMode')='marketplace_only' LIMIT 1`,
+      )
+      .get(org, jobId),
+  )
+}
+
 function historicalAudience(db: DatabaseSync, org: number, jobId: number) {
   const event = db
     .prepare(
@@ -246,7 +260,7 @@ export function readJobAudiencePlan(
     !campaign &&
     !historical.targets.length &&
     !historical.incomplete &&
-    settings?.enabled !== 1
+    (settings?.enabled === 0 || marketplaceOnlyRequested(db, org, jobId))
   ) {
     return {
       source: 'marketplace_only',

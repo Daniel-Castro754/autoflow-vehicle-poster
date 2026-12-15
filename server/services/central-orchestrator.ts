@@ -7,6 +7,7 @@ import { autonomyProfilePolicy, AutonomyPolicyError } from './autonomy-policy.ts
 import {
   centralManaged,
   centralReservationGuard,
+  hasConflictingListing,
   type ActiveAutonomyMode,
   type AutonomyMode,
   type CommandPurpose,
@@ -31,6 +32,7 @@ import { openResultConflict } from './result-conflicts.ts'
 import { ambiguousPublicationReport, publicationMayExist } from './publication-evidence.ts'
 import {
   classifyJobReconciliation,
+  vehicleRecoveryConflict,
   fullHistoryPublicationMayExist,
 } from './execution-reconciliation.ts'
 import {
@@ -218,9 +220,8 @@ function serializeCommand(row: CommandRow, redelivered = false): SerializedExecu
     policyRevision: row.policyRevision,
     mode: row.autonomyMode,
     autoPublish: !isDraftValidation && row.autonomyMode === 'full' && row.autoPublish === 1,
-    ...(isDraftValidation
-      ? { commandPurpose: 'draft_validation' as const, validationOnly: true }
-      : {}),
+    commandPurpose: row.commandPurpose,
+    ...(isDraftValidation ? { validationOnly: true } : {}),
     triggerSource: row.triggerSource,
     reservationToken: row.reservationToken,
     expiresAt: row.expiresAt,
@@ -2198,7 +2199,13 @@ export function pollExecutionCommand(
     }>
     const isolatedVehicleIds = new Set<number>()
     let recoveryResult: ReturnType<typeof evaluateSelectorRecoveryCandidate> | null = null
-    if (unresolvedRows.length > 0) {
+    const pendingValidation = db
+      .prepare(
+        `SELECT 1 FROM publication_jobs WHERE organization_id=? AND social_account_id=?
+       AND status='pending' AND recovery_state='validation_failed' AND paused=0 AND extension_visible=1 LIMIT 1`,
+      )
+      .get(auth.organizationId, accountId)
+    if (unresolvedRows.length > 0 || pendingValidation) {
       const activeOrLeased = unresolvedRows.find(
         (row) => row.status === 'filling' || row.hasActiveLease === 1,
       )
@@ -2392,6 +2399,7 @@ export function pollExecutionCommand(
       for (const item of decisions) {
         if (item.status === 'pending') continue
         isolatedVehicleIds.add(item.vehicleId)
+        if (item.blocking === 'waiting_vehicle') continue
         const marked = markJobIsolatedExhaustedInTx(
           db,
           auth.organizationId,
@@ -2450,12 +2458,11 @@ export function pollExecutionCommand(
          FROM publication_jobs j
          JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
          WHERE j.organization_id=? AND j.social_account_id=? AND j.status='pending'
-           AND j.paused=0 AND j.extension_visible=1
+           AND j.paused=0 AND j.extension_visible=1 AND COALESCE(j.recovery_state,'')<>'validation_failed'
            AND (j.scheduled_at IS NULL OR datetime(j.scheduled_at)<=CURRENT_TIMESTAMP)
            AND j.publish_attempt_at IS NULL
            AND (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at)<=CURRENT_TIMESTAMP)
-         ORDER BY j.queue_priority ASC, COALESCE(j.scheduled_at, j.created_at) ASC, j.id ASC
-         LIMIT 25`,
+         ORDER BY j.queue_priority ASC, COALESCE(j.scheduled_at, j.created_at) ASC, j.id ASC`,
       )
       .all(auth.organizationId, accountId) as Array<{
       id: number
@@ -2475,6 +2482,12 @@ export function pollExecutionCommand(
     let lastSkipReason = ''
     let blockedAudienceJob: number | null = null
     for (const candidate of candidates) {
+      if (
+        vehicleRecoveryConflict(db, auth.organizationId, candidate.vehicleId, candidate.id, false)
+      ) {
+        lastSkipReason = `Outro trabalho do veículo #${candidate.vehicleId} está em execução ou tem resultado incerto.`
+        continue
+      }
       if (isolatedVehicleIds.has(candidate.vehicleId)) {
         lastSkipReason = `Veículo do trabalho #${candidate.id} possui falha pré-publicação isolada aguardando revisão ou correção de build.`
         continue
@@ -2502,6 +2515,13 @@ export function pollExecutionCommand(
       )
       if (duplicate) {
         lastSkipReason = duplicate.message
+        continue
+      }
+      if (
+        account.mode === 'full' &&
+        hasConflictingListing(db, auth.organizationId, candidate.vehicleId, candidate.id, accountId)
+      ) {
+        lastSkipReason = `O veículo #${candidate.vehicleId} já possui anúncio ativo.`
         continue
       }
       const activeForJob = db
@@ -2549,9 +2569,12 @@ export function pollExecutionCommand(
       if (
         recoveryResult?.eligible === false &&
         recoveryResult.blockingJobId &&
-        ['audience_blocked', 'validation_exhausted', 'validation_backoff'].includes(
-          recoveryResult.state,
-        )
+        [
+          'waiting_vehicle',
+          'audience_blocked',
+          'validation_exhausted',
+          'validation_backoff',
+        ].includes(recoveryResult.state)
       ) {
         return finishNoCommand('blocked_unresolved_work', recoveryResult.reason, account.mode, {
           blockingJobId: recoveryResult.blockingJobId,
@@ -3255,6 +3278,7 @@ export function startExecutionCommand(
     if (!preflight.allowed) {
       const terminalPreflightReasons = new Set([
         'unresolved_work',
+        'same_vehicle_recovery_conflict',
         'pending_only',
         'profile_unavailable',
         'profile_disabled',
@@ -3735,7 +3759,7 @@ export function startExecutionCommand(
           revision: livePolicy.revision,
           mode: liveCmd.autonomyMode,
           autoPublish,
-          ...(isRecoveryValidation ? { commandPurpose: 'draft_validation' as const } : {}),
+          commandPurpose: liveCmd.commandPurpose,
           triggerSource: liveCmd.triggerSource,
         },
         vehicle: { ...vehicle, title: preparedTitle, description: preparedDescription, images },
@@ -4047,7 +4071,7 @@ export function startExecutionCommand(
         revision: guardResult.revision,
         mode: guardResult.mode,
         autoPublish: guardResult.autoPublish,
-        ...(startIsDraftValidation ? { commandPurpose: 'draft_validation' as const } : {}),
+        commandPurpose: guardResult.commandPurpose,
         triggerSource: guardResult.triggerSource,
       },
       vehicle: { ...vehicle, title: preparedTitle, description: preparedDescription, images },

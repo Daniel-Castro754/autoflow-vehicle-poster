@@ -1124,7 +1124,7 @@ try {
   assert.equal(danielResumePoll.decision, 'dispatched')
   assert.equal(danielResumePoll.command.jobId, danielJobId)
   assert.equal(danielResumePoll.command.autoPublish, true)
-  assert.equal(danielResumePoll.command.commandPurpose, undefined)
+  assert.equal(danielResumePoll.command.commandPurpose, 'publish')
   // Clean up Daniel's normal command so it doesn't interfere with later steps.
   db.prepare(
     "UPDATE central_execution_commands SET delivery_state='completed' WHERE command_uid=?",

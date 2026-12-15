@@ -94,6 +94,7 @@ function createExtensionHarness({
   onPoll,
   onAck,
   onStart,
+  onTabCreate,
   onTabGet,
   onSendMessage,
   fireOnRemovedOnRemove = true,
@@ -178,6 +179,7 @@ function createExtensionHarness({
         return Promise.resolve(list)
       },
       create: async ({ url, active }) => {
+        if (onTabCreate) onTabCreate()
         const tab = {
           id: ++nextTabId,
           url,
@@ -386,6 +388,27 @@ function createExtensionHarness({
   assert.equal(acks.at(-1).body.reason, 'page_load_timeout')
   assert.equal(stuckLoading.stored.consumerDiagnostics.at(-1).code, 'page_load_timeout')
   assert.equal(stuckLoading.stored.activeCommandInit, undefined)
+}
+
+// Post-ACK browser failure: explicitly reject before /start, with no selector attempt.
+{
+  const h = createExtensionHarness({
+    onPoll: () => managedPollPayload({ commandPurpose: 'draft_validation' }),
+    onTabCreate: () => {
+      throw new Error('Browser unavailable')
+    },
+  })
+  await h.runQueue()
+  assert.deepEqual(
+    h.requests.filter((r) => r.url.endsWith('/ack')).map((r) => [r.body.status, r.body.reason]),
+    [
+      ['accepted', undefined],
+      ['rejected', 'tab_create_failed'],
+    ],
+  )
+  assert.ok(!h.requests.some((r) => r.url.endsWith('/start')))
+  assert.equal(h.stored.localPauseReason.code, 'dispatch_failed')
+  assert.equal(h.stored.pendingCommandStart, undefined)
 }
 
 // Scenario 3: Repeated tabs.onUpdated events cause zero reloads, zero duplicate tabs, zero extra starts.
@@ -1071,6 +1094,56 @@ console.log(
   const legacyBudget = validationBudgetForVersion(db, orgId, paiId, '2026.12.6', Date.now(), '')
   assert.equal(legacyBudget.attempts, 2)
   assert.equal(legacyBudget.exhausted, true)
+  const record = db.prepare(`INSERT INTO selector_recovery_validations(
+    organization_id,social_account_id,publication_job_id,command_uid,loaded_selector_version,
+    status,budget_key,failure_domain,failure_reason,build_fingerprint
+  ) VALUES(?,?,?,?,'2026.12.6',?,?,?,?,'a602519ac4408bcb')`)
+  const prefix = '2026.12.6|e:2026.12.2|c:2026.12.2|h:abcd:beef:'
+  record.run(orgId, paiId, jobId, 'failed_form', 'failed', prefix + '1111', 'selectors', 'partial')
+  record.run(
+    orgId,
+    paiId,
+    jobId,
+    'failed_dispatch',
+    'aborted',
+    prefix + '1111',
+    'selectors',
+    'pre_start_command_expired',
+  )
+  record.run(
+    orgId,
+    paiId,
+    jobId,
+    'failed_audience_init',
+    'aborted',
+    'audience:fixed',
+    'background_dispatch',
+    'tab_create_failed',
+  )
+  const afterFix = validationBudgetForVersion(
+    db,
+    orgId,
+    paiId,
+    '2026.12.6',
+    Date.now(),
+    prefix + '2222',
+    jobId,
+  )
+  assert.equal(afterFix.attempts, 1)
+  assert.equal(afterFix.preStartAborts, 0)
+  const audienceBudget = (fp) =>
+    validationBudgetForVersion(
+      db,
+      orgId,
+      paiId,
+      '2026.12.6',
+      Date.now(),
+      'audience:fixed',
+      jobId,
+      fp,
+    )
+  assert.equal(audienceBudget('a602519ac4408bcb').preStartAborts, 1)
+  assert.equal(audienceBudget('bb02519ac4408bcb').preStartAborts, 0)
   db.close()
 }
 

@@ -4,6 +4,7 @@ import { openResultConflict } from '../services/result-conflicts.ts'
 import { organizationScheduleHistory } from '../services/schedule-history.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
+import { centralManaged } from '../services/autonomy-guard.ts'
 import { readJobAudiencePlan } from '../services/audience-plan.ts'
 import { calculateOptimalSchedule } from '../services/smart-scheduler.ts'
 import { profileCapacity } from '../services/profile-capacity.ts'
@@ -98,6 +99,11 @@ export async function handlePublicationManagementRoute(
   } = dependencies
   if (req.method === 'POST' && url.pathname === '/api/publications') {
     const b = (await jsonBody(req)) as Record<string, unknown>
+    if (b.audienceMode !== undefined && b.audienceMode !== 'marketplace_only')
+      return send(res, 400, { error: 'Modo de audiência desconhecido.' })
+    const marketplaceOnly = b.audienceMode === 'marketplace_only'
+    if (marketplaceOnly && !centralManaged(db, auth.organizationId))
+      return send(res, 409, { error: 'O plano por trabalho exige gerenciamento central.' })
     const vehicle = db
       .prepare(
         `SELECT id,year,make,model,price,km,location,description,status,sold_at soldAt,vehicle_type vehicleType,
@@ -154,14 +160,25 @@ export async function handlePublicationManagementRoute(
     const selectedAccount = Number.isInteger(accountId)
       ? (db
           .prepare(
-            'SELECT id,automation_paused automationPaused,automation_pause_reason automationPauseReason FROM social_accounts WHERE id=? AND organization_id=?',
+            'SELECT id,automation_paused automationPaused,automation_pause_reason automationPauseReason, automation_pause_source pauseSource FROM social_accounts WHERE id=? AND organization_id=?',
           )
           .get(accountId, auth.organizationId) as
-          { id: number; automationPaused: number; automationPauseReason?: string } | undefined)
+          | {
+              id: number
+              automationPaused: number
+              automationPauseReason?: string
+              pauseSource?: string
+            }
+          | undefined)
       : undefined
     if (!selectedAccount)
       return send(res, 400, { error: 'Selecione o perfil do Brave que publicará este veículo.' })
-    if (selectedAccount.automationPaused)
+    // A managed, new Marketplace-only job can supply a complete draft to a selector
+    // breaker. Poll still requires validation before releasing any publish command.
+    if (
+      selectedAccount.automationPaused &&
+      !(marketplaceOnly && selectedAccount.pauseSource === 'selector_circuit_breaker')
+    )
       return send(res, 423, {
         error:
           selectedAccount.automationPauseReason ||
@@ -274,6 +291,7 @@ export async function handlePublicationManagementRoute(
         queuePriority: nextPriority,
         maxRetries,
         smartSchedule: Boolean(b.smartSchedule),
+        ...(marketplaceOnly ? { audienceMode: 'marketplace_only' } : {}),
       })
       db.prepare(
         "UPDATE vehicles SET status=CASE WHEN status='Publicado' THEN status ELSE 'Pronto' END,updated_at=CURRENT_TIMESTAMP WHERE id=? AND organization_id=?",

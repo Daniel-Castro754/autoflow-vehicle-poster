@@ -1261,7 +1261,7 @@ async function acknowledgeCentralCommand(
     }),
   })
 }
-async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {}) {
+async function executeCentralStart(state, cmd, tabId, { isRecovery = false, onCheckpoint } = {}) {
   const accountId = Number(state.activeAccountId) || 0
   const purpose = cmd.commandPurpose === 'draft_validation' ? 'draft_validation' : 'publish'
   const buildFields = runtimeBuildPayload()
@@ -1283,6 +1283,7 @@ async function executeCentralStart(state, cmd, tabId, { isRecovery = false } = {
   // Persist the checkpoint BEFORE calling /start so a wire drop + service worker
   // restart can reconcile the exact server reservation without duplicating dispatch.
   await chrome.storage.local.set({ pendingCommandStart: checkpoint })
+  onCheckpoint?.()
   let reserved = false
   let startResponse
   try {
@@ -1721,6 +1722,10 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
     return
   }
   initializingCommandUid = cmd.commandUid
+  let acknowledged = false
+  let startInitiated = false
+  let tabId = null
+  let initFailure = 'pre_start_initialization_failed'
   try {
     const { activeCommandInit } = await chrome.storage.local.get('activeCommandInit')
     const initExpired =
@@ -1791,6 +1796,7 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
       return
     }
 
+    acknowledged = true
     await recordConsumerDecision(accountId, 'job_selected', {
       jobId: cmd.jobId,
       commandUid: cmd.commandUid,
@@ -1798,7 +1804,6 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
       buildFingerprint,
     })
 
-    let tabId = null
     let reusedTab = false
     if (Number.isInteger(matchingInit?.tabId) && (await isMarketplaceTabOpen(matchingInit.tabId))) {
       tabId = matchingInit.tabId
@@ -1861,21 +1866,14 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
         })
         return
       }
+      initFailure = 'tab_create_failed'
       const tab = await chrome.tabs.create({
         url: 'https://www.facebook.com/marketplace/create/vehicle',
         active: true,
       })
-      if (!tab?.id) {
-        await acknowledgeCentralCommand(
-          cmd.commandUid,
-          accountId,
-          state.instanceId,
-          'rejected',
-          'tab_create_failed',
-          cmd.policyRevision,
-        ).catch(() => {})
+      if (!tab?.id)
         throw new Error('O navegador não retornou o identificador da aba do Marketplace.')
-      }
+      initFailure = 'pre_start_initialization_failed'
       tabId = tab.id
       knownMarketplaceTabIds.add(tabId)
       await chrome.storage.local.set({
@@ -1895,7 +1893,6 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
       })
     }
 
-    let startInitiated = false
     try {
       const status = await marketplaceReady(tabId)
       if (!status.ready) {
@@ -2023,13 +2020,52 @@ async function consumeManagedCommand(state, retriedAfterPolicySync = false) {
         return
       }
 
-      startInitiated = true
-      await executeCentralStart(state, cmd, tabId, { isRecovery: false })
+      await executeCentralStart(state, cmd, tabId, {
+        onCheckpoint: () => {
+          startInitiated = true
+        },
+      })
     } catch (error) {
       await chrome.storage.local.remove('activeCommandInit').catch(() => {})
       if (!startInitiated) await safeRemoveTab(tabId)
       throw error
     }
+  } catch (error) {
+    // Once /start could have reached the API, the durable checkpoint owns recovery.
+    if (!acknowledged || startInitiated) throw error
+    await acknowledgeCentralCommand(
+      cmd.commandUid,
+      accountId,
+      state.instanceId,
+      'rejected',
+      initFailure,
+      cmd.policyRevision,
+    ).catch(() => {})
+    await chrome.storage.local.remove('activeCommandInit').catch(() => {})
+    await recordConsumerDecision(accountId, 'command_init_aborted', {
+      jobId: cmd.jobId,
+      commandUid: cmd.commandUid,
+      tabId,
+      abortReason: initFailure,
+    })
+    const live = await chrome.storage.local.get([
+      'activeAccountId',
+      'instanceId',
+      'autoRunManuallyPaused',
+      'authNeeded',
+    ])
+    if (
+      live.activeAccountId !== accountId ||
+      live.instanceId !== state.instanceId ||
+      live.autoRunManuallyPaused ||
+      live.authNeeded
+    )
+      return
+    await chrome.storage.local.set({
+      autoRun: false,
+      autoRunManuallyPaused: true,
+      localPauseReason: { accountId, code: 'dispatch_failed', at: Date.now(), jobId: cmd.jobId },
+    })
   } finally {
     if (initializingCommandUid === cmd.commandUid) initializingCommandUid = null
   }

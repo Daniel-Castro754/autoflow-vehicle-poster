@@ -6,9 +6,43 @@ import { parseSqliteTimestamp } from './profile-capacity.ts'
 import { isSelectorCircuitBreakerPause } from './selector-health.ts'
 import {
   classifyJobReconciliation,
+  competingVehicleExecution,
   fullHistoryPublicationMayExist,
   vehicleRecoveryConflict,
 } from './execution-reconciliation.ts'
+
+export function hasConflictingListing(
+  db: DatabaseSync,
+  org: number,
+  vehicleId: number,
+  jobId: number,
+  accountId: number,
+) {
+  let authorizedMultiProfileCampaign: boolean
+  try {
+    authorizedMultiProfileCampaign = Boolean(
+      db
+        .prepare(
+          `SELECT 1 ok FROM campaign_jobs
+           WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
+             AND disposition IN ('created','expedited')
+           LIMIT 1`,
+        )
+        .get(org, jobId, accountId),
+    )
+  } catch {
+    authorizedMultiProfileCampaign = false
+  }
+  return Boolean(
+    activeListingEvidence(
+      db,
+      org,
+      vehicleId,
+      jobId,
+      authorizedMultiProfileCampaign ? accountId : undefined,
+    ),
+  )
+}
 
 export type AutonomyMode = 'disabled' | 'manual' | 'supervised' | 'full'
 export type ActiveAutonomyMode = 'manual' | 'supervised' | 'full'
@@ -339,12 +373,18 @@ export function centralReservationGuard(
     for (const other of unresolvedOthers) {
       // Active execution always blocks the entire profile.
       if (other.status === 'filling') return deny('unresolved_work')
-      // Only explicitly isolated exhausted pre-publish jobs for a DIFFERENT vehicle may
-      // coexist with a new publish reservation, and every safety fence is re-verified live.
-      if (other.recoveryState !== 'isolated_exhausted' || other.vehicleId === job.vehicleId) {
+      if (other.vehicleId === job.vehicleId) return deny('unresolved_work')
+      const assessment = classifyJobReconciliation(db, org, other.id)
+      // A temporary wait must never be persisted as exhausted. Recheck it inside /start.
+      if (
+        other.recoveryState !== 'isolated_exhausted' &&
+        !(
+          assessment?.safeForSelectorRecovery &&
+          competingVehicleExecution(db, org, other.vehicleId, other.id)
+        )
+      ) {
         return deny('unresolved_work')
       }
-      const assessment = classifyJobReconciliation(db, org, other.id)
       if (
         !assessment ||
         assessment.publicationMayExist ||
@@ -560,30 +600,7 @@ export function centralPublishGuard(
   if (openResultConflict(db, org, jobId)) return deny('result_conflict')
   if (vehicleRecoveryConflict(db, org, job.vehicleId, jobId, false))
     return deny('same_vehicle_recovery_conflict')
-  let authorizedMultiProfileCampaign: boolean
-  try {
-    authorizedMultiProfileCampaign = Boolean(
-      db
-        .prepare(
-          `SELECT 1 ok FROM campaign_jobs
-           WHERE organization_id=? AND publication_job_id=? AND social_account_id=?
-             AND disposition IN ('created','expedited')
-           LIMIT 1`,
-        )
-        .get(org, jobId, job.accountId),
-    )
-  } catch {
-    authorizedMultiProfileCampaign = false
-  }
-  if (
-    activeListingEvidence(
-      db,
-      org,
-      job.vehicleId,
-      jobId,
-      authorizedMultiProfileCampaign ? job.accountId : undefined,
-    )
-  )
+  if (hasConflictingListing(db, org, job.vehicleId, jobId, job.accountId))
     return deny('duplicate_listing')
 
   return {

@@ -13,9 +13,26 @@ export type ReconciliationClassification =
   | 'publication_uncertain'
   | 'platform_restriction'
   | 'communication_failure'
+  | 'audience_failure'
   | 'selector_or_form_failure'
   | 'pre_publish_fill_failure'
   | 'manual_review_required'
+
+// This is a transient, vehicle-scoped wait. Never consume a recovery attempt for it.
+export function competingVehicleExecution(
+  db: DatabaseSync,
+  org: number,
+  vehicleId: number,
+  jobId: number,
+) {
+  return db
+    .prepare(
+      `SELECT id FROM publication_jobs WHERE organization_id=? AND vehicle_id=? AND id<>?
+       AND (status='filling' OR (lease_token IS NOT NULL AND datetime(lease_expires_at)>CURRENT_TIMESTAMP))
+       ORDER BY id LIMIT 1`,
+    )
+    .get(org, vehicleId, jobId) as { id: number } | undefined
+}
 
 // Recovery cannot compete with an active execution for the same vehicle.
 export function vehicleRecoveryConflict(
@@ -23,27 +40,40 @@ export function vehicleRecoveryConflict(
   org: number,
   vehicleId: number,
   jobId: number,
-  draft: boolean,
+  draft = true,
 ) {
-  const siblings = db
+  if (competingVehicleExecution(db, org, vehicleId, jobId)) {
+    if (draft) return true
+    // Campaign publishes on distinct profiles reserve disjoint groups in /start.
+    // A draft, unrelated job or dangling lease never qualifies for that exception.
+    const blocked = db
+      .prepare(
+        `SELECT 1 FROM publication_jobs j WHERE j.organization_id=? AND j.vehicle_id=? AND j.id<>?
+        AND (j.status='filling' OR (j.lease_token IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP))
+        AND NOT EXISTS (
+          SELECT 1 FROM campaign_jobs mine JOIN campaign_jobs sibling
+            ON sibling.organization_id=mine.organization_id AND sibling.campaign_id=mine.campaign_id
+          JOIN central_execution_commands c ON c.organization_id=j.organization_id
+            AND c.publication_job_id=j.id AND c.reservation_token=j.lease_token
+          WHERE mine.organization_id=j.organization_id AND mine.publication_job_id=?
+            AND mine.disposition IN ('created','expedited') AND sibling.disposition IN ('created','expedited')
+            AND sibling.publication_job_id=j.id AND sibling.social_account_id=j.social_account_id
+            AND mine.social_account_id<>j.social_account_id AND c.command_purpose='publish'
+            AND c.delivery_state='started' AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP
+        ) LIMIT 1`,
+      )
+      .get(org, vehicleId, jobId, jobId)
+    if (blocked) return true
+  }
+  const reviews = db
     .prepare(
-      `SELECT j.id,j.status,
-        EXISTS(SELECT 1 FROM central_execution_commands c
-          WHERE c.organization_id=j.organization_id AND c.publication_job_id=j.id
-            AND c.command_purpose='draft_validation' AND c.delivery_state='started'
-            AND c.reservation_token=j.lease_token) validating
-      FROM publication_jobs j WHERE j.organization_id=? AND j.vehicle_id=? AND j.id<>?
-      AND (j.status IN ('filling','awaiting_confirmation')
-        OR (j.lease_token IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP))`,
+      `SELECT id FROM publication_jobs WHERE organization_id=? AND vehicle_id=? AND id<>?
+       AND status='awaiting_confirmation'`,
     )
-    .all(org, vehicleId, jobId) as Array<{ id: number; status: string; validating: number }>
-  return siblings.some(
+    .all(org, vehicleId, jobId) as Array<{ id: number }>
+  return reviews.some(
     (other) =>
-      other.validating === 1 ||
-      (draft &&
-        (other.status !== 'awaiting_confirmation' ||
-          openResultConflict(db, org, other.id) ||
-          fullHistoryPublicationMayExist(db, org, other.id))),
+      openResultConflict(db, org, other.id) || fullHistoryPublicationMayExist(db, org, other.id),
   )
 }
 
@@ -935,7 +965,14 @@ export function classifyJobReconciliation(
     return {
       jobId: job.id,
       status: job.status,
-      classification: 'selector_or_form_failure',
+      classification:
+        advanced &&
+        totalCount > 0 &&
+        filledCount === totalCount &&
+        !missingFields.length &&
+        !notFoundFields.length
+          ? 'audience_failure'
+          : 'selector_or_form_failure',
       publicationMayExist: false,
       safeForSelectorRecovery: true,
       failedSelectorVersion,

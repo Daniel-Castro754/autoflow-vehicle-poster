@@ -641,6 +641,7 @@ function profileExecutorDiagnostics(
         return 'blocked_platform_restriction'
       if (recovery.state === 'outdated_extension') return 'blocked_extension_outdated'
       if (
+        currentJobReconciliation?.classification === 'audience_failure' ||
         currentJobReconciliation?.classification === 'pre_publish_fill_failure' ||
         currentJobReconciliation?.classification === 'selector_or_form_failure'
       )

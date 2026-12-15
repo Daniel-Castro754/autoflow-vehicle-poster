@@ -6,6 +6,7 @@ import { GROSS_MEMBERS_DISCLAIMER, type AvailabilityStatus } from './group-intel
 import { profileCapacity, parseSqliteTimestamp } from './profile-capacity.ts'
 import { publicationReadinessIssues } from './publication-policy.ts'
 import { publicationMayExist } from './publication-evidence.ts'
+import { marketplaceOnlyRequested } from './audience-plan.ts'
 import { openResultConflict } from './result-conflicts.ts'
 import { fullHistoryPublicationMayExist } from './execution-reconciliation.ts'
 import {
@@ -2014,7 +2015,8 @@ function evaluateCampaignPlan(
 
       const pendingJob = existingJobs.find((j) => j.status === 'pending')
       if (pendingJob) {
-        if (pendingJob.paused === 1 || pendingJob.visible !== 1) {
+        const marketplaceOnly = marketplaceOnlyRequested(db, org, pendingJob.id)
+        if (marketplaceOnly || pendingJob.paused === 1 || pendingJob.visible !== 1) {
           pairs.push({
             vehicleId: v.id,
             vehicleLabel: vCheck.label,
@@ -2022,8 +2024,10 @@ function evaluateCampaignPlan(
             accountLabel: profile.label,
             disposition: 'skipped',
             existingJobId: pendingJob.id,
-            blockReason: 'existing_job_paused_or_hidden',
-            blockMessage: `Trabalho pendente #${pendingJob.id} está pausado ou oculto da extensão.`,
+            blockReason: marketplaceOnly ? 'marketplace_only' : 'existing_job_paused_or_hidden',
+            blockMessage: marketplaceOnly
+              ? `Trabalho #${pendingJob.id} autorizado exclusivamente no Marketplace.`
+              : `Trabalho pendente #${pendingJob.id} está pausado ou oculto da extensão.`,
             alreadyImmediateInActiveCampaignId: null,
           })
           continue

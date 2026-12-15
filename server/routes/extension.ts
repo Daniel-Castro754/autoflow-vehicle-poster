@@ -1255,6 +1255,11 @@ export async function handleExtensionRoute(
       typeof b.commandUid === 'string'
         ? readCommandAudienceSnapshot(db, auth.organizationId, job.id, b.commandUid)
         : {}
+    if (publishGuard.managed && typeof snapshot.audienceTargetKey !== 'string')
+      return send(res, 409, {
+        error: 'Plano de audiência ausente para o comando.',
+        reason: 'audience_snapshot_missing',
+      })
     if (typeof snapshot.audienceTargetKey === 'string') {
       const liveAudience = readJobAudiencePlan(db, auth.organizationId, job.accountId, job.id)
       if (liveAudience.restriction || liveAudience.targetKey !== snapshot.audienceTargetKey)
@@ -1394,6 +1399,13 @@ export async function handleExtensionRoute(
         typeof b.commandUid === 'string'
           ? readCommandAudienceSnapshot(db, auth.organizationId, job.id, b.commandUid)
           : {}
+      if (publishGuard.managed && typeof snapshot.audienceTargetKey !== 'string') {
+        db.exec('ROLLBACK')
+        return send(res, 409, {
+          error: 'Plano de audiência ausente para o comando.',
+          reason: 'audience_snapshot_missing',
+        })
+      }
       if (typeof snapshot.audienceTargetKey === 'string') {
         const liveAudience = readJobAudiencePlan(db, auth.organizationId, job.accountId, job.id)
         const reserved =

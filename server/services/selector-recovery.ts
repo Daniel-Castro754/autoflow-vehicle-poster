@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { truncateUtf8String, utf8ByteLength } from '../lib/bounded-json.ts'
 import {
   classifyJobReconciliation,
+  competingVehicleExecution,
   fullHistoryPublicationMayExist,
   isPublicationResultUrl,
   vehicleRecoveryConflict,
@@ -281,6 +282,7 @@ type JobRecoveryDecision =
         | 'unknown_baseline_version'
         | 'fenced_uncertain'
         | 'not_recoverable'
+        | 'waiting_vehicle'
         | 'validation_backoff'
         | 'validation_exhausted'
         | 'audience_blocked'
@@ -1648,19 +1650,15 @@ function jobReportFailureDomain(
   })
 }
 
-function latestJobValidationDomain(
-  db: DatabaseSync,
-  org: number,
-  accountId: number,
-  jobId: number,
-) {
+function latestJobValidation(db: DatabaseSync, org: number, accountId: number, jobId: number) {
   if (!hasValidationBuildColumns(db)) return null
   const row = db
     .prepare(
-      "SELECT status,failure_domain domain FROM selector_recovery_validations WHERE organization_id=? AND social_account_id=? AND publication_job_id=? AND status IN ('passed','failed') ORDER BY id DESC LIMIT 1",
+      "SELECT status,failure_domain domain,previous_selector_version previousVersion FROM selector_recovery_validations WHERE organization_id=? AND social_account_id=? AND publication_job_id=? AND status IN ('passed','failed') ORDER BY id DESC LIMIT 1",
     )
-    .get(org, accountId, jobId) as { status: string; domain: FailureDomain } | undefined
-  return row?.status === 'failed' ? row.domain : null
+    .get(org, accountId, jobId) as
+    { status: string; domain: FailureDomain; previousVersion: string } | undefined
+  return row?.status === 'failed' ? row : null
 }
 
 function audienceValidationBudget(
@@ -1821,6 +1819,24 @@ export function resolveExpectedJobPhotoCount(
   }
 }
 
+const PRE_START_ABORT_REASONS = new Set([
+  'pre_start_command_expired',
+  'content_script_unavailable',
+  'content_script_build_mismatch',
+  'page_load_timeout',
+  'tab_closed',
+  'init_attempts_exhausted',
+  'navigation_loop_detected',
+  'tab_create_failed',
+  'local_state_changed',
+  'local_pause',
+  'executor_busy',
+])
+
+function isPreStartFailure(reason: string) {
+  return PRE_START_ABORT_REASONS.has(reason) || reason.startsWith('pre_start_')
+}
+
 export function validationBudgetForVersion(
   db: DatabaseSync,
   organizationId: number,
@@ -1829,6 +1845,7 @@ export function validationBudgetForVersion(
   now = Date.now(),
   budgetKey?: string,
   jobId?: number,
+  dispatchFingerprint?: string,
 ): {
   attempts: number
   preStartAborts: number
@@ -1860,11 +1877,17 @@ export function validationBudgetForVersion(
     : useLegacyFallbackKey
       ? [budgetKey!, loadedSelectorVersion]
       : [loadedSelectorVersion]
+  // An executor-only fix can repair delivery, but cannot reset form failures.
+  // The functional key ends in selectorsHash:engineHash:backgroundHash.
+  const formPrefix =
+    withBuildCols && budgetKey?.match(/^(.+\|h:[a-f0-9]+:[a-f0-9]+:)[a-f0-9]+$/i)?.[1]
   const rows = db
     .prepare(
-      `SELECT id,status,failure_reason failureReason,COALESCE(completed_at,started_at,created_at) at
+      `SELECT id,status,failure_reason failureReason,COALESCE(completed_at,started_at,created_at) at,
+        ${withBuildCols ? 'budget_key rowKey,build_fingerprint fingerprint' : "'' rowKey,'' fingerprint"}
      FROM selector_recovery_validations
-     WHERE organization_id=? AND social_account_id=? AND ${buildFilter}
+     WHERE organization_id=? AND social_account_id=? AND (${buildFilter}
+       ${formPrefix ? "OR (substr(budget_key,1,length(?))=? AND failure_domain IN ('engine','selectors','audience_identity'))" : ''})
        ${jobId === undefined ? '' : 'AND publication_job_id=?'}
        AND status IN ('failed','aborted')
      ORDER BY id DESC`,
@@ -1873,35 +1896,35 @@ export function validationBudgetForVersion(
       organizationId,
       accountId,
       ...buildParams,
+      ...(formPrefix ? [formPrefix, formPrefix] : []),
       ...(jobId === undefined ? [] : [jobId]),
     ) as Array<{
     id: number
     status: string
     failureReason: string | null
+    rowKey: string
+    fingerprint: string
     at: string | null
   }>
 
   // Pre-start command expirations and pre-start init rejections (command never even
   // reached /start or executed a form field) do not burn the 2-attempt selector validation
   // failure budget, but are bounded separately (max 4) to prevent loops.
-  const PRE_START_ABORT_REASONS = new Set([
-    'pre_start_command_expired',
-    'content_script_unavailable',
-    'content_script_build_mismatch',
-    'page_load_timeout',
-    'tab_closed',
-    'init_attempts_exhausted',
-    'navigation_loop_detected',
-    'tab_create_failed',
-    'local_state_changed',
-    'local_pause',
-    'executor_busy',
-  ])
   const isPreStartAbort = (row: { status: string; failureReason: string | null }) =>
     row.status === 'aborted' &&
     typeof row.failureReason === 'string' &&
-    (PRE_START_ABORT_REASONS.has(row.failureReason) || row.failureReason.startsWith('pre_start_'))
-  const preStartRows = rows.filter(isPreStartAbort)
+    isPreStartFailure(row.failureReason)
+  // Audience budgets follow the target set across builds. A command that never
+  // started is evidence about delivery on that executor build, not those groups.
+  const preStartRows = rows.filter(
+    (row) =>
+      isPreStartAbort(row) &&
+      (!isModernBuildBudgetKey || row.rowKey === budgetKey) &&
+      (!budgetKey?.startsWith('audience:') ||
+        !dispatchFingerprint ||
+        !row.fingerprint ||
+        row.fingerprint === dispatchFingerprint),
+  )
   const effectiveRows = rows.filter((r) => !isPreStartAbort(r))
   const attempts = effectiveRows.length
   const preStartAborts = preStartRows.length
@@ -2113,8 +2136,10 @@ export function evaluateSelectorRecoveryCandidate(
     },
     assessment?: JobReconciliationAssessment,
   ): JobRecoveryDecision => {
-    const previous = assessment?.failedSelectorVersion || pausedBaseline
-    const lastDomain = latestJobValidationDomain(db, organizationId, account.id, job.id)
+    const lastFailure = latestJobValidation(db, organizationId, account.id, job.id)
+    const previous =
+      assessment?.failedSelectorVersion || pausedBaseline || lastFailure?.previousVersion || null
+    const lastDomain = lastFailure?.domain
     const historicalDomain = jobReportFailureDomain(parseEvidenceRecord(job.fillReport), assessment)
     const domain =
       lastDomain && lastDomain !== 'unknown'
@@ -2143,9 +2168,7 @@ export function evaluateSelectorRecoveryCandidate(
       job.visible !== 1 ||
       options.quarantinedJobIds.has(job.id) ||
       (!assessment && fullHistoryPublicationMayExist(db, organizationId, job.id)) ||
-      openResultConflict(db, organizationId, job.id) ||
-      options.publicationDuplicateRisk(organizationId, job.vehicleId, job.id) ||
-      vehicleRecoveryConflict(db, organizationId, job.vehicleId, job.id, true)
+      openResultConflict(db, organizationId, job.id)
     ) {
       return reject(
         'not_recoverable',
@@ -2154,6 +2177,19 @@ export function evaluateSelectorRecoveryCandidate(
           : 'Trabalho #' + job.id + ' indisponível para validação controlada.',
       )
     }
+    const competing = competingVehicleExecution(db, organizationId, job.vehicleId, job.id)
+    if (competing)
+      return reject(
+        'waiting_vehicle',
+        `Trabalho #${job.id} aguarda o fim da execução #${competing.id} do mesmo veículo.`,
+      )
+    const duplicate = options.publicationDuplicateRisk(organizationId, job.vehicleId, job.id)
+    if (duplicate) return reject('not_recoverable', duplicate.message)
+    if (vehicleRecoveryConflict(db, organizationId, job.vehicleId, job.id))
+      return reject(
+        'not_recoverable',
+        `Resultado pendente ou incerto de outro trabalho do veículo #${job.vehicleId}.`,
+      )
     const baseline = readJobFailureBuild(db, organizationId, job.id)
     const buildCheck = compareBuildRelevance(
       loadedBuildClean,
@@ -2223,13 +2259,21 @@ export function evaluateSelectorRecoveryCandidate(
       now,
       budgetKey,
       job.id,
+      loadedBuildClean.buildFingerprint,
     )
     const attemptsSoFar = availabilityBudget?.attempts ?? budget.attempts
     if (budget.preStartAborts >= 4 || (!audience && budget.exhausted)) {
       return reject(
         'validation_exhausted',
-        'Limite de validação em rascunho atingido para o trabalho #' + job.id + '.',
-        { attemptsSoFar, preStartAborts: budget.preStartAborts, budgetKey },
+        budget.preStartAborts >= 4
+          ? `Trabalho #${job.id} atingiu o limite de falhas antes do início no executor.`
+          : 'Limite de validação em rascunho atingido para o trabalho #' + job.id + '.',
+        {
+          attemptsSoFar,
+          preStartAborts: budget.preStartAborts,
+          budgetKey,
+          ...(budget.preStartAborts >= 4 ? { failureDomain: 'background_dispatch' as const } : {}),
+        },
       )
     }
     const nextEligibleAt =
@@ -2274,7 +2318,9 @@ export function evaluateSelectorRecoveryCandidate(
     if (decision.eligible) return { ...decision, jobDecisions }
   }
 
-  if (circuitBreaker) {
+  // A successful probe releases only the profile's selector pause. Other pending
+  // jobs with a failed validation still need their own successful draft.
+  if (circuitBreaker || withRecoveryCols) {
     const pending = db
       .prepare(
         `SELECT j.id,j.vehicle_id vehicleId,j.status,j.paused,j.extension_visible visible,
@@ -2282,9 +2328,10 @@ export function evaluateSelectorRecoveryCandidate(
        FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
        WHERE j.organization_id=? AND j.social_account_id=? AND j.status='pending'
          AND j.paused=0 AND j.extension_visible=1 AND j.publish_attempt_at IS NULL
+         ${circuitBreaker ? '' : "AND j.recovery_state='validation_failed'"}
+         AND (j.scheduled_at IS NULL OR datetime(j.scheduled_at)<=CURRENT_TIMESTAMP)
          AND (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at)<=CURRENT_TIMESTAMP)
-       ORDER BY j.recovery_attempts,j.queue_priority,COALESCE(j.scheduled_at,j.created_at),j.id
-       LIMIT 15`,
+       ORDER BY j.recovery_attempts,j.queue_priority,COALESCE(j.scheduled_at,j.created_at),j.id`,
       )
       .all(organizationId, account.id) as Array<Parameters<typeof evaluateJob>[0]>
     for (const job of pending) {
@@ -3288,13 +3335,16 @@ export function abortDraftValidationInTx(
       }
     | undefined
   if (!row) return
+  const dispatchFailure = isPreStartFailure(reason) && hasValidationBuildColumns(db)
   const evidenceJson = validationEvidenceJson(evidence, parseEvidenceRecord(row.evidenceJson), {
+    ...(dispatchFailure ? { failureDomain: 'background_dispatch' } : {}),
     status: 'aborted',
     failureReason: reason.slice(0, 500),
   })
   db.prepare(
     `UPDATE selector_recovery_validations
      SET status='aborted',failure_reason=?,evidence_json=?,completed_at=CURRENT_TIMESTAMP
+       ${dispatchFailure ? ",failure_domain='background_dispatch'" : ''}
      WHERE id=?`,
   ).run(reason.slice(0, 500), evidenceJson, row.id)
   recordExecutorValidationResult(db, organizationId, accountId, {
@@ -3653,8 +3703,7 @@ export function completeDraftValidationInTx(
       if (other.vehicleStatus === 'Vendido' || other.soldAt !== null) continue
       if (input.publicationDuplicateRisk?.(input.organizationId, other.vehicleId, other.id))
         continue
-      if (vehicleRecoveryConflict(db, input.organizationId, other.vehicleId, other.id, true))
-        continue
+      if (vehicleRecoveryConflict(db, input.organizationId, other.vehicleId, other.id)) continue
       const assessment = classifyJobReconciliation(db, input.organizationId, other.id)
       if (!assessment || !assessment.safeForSelectorRecovery || !assessment.failedSelectorVersion) {
         continue
@@ -3664,7 +3713,7 @@ export function completeDraftValidationInTx(
         otherDomain === 'audience_availability' ||
         otherDomain === 'audience_identity' ||
         ['audience_availability', 'audience_identity'].includes(
-          latestJobValidationDomain(db, input.organizationId, input.accountId, other.id) || '',
+          latestJobValidation(db, input.organizationId, input.accountId, other.id)?.domain || '',
         )
       )
         continue
