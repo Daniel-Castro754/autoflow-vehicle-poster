@@ -70,6 +70,7 @@ import { sanitizeBuildIdentity } from './build-identity.ts'
 import { classifyUnresolvedJobBlocking, markJobIsolatedExhaustedInTx } from './job-lifecycle.ts'
 import {
   audienceTargetKey,
+  marketplaceOnlyRequested,
   readCampaignReservationTargets,
   readCommandAudienceSnapshot,
   readJobAudiencePlan,
@@ -2587,7 +2588,8 @@ export function pollExecutionCommand(
       }
       if (
         deferredAudienceRecoveryVehicleId !== null &&
-        audience.source !== 'marketplace_only'
+        (audience.source !== 'marketplace_only' ||
+          !marketplaceOnlyRequested(db, auth.organizationId, candidate.id))
       )
         continue
       if (candidate.recoveryState === 'validation_failed') {

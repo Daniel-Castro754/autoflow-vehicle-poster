@@ -239,9 +239,22 @@ async function run(withGroup, recover = false, pendingAudienceRecovery = false) 
         ? route.fulfill({ contentType: 'text/html', body: pageHtml })
         : route.abort(),
     )
-    await context.exposeFunction('recordListing', (checked) =>
-      clicks.push({ checked, intent: events().includes('publish_intent_persisted') }),
-    )
+    await context.exposeFunction('recordListing', (checked) => {
+      if (historicalJob) {
+        const historical = db
+          .prepare('select status,recovery_state from publication_jobs where id=?')
+          .get(historicalJob.id)
+        assert.equal(historical.status, 'pending')
+        assert.equal(historical.recovery_state, 'validation_failed')
+        assert.equal(
+          db
+            .prepare('select count(*) n from central_execution_commands where publication_job_id=?')
+            .get(historicalJob.id).n,
+          0,
+        )
+      }
+      return clicks.push({ checked, intent: events().includes('publish_intent_persisted') })
+    })
     worker = context.serviceWorkers()[0] || (await context.waitForEvent('serviceworker'))
     await worker.evaluate((state) => chrome.storage.local.set(state), {
       token: login.token,
@@ -260,9 +273,20 @@ async function run(withGroup, recover = false, pendingAudienceRecovery = false) 
 
       await wait(500)
     }
-    const commands = all(
+    const allCommands = all(
       'select command_purpose,auto_publish,publication_job_id,ack_state,delivery_state,execution_document_id,build_fingerprint from central_execution_commands order by id',
     )
+    assert.equal(allCommands[0]?.publication_job_id, job.id)
+    // Recovery of the older job may legitimately resume after the test
+    // publication finishes. It must never receive a publish command here.
+    assert.ok(
+      allCommands
+        .filter((command) => command.publication_job_id !== job.id)
+        .every(
+          (command) => command.command_purpose === 'draft_validation' && command.auto_publish === 0,
+        ),
+    )
+    const commands = allCommands.filter((command) => command.publication_job_id === job.id)
     if (recover) {
       assert.equal(commands[0]?.command_purpose, 'draft_validation')
       assert.equal(commands[0].auto_publish, 0)
@@ -289,19 +313,6 @@ async function run(withGroup, recover = false, pendingAudienceRecovery = false) 
     assert.equal(dispatched.length, 1)
     assert.equal(JSON.parse(dispatched[0].details).commandPurpose, 'publish')
     assert.equal(JSON.parse(dispatched[0].details).autoPublish, true)
-    if (historicalJob) {
-      const historical = db
-        .prepare('select status,recovery_state from publication_jobs where id=?')
-        .get(historicalJob.id)
-      assert.equal(historical.status, 'pending')
-      assert.equal(historical.recovery_state, 'validation_failed')
-      assert.equal(
-        db
-          .prepare('select count(*) n from central_execution_commands where publication_job_id=?')
-          .get(historicalJob.id).n,
-        0,
-      )
-    }
     assert.equal(result.status, 'completed')
     assert.equal(result.lease_token, null)
     assert.equal(cmd.delivery_state, 'completed')
