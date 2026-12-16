@@ -979,6 +979,18 @@ export async function handleVehicleMutationRoute(
       })
       return true
     }
+    const activeChannel = db
+      .prepare(
+        `SELECT 1 FROM channel_publications WHERE organization_id=? AND vehicle_id IN (${placeholders})
+      AND status IN ('scheduled','preparing','sending','confirming','review') LIMIT 1`,
+      )
+      .get(auth.organizationId, ...ids)
+    if (activeChannel) {
+      send(res, 409, {
+        error: 'Há divulgações em andamento ou em revisão nos canais deste veículo.',
+      })
+      return true
+    }
     const filesToDelete: string[] = []
     let removedJobs = 0
     db.exec('BEGIN')

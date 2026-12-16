@@ -81,6 +81,7 @@ export async function startTestServer(overrides = {}) {
   const child = spawn(process.execPath, ['server/server.ts'], {
     env: {
       ...process.env,
+      AUTOFLOW_CHANNEL_ORG_ID: '',
       HOST: '127.0.0.1',
       PORT: String(port),
       DATA_DIR: dataDir,

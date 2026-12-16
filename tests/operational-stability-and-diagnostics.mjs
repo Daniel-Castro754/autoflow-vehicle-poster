@@ -453,7 +453,7 @@ try {
   const diag = diagRes.body
   assert.equal(diag.readOnly, true)
   assert.equal(diag.sanitizedExport, true)
-  assert.equal(diag.database.schemaVersion, 45)
+  assert.equal(diag.database.schemaVersion, 46)
   assert.equal(diag.database.integrityOk, true)
   assert.equal(diag.effectiveConfig.draftValidationCanPublish, false)
   assert.ok(

@@ -56,6 +56,7 @@ import { PublicationAudienceField } from './PublicationAudienceField'
 import { publicationAudienceFields } from './publication-audience'
 import { formatRate } from './management-metrics'
 import { OverviewPriorities } from './OverviewPriorities'
+import { PublicationCalendar } from './PublicationCalendar'
 import { ListingExpiryPanel } from './ListingExpiryPanel'
 import { TelegramMonitorSettings } from './TelegramMonitorSettings'
 import { CommanderSettingsPanel } from './CommanderSettingsPanel'
@@ -2133,6 +2134,7 @@ export function PublicationsView({
           </div>
         </div>
       )}
+      {view === 'queue' && canManage && <PublicationCalendar api={api} />}
       {view !== 'campaigns' && (
         <ListingExpiryPanel
           api={api}
