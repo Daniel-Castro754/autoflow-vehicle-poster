@@ -40,6 +40,7 @@ import {
   readPriorRecoveryStateForCommand,
   resolveExpectedJobPhotoCount,
   sanitizePublishGate,
+  sanitizeAudienceScanStopReason,
 } from '../services/selector-recovery.ts'
 import {
   fullHistoryPublicationMayExist,
@@ -3163,6 +3164,8 @@ export async function handleExtensionRoute(
             Math.min(500, Math.trunc(Number(rawAudienceObs.visibleCheckboxCount) || 0)),
           ),
           scrollerFound: rawAudienceObs.scrollerFound === true,
+          discoveryComplete: rawAudienceObs.discoveryComplete === true,
+          discoveryStopReason: sanitizeAudienceScanStopReason(rawAudienceObs.discoveryStopReason),
           scrollSteps: Math.max(
             0,
             Math.min(200, Math.trunc(Number(rawAudienceObs.scrollSteps) || 0)),
@@ -3478,6 +3481,7 @@ export async function handleExtensionRoute(
           const livePlan = readJobAudiencePlan(db, auth.organizationId, job.accountId, job.id)
           if (livePlan.restriction || livePlan.targetKey !== audienceSnapshot.audienceTargetKey) {
             verdict.passed = false
+            verdict.audienceOnlyFailure = false
             verdict.groupsSelectionConfirmed = false
             verdict.failureDomain = 'audience_availability'
             verdict.failureReason =

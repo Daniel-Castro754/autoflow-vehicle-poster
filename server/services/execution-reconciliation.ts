@@ -35,20 +35,21 @@ export function competingVehicleExecution(
 }
 
 // Recovery cannot compete with an active execution for the same vehicle.
-export function vehicleRecoveryConflict(
+export function conflictingVehicleRecoveryJob(
   db: DatabaseSync,
   org: number,
   vehicleId: number,
   jobId: number,
   draft = true,
 ) {
-  if (competingVehicleExecution(db, org, vehicleId, jobId)) {
-    if (draft) return true
+  const competing = competingVehicleExecution(db, org, vehicleId, jobId)
+  if (competing) {
+    if (draft) return competing.id
     // Campaign publishes on distinct profiles reserve disjoint groups in /start.
     // A draft, unrelated job or dangling lease never qualifies for that exception.
     const blocked = db
       .prepare(
-        `SELECT 1 FROM publication_jobs j WHERE j.organization_id=? AND j.vehicle_id=? AND j.id<>?
+        `SELECT j.id FROM publication_jobs j WHERE j.organization_id=? AND j.vehicle_id=? AND j.id<>?
         AND (j.status='filling' OR (j.lease_token IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP))
         AND NOT EXISTS (
           SELECT 1 FROM campaign_jobs mine JOIN campaign_jobs sibling
@@ -62,8 +63,8 @@ export function vehicleRecoveryConflict(
             AND c.delivery_state='started' AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP
         ) LIMIT 1`,
       )
-      .get(org, vehicleId, jobId, jobId)
-    if (blocked) return true
+      .get(org, vehicleId, jobId, jobId) as { id: number } | undefined
+    if (blocked) return blocked.id
   }
   const reviews = db
     .prepare(
@@ -71,10 +72,22 @@ export function vehicleRecoveryConflict(
        AND status='awaiting_confirmation'`,
     )
     .all(org, vehicleId, jobId) as Array<{ id: number }>
-  return reviews.some(
-    (other) =>
-      openResultConflict(db, org, other.id) || fullHistoryPublicationMayExist(db, org, other.id),
+  return (
+    reviews.find(
+      (other) =>
+        openResultConflict(db, org, other.id) || fullHistoryPublicationMayExist(db, org, other.id),
+    )?.id ?? null
   )
+}
+
+export function vehicleRecoveryConflict(
+  db: DatabaseSync,
+  org: number,
+  vehicleId: number,
+  jobId: number,
+  draft = true,
+) {
+  return conflictingVehicleRecoveryJob(db, org, vehicleId, jobId, draft) !== null
 }
 
 export type JobReconciliationAssessment = {

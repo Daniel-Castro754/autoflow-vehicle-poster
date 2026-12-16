@@ -44,6 +44,7 @@ import {
 import {
   abortDraftValidationInTx,
   evaluateSelectorRecoveryCandidate,
+  jobHasUnresolvedAudienceValidation,
   readPendingValidationRecord,
   readPriorRecoveryStateForCommand,
   recordDraftValidationStartedInTx,
@@ -965,7 +966,8 @@ export function expireStaleExecutionCommandsInTx(
       const updated = db
         .prepare(
           `UPDATE central_execution_commands
-           SET delivery_state='expired',updated_at=CURRENT_TIMESTAMP
+           SET delivery_state='expired',completed_at=CURRENT_TIMESTAMP,
+               decision_reason='pre_start_command_expired',updated_at=CURRENT_TIMESTAMP
            WHERE id=? AND delivery_state IN ('issued','delivered','acknowledged')`,
         )
         .run(cmd.id)
@@ -1778,6 +1780,8 @@ export function pollExecutionCommand(
             return finishNoCommand('blocked_pause', recovery.reason, account.mode, {
               blockingJobId: recovery.blockingJobId,
               recoveryState: recovery.state,
+              recoveryBlockCode: recovery.recoveryBlockCode,
+              conflictingJobId: recovery.conflictingJobId,
               failureDomain: recovery.failureDomain,
               buildRelevance: recovery.buildRelevance,
               previousSelectorVersion: recovery.previousSelectorVersion,
@@ -2199,13 +2203,12 @@ export function pollExecutionCommand(
     }>
     const isolatedVehicleIds = new Set<number>()
     let recoveryResult: ReturnType<typeof evaluateSelectorRecoveryCandidate> | null = null
-    const pendingValidation = db
+    const pendingAudienceValidation = db
       .prepare(
-        `SELECT 1 FROM publication_jobs WHERE organization_id=? AND social_account_id=?
-       AND status='pending' AND recovery_state='validation_failed' AND paused=0 AND extension_visible=1 LIMIT 1`,
+        "SELECT 1 FROM publication_jobs WHERE organization_id=? AND social_account_id=? AND status='pending' AND recovery_state IN ('validation_failed','validation_aborted','isolated_exhausted') AND paused=0 AND extension_visible=1 LIMIT 1",
       )
       .get(auth.organizationId, accountId)
-    if (unresolvedRows.length > 0 || pendingValidation) {
+    if (unresolvedRows.length > 0 || pendingAudienceValidation) {
       const activeOrLeased = unresolvedRows.find(
         (row) => row.status === 'filling' || row.hasActiveLease === 1,
       )
@@ -2288,6 +2291,7 @@ export function pollExecutionCommand(
               recovery.buildRelevance !== 'same_build' ||
               recovery.failureDomain === 'audience_availability' ||
               recovery.failureDomain === 'audience_identity' ||
+              jobHasUnresolvedAudienceValidation(db, auth.organizationId, accountId, item.jobId) ||
               !item.blocksOtherVehicles ||
               item.status !== 'awaiting_confirmation' ||
               !item.assessment ||
@@ -2382,6 +2386,8 @@ export function pollExecutionCommand(
             blockingStatus: blockingDecision.status,
             blockingKind: blockingDecision.blocking,
             recoveryState: recovery?.eligible === false ? recovery.state : null,
+            recoveryBlockCode: recovery?.eligible === false ? recovery.recoveryBlockCode : null,
+            conflictingJobId: recovery?.eligible === false ? recovery.conflictingJobId : null,
             failureDomain: recovery?.failureDomain ?? null,
             buildRelevance: recovery?.eligible === false ? (recovery.buildRelevance ?? null) : null,
             classification: blockingDecision.assessment?.classification ?? null,
@@ -2454,11 +2460,11 @@ export function pollExecutionCommand(
       .prepare(
         `SELECT j.id,j.vehicle_id vehicleId,j.status,j.paused,j.extension_visible visible,
          j.scheduled_at scheduledAt,j.publish_attempt_at publishAttemptAt,j.fill_report fillReport,
-         j.queue_priority queuePriority,v.status vehicleStatus,v.sold_at soldAt
+         j.queue_priority queuePriority,j.recovery_state recoveryState,v.status vehicleStatus,v.sold_at soldAt
          FROM publication_jobs j
          JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
          WHERE j.organization_id=? AND j.social_account_id=? AND j.status='pending'
-           AND j.paused=0 AND j.extension_visible=1 AND COALESCE(j.recovery_state,'')<>'validation_failed'
+           AND j.paused=0 AND j.extension_visible=1
            AND (j.scheduled_at IS NULL OR datetime(j.scheduled_at)<=CURRENT_TIMESTAMP)
            AND j.publish_attempt_at IS NULL
            AND (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at)<=CURRENT_TIMESTAMP)
@@ -2474,6 +2480,7 @@ export function pollExecutionCommand(
       publishAttemptAt: string | null
       fillReport: string | null
       queuePriority: number
+      recoveryState: string
       vehicleStatus: string
       soldAt: string | null
     }>
@@ -2536,11 +2543,20 @@ export function pollExecutionCommand(
         continue
       }
       const audience = readJobAudiencePlan(db, auth.organizationId, accountId, candidate.id, now)
-      if (audience.restriction) {
+      if (
+        audience.restriction ||
+        jobHasUnresolvedAudienceValidation(db, auth.organizationId, accountId, candidate.id)
+      ) {
         blockedAudienceJob = candidate.id
         lastSkipReason =
           audience.ambiguityReason ||
-          'Destinos obrigatórios indisponíveis para o trabalho #' + candidate.id + '.'
+          'Destinos obrigatórios indisponíveis ou ainda sem validação para o trabalho #' +
+            candidate.id +
+            '.'
+        continue
+      }
+      if (candidate.recoveryState === 'validation_failed') {
+        lastSkipReason = `Trabalho #${candidate.id} ainda precisa passar na validação em rascunho.`
         continue
       }
       selected = candidate
@@ -2579,6 +2595,8 @@ export function pollExecutionCommand(
         return finishNoCommand('blocked_unresolved_work', recoveryResult.reason, account.mode, {
           blockingJobId: recoveryResult.blockingJobId,
           recoveryState: recoveryResult.state,
+          recoveryBlockCode: recoveryResult.recoveryBlockCode,
+          conflictingJobId: recoveryResult.conflictingJobId,
           failureDomain: recoveryResult.failureDomain,
           nextEligibleAt: recoveryResult.nextEligibleAt,
         })
@@ -2763,7 +2781,8 @@ export function acknowledgeExecutionCommand(
     if (expiresAtMs === null || expiresAtMs <= now) {
       if (['issued', 'delivered', 'acknowledged'].includes(cmd.deliveryState)) {
         db.prepare(
-          `UPDATE central_execution_commands SET delivery_state='expired',updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+          `UPDATE central_execution_commands SET delivery_state='expired',completed_at=CURRENT_TIMESTAMP,
+             decision_reason='pre_start_command_expired',updated_at=CURRENT_TIMESTAMP WHERE id=?`,
         ).run(cmd.id)
         if (cmd.commandPurpose === 'draft_validation') {
           abortDraftValidationInTx(
@@ -3293,7 +3312,7 @@ export function startExecutionCommand(
       if (preflight.reason === 'command_expired') {
         db.prepare(
           `UPDATE central_execution_commands SET delivery_state='expired',completed_at=CURRENT_TIMESTAMP,
-             decision_reason='command_expired',updated_at=CURRENT_TIMESTAMP
+             decision_reason='pre_start_command_expired',updated_at=CURRENT_TIMESTAMP
            WHERE id=? AND delivery_state IN ('issued','delivered','acknowledged')`,
         ).run(cmd.id)
         if (isDraftValidation) {
