@@ -12,7 +12,9 @@ A prova integrada está em [marketplace-publication.mjs](../tests/marketplace-pu
 | Veículo único com grupo permitido                           | `publish / 1`                                | Marketplace e um grupo identificado | Mesmo ciclo com seleção exata e confirmada                                |
 | Pausa de seletores anterior, configuração global com grupos | `draft_validation / 0`, depois `publish / 1` | Escolha exclusiva por trabalho      | Validação aprovada, pausa encerrada, novo comando e um clique no total    |
 
-Nos três casos, o teste exige documento vinculado, confirmação `confirmed_correlated_selling_list`, `listingState=active`, URL e ID coincidentes, uma entrada ativa no registro de anúncios, trabalho e comando concluídos e reserva liberada. O contador de cliques lê o evento de intenção no banco antes de a página simulada exibir o resultado. O único estado operacional injetado no terceiro caso é uma pausa antiga de seletores. Nenhum comando é inserido pelo teste.
+Um quarto cenário mantém uma falha anterior de audiência de outro veículo na fila e verifica que um novo trabalho explicitamente autorizado somente no Marketplace recebe um comando normal, sem modificar o trabalho histórico nem a proteção dos destinos dele. A recuperação continua prioritária para revisões pendentes de confirmação e pausas do perfil. O teste usa apenas um resultado externo simulado.
+
+Em todos os casos, o teste exige documento vinculado, confirmação `confirmed_correlated_selling_list`, `listingState=active`, URL e ID coincidentes, uma entrada ativa no registro de anúncios, trabalho e comando concluídos e reserva liberada. O contador de cliques lê o evento de intenção no banco antes de a página simulada exibir o resultado. O único estado operacional injetado no terceiro caso é uma pausa antiga de seletores. Nenhum comando é inserido pelo teste.
 
 Para reproduzir na raiz da cópia de desenvolvimento, use uma versão do Node aceita pelo projeto e um diretório sem dados de produção.
 
