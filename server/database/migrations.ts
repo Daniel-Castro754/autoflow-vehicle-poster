@@ -1150,6 +1150,40 @@ const migrations: Migration[] = [
     CREATE INDEX IF NOT EXISTS idx_operational_incidents_correlation
       ON operational_incidents(organization_id, correlation_key);`,
   },
+  {
+    version: 46,
+    columns: [],
+    sql: `CREATE TABLE IF NOT EXISTS channel_publications (
+      id INTEGER PRIMARY KEY,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      vehicle_id INTEGER REFERENCES vehicles(id) ON DELETE SET NULL,
+      provider TEXT NOT NULL CHECK(provider IN ('facebook_page','instagram','telegram')),
+      destination TEXT NOT NULL,
+      authorized_by INTEGER NOT NULL REFERENCES users(id),
+      snapshot_hash TEXT NOT NULL,
+      scheduled_at INTEGER NOT NULL,
+      workflow_version INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'scheduled' CHECK(status IN ('scheduled','preparing','sending','confirming','confirmed','review','failed','canceled')),
+      media TEXT NOT NULL DEFAULT '[]', container TEXT NOT NULL DEFAULT '',
+      remote_id TEXT NOT NULL DEFAULT '', permalink TEXT NOT NULL DEFAULT '',
+      next_at INTEGER NOT NULL, heartbeat INTEGER, owner TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
+      sent_at INTEGER, updated_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS channel_unique_target ON channel_publications(organization_id,provider,destination,vehicle_id)
+      WHERE status NOT IN ('canceled','failed');
+    CREATE INDEX IF NOT EXISTS channel_due ON channel_publications(organization_id,provider,status,next_at);
+    CREATE TABLE IF NOT EXISTS publication_webhooks (
+      id INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      endpoint_hash TEXT NOT NULL, provider TEXT NOT NULL, publication_id INTEGER NOT NULL, event TEXT NOT NULL,
+      created_at INTEGER NOT NULL, next_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, delivered_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS webhook_due ON publication_webhooks(organization_id,endpoint_hash,next_at) WHERE delivered_at IS NULL;
+    CREATE TABLE IF NOT EXISTS channel_meta_credentials (
+      organization_id INTEGER PRIMARY KEY REFERENCES organizations(id),
+      source_hash TEXT NOT NULL, encrypted_token TEXT NOT NULL, expires_at INTEGER NOT NULL
+    );`,
+  },
 ]
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {

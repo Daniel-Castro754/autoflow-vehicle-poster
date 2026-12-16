@@ -17,6 +17,9 @@ import { expireStaleExecutionCommands } from './services/central-orchestrator.ts
 import { reconcileCampaignReservations } from './services/campaign-distribution.ts'
 import { handleCampaignsRoute } from './routes/campaigns.ts'
 import { createPublicationQueueModule } from './modules/publication-queue.ts'
+import { createChannelManager } from './services/channel-manager.ts'
+import { channelConfig } from './services/channel-providers.ts'
+import { handlePublicationChannels } from './routes/publication-channels.ts'
 import { handleOperationsRoute } from './routes/operations.ts'
 import { handleAutonomyPolicyRoute } from './routes/autonomy-policy.ts'
 import { handleBackupVerificationRoute } from './routes/backup-verification.ts'
@@ -447,6 +450,7 @@ const queueModule = createPublicationQueueModule({
   scheduling: { db, send, jsonBody, canManageJobs, recordJobEvent },
 })
 const autopilotScheduler = queueModule.scheduler
+const channelsManager = createChannelManager(db, channelConfig(uploadsDir))
 const telegramCommanderWorker = createTelegramCommanderWorker(db)
 
 if (!restoreBootProbe) {
@@ -467,7 +471,10 @@ if (!restoreBootProbe) {
   startGroupCurationWorker(db)
   telegramCommanderWorker.start()
 }
-if (!restoreBootProbe) autopilotScheduler.start()
+if (!restoreBootProbe) {
+  autopilotScheduler.start()
+  channelsManager.start()
+}
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse) {
   if (restoreBootProbe) {
@@ -594,6 +601,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       })
     )
       return
+    if (
+      url.pathname.startsWith('/api/publication-channels/') &&
+      (await handlePublicationChannels(req, res, url, auth, {
+        db,
+        channelsManager,
+        admin: isAdmin(auth),
+        session: () => activeSession(auth),
+        send,
+        jsonBody,
+      }))
+    )
+      return
     if (handleOperationsRoute(req, res, url, auth, db, send, isAdmin(auth))) return
     if (vehicleModule.read(req, res, url, auth)) return
     if (await vehicleModule.photos(req, res, url, auth)) return
@@ -675,6 +694,7 @@ const server = createServer((req, res) => {
   })
 })
 server.on('close', () => {
+  channelsManager.stop()
   autopilotScheduler.stop()
   stopHealthMonitor()
   telegramCommanderWorker.stop()

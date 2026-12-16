@@ -583,11 +583,11 @@ try {
   db = new DatabaseSync(join(srv.dataDir, 'autoflow.db'))
   registerSqliteFunctions(db)
 
-  // Scenario 38: Migration v45 applied and idempotent on re-run
+  // Scenario 38: Migration v46 applied and idempotent on re-run
   const maxSchemaBefore = db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v
-  assert.equal(maxSchemaBefore, 45)
+  assert.equal(maxSchemaBefore, 46)
   applyMigrations(db)
-  assert.equal(db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 45)
+  assert.equal(db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 46)
 
   // Register 3 profiles (Daniel, Pai, Mãe)
   const mkAccount = async (label, browserProfile) =>
@@ -1073,7 +1073,7 @@ try {
   const decCountBefore = db.prepare('SELECT COUNT(*) c FROM central_orchestrator_decisions').get().c
   const diag = await api.get('/api/operations/diagnostics', auth)
   assert.equal(diag.readOnly, true)
-  assert.equal(diag.database.schemaVersion, 45)
+  assert.equal(diag.database.schemaVersion, 46)
   assert.equal(diag.database.integrityOk, true)
   assert.equal(diag.extensionDistributionSync.inSync, true)
   assert.equal(diag.expectedExtensionBuild.buildFingerprint, expectedBuild.buildFingerprint)

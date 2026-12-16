@@ -26,6 +26,7 @@ const child = spawn(process.execPath, ['server/server.ts'], {
   cwd: process.cwd(),
   env: {
     ...process.env,
+    AUTOFLOW_CHANNEL_ORG_ID: '',
     HOST: '127.0.0.1',
     PORT: String(port),
     DATA_DIR: dataDir,
