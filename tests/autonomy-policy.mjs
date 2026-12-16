@@ -630,6 +630,7 @@ try {
     revision: managed.revision,
     mode: 'supervised',
     autoPublish: false,
+    commandPurpose: 'publish',
     triggerSource: 'orchestrator',
   })
   assert.equal(

@@ -2523,11 +2523,12 @@ try {
     for (const cmdUidStuck of ['cmd_pai_stuck_pending_01', 'cmd_pai_stuck_pending_02']) {
       const valAfter = db
         .prepare(
-          'SELECT status, failure_reason FROM selector_recovery_validations WHERE command_uid=?',
+          'SELECT status, failure_reason, failure_domain FROM selector_recovery_validations WHERE command_uid=?',
         )
         .get(cmdUidStuck)
       assert.equal(valAfter.status, 'aborted')
       assert.equal(valAfter.failure_reason, 'pre_start_command_expired')
+      assert.equal(valAfter.failure_domain, 'background_dispatch')
     }
 
     // Budget MUST count preStartAborts=2 AND activate progressive backoff (no 2-min infinite loop!)
@@ -3270,6 +3271,7 @@ try {
     db.prepare(
       "UPDATE publication_jobs SET status='filling',lease_token='test_related_lease',lease_expires_at=datetime('now','+2 minutes') WHERE id=?",
     ).run(related)
+    db.prepare('UPDATE publication_jobs SET recovery_attempts=11 WHERE id=?').run(job5)
     const conflict = await poll(danielAcc.id, instance)
     assert.equal(conflict.command, null)
     assert.match(conflict.reason, new RegExp('trabalho #' + related + ' do mesmo veículo', 'i'))
@@ -3280,6 +3282,39 @@ try {
       .get(job10)
     assert.equal(JSON.parse(latestBlock.details).recoveryBlockCode, 'vehicle_execution_conflict')
     assert.equal(JSON.parse(latestBlock.details).conflictingJobId, related)
+    assert.equal(conflict.decision, 'blocked_unresolved_work')
+    assert.equal(JSON.parse(latestBlock.details).recoveryState, 'waiting_vehicle')
+    const independent = await api('/api/publications', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        vehicleId: await createVehicleWithPhoto('Veículo independente'),
+        accountId: danielAcc.id,
+        audienceMode: 'marketplace_only',
+      }),
+    })
+    const available = await poll(danielAcc.id, instance)
+    assert.equal(available.command?.jobId, independent.id)
+    assert.equal(available.command.commandPurpose, 'publish')
+    const reserved = await startAndBind(available.command, instance, 509, 'doc_independent')
+    assert.equal(reserved.automation.marketplaceOnlyAuthorized, true)
+    assert.equal(reserved.automation.autoPublish, true)
+    assert.equal(
+      db.prepare('SELECT recovery_attempts n FROM publication_jobs WHERE id=?').get(job10).n,
+      0,
+    )
+    assert.equal(
+      db.prepare('SELECT recovery_state s FROM publication_jobs WHERE id=?').get(job10).s,
+      '',
+    )
+    // End the independent fixture before releasing the competing lease.
+    db.prepare(
+      "UPDATE publication_jobs SET status='canceled',lease_token=NULL,lease_expires_at=NULL WHERE id=?",
+    ).run(independent.id)
+    expireStaleExecutionCommands(db, orgId)
+    db.prepare('UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE id=?').run(
+      danielAcc.id,
+    )
     assert.equal(
       readJobAudiencePlan(db, orgId, danielAcc.id, job10).targetKey,
       audienceTargetKey(campaignTargets),

@@ -243,6 +243,9 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
     if (decision.blocking === 'blocks_profile_uncertain' || entry.publicationMayExist) {
       uncertainJobs.push(entry)
       blockingJobs.push(entry)
+    } else if (decision.blocking === 'waiting_vehicle') {
+      isolatedJobs.push(entry)
+      recoverableFailures.push(entry)
     } else if (decision.blocking === 'isolatable_exhausted') {
       isolatedJobs.push(entry)
       definitiveFailures.push(entry)

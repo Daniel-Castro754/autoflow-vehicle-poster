@@ -68,6 +68,7 @@
     "audit:colors": "node scripts/audit-colors.mjs",
     "test:design-tokens": "node tests/design-tokens.mjs",
     "test:themes": "node tests/themes.mjs",
+    "test:marketplace-publication": "node tests/marketplace-publication.mjs",
     "test:e2e": "playwright test",
     "test:visual": "playwright test tests/visual/design-system.spec.ts tests/visual/themes.spec.ts tests/visual/theme-matrix.spec.ts",
     "test:ui-foundation": "node tests/ui-foundation.mjs",

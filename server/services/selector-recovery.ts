@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { truncateUtf8String, utf8ByteLength } from '../lib/bounded-json.ts'
 import {
   classifyJobReconciliation,
+  competingVehicleExecution,
   conflictingVehicleRecoveryJob,
   fullHistoryPublicationMayExist,
   isPublicationResultUrl,
@@ -283,6 +284,7 @@ type JobRecoveryDecision =
         | 'unknown_baseline_version'
         | 'fenced_uncertain'
         | 'not_recoverable'
+        | 'waiting_vehicle'
         | 'validation_backoff'
         | 'validation_exhausted'
         | 'audience_blocked'
@@ -1892,6 +1894,25 @@ export function resolveExpectedJobPhotoCount(
   }
 }
 
+const PRE_START_ABORT_REASONS = new Set([
+  'pre_start_command_expired',
+  'content_script_unavailable',
+  'content_script_build_mismatch',
+  'page_load_timeout',
+  'marketplace_form_timeout',
+  'tab_closed',
+  'init_attempts_exhausted',
+  'navigation_loop_detected',
+  'tab_create_failed',
+  'local_state_changed',
+  'local_pause',
+  'executor_busy',
+])
+
+function isPreStartFailure(reason: string) {
+  return PRE_START_ABORT_REASONS.has(reason) || reason.startsWith('pre_start_')
+}
+
 export function validationBudgetForVersion(
   db: DatabaseSync,
   organizationId: number,
@@ -1900,6 +1921,7 @@ export function validationBudgetForVersion(
   now = Date.now(),
   budgetKey?: string,
   jobId?: number,
+  dispatchFingerprint?: string,
 ): {
   attempts: number
   preStartAborts: number
@@ -1931,17 +1953,23 @@ export function validationBudgetForVersion(
     : useLegacyFallbackKey
       ? [budgetKey!, loadedSelectorVersion]
       : [loadedSelectorVersion]
+  // An executor-only fix can repair delivery, but cannot reset form failures.
+  // The functional key ends in selectorsHash:engineHash:backgroundHash.
+  const formPrefix =
+    withBuildCols && budgetKey?.match(/^(.+\|h:[a-f0-9]+:[a-f0-9]+:)[a-f0-9]+$/i)?.[1]
   const rows = db
     .prepare(
       `SELECT v.status,v.failure_reason failureReason,
               COALESCE(v.completed_at,v.started_at,v.created_at) at,
-              c.id commandId,c.started_at commandStartedAt
+              c.id commandId,c.started_at commandStartedAt,
+              ${withBuildCols ? 'v.budget_key rowKey,v.build_fingerprint fingerprint' : "'' rowKey,'' fingerprint"}
        FROM selector_recovery_validations v
        LEFT JOIN central_execution_commands c
          ON c.organization_id=v.organization_id AND c.command_uid=v.command_uid
          AND c.social_account_id=v.social_account_id AND c.publication_job_id=v.publication_job_id
          AND c.command_purpose='draft_validation'
-       WHERE v.organization_id=? AND v.social_account_id=? AND ${buildFilter}
+       WHERE v.organization_id=? AND v.social_account_id=? AND (${buildFilter}
+         ${formPrefix ? "OR (substr(v.budget_key,1,length(?))=? AND v.failure_domain IN ('engine','selectors','audience_identity'))" : ''})
          ${jobId === undefined ? '' : 'AND v.publication_job_id=?'}
          AND v.status IN ('failed','aborted')
        ORDER BY v.id DESC`,
@@ -1950,37 +1978,36 @@ export function validationBudgetForVersion(
       organizationId,
       accountId,
       ...buildParams,
+      ...(formPrefix ? [formPrefix, formPrefix] : []),
       ...(jobId === undefined ? [] : [jobId]),
     ) as Array<{
     status: string
     failureReason: string | null
+    rowKey: string
+    fingerprint: string
     at: string | null
     commandId: number | null
     commandStartedAt: string | null
   }>
 
   // Preserve reason-based classification for legacy validations without a command record.
-  const LEGACY_PRE_START_ABORT_REASONS = new Set([
-    'pre_start_command_expired',
-    'content_script_unavailable',
-    'content_script_build_mismatch',
-    'page_load_timeout',
-    'marketplace_form_timeout',
-    'tab_closed',
-    'init_attempts_exhausted',
-    'navigation_loop_detected',
-    'tab_create_failed',
-    'local_state_changed',
-    'local_pause',
-    'executor_busy',
-  ])
   const isPreStartAbort = (row: (typeof rows)[number]) => {
     if (row.status !== 'aborted') return false
     if (row.commandId !== null) return row.commandStartedAt === null
     const reason = row.failureReason ?? ''
-    return LEGACY_PRE_START_ABORT_REASONS.has(reason) || reason.startsWith('pre_start_')
+    return isPreStartFailure(reason)
   }
-  const preStartRows = rows.filter(isPreStartAbort)
+  // Audience budgets follow the target set across builds. A command that never
+  // started is evidence about delivery on that executor build, not those groups.
+  const preStartRows = rows.filter(
+    (row) =>
+      isPreStartAbort(row) &&
+      (!isModernBuildBudgetKey || row.rowKey === budgetKey) &&
+      (!budgetKey?.startsWith('audience:') ||
+        !dispatchFingerprint ||
+        !row.fingerprint ||
+        row.fingerprint === dispatchFingerprint),
+  )
   const effectiveRows = rows.filter((r) => !isPreStartAbort(r))
   const attempts = effectiveRows.length
   const preStartAborts = preStartRows.length
@@ -2242,6 +2269,13 @@ export function evaluateSelectorRecoveryCandidate(
         `risco de duplicidade. ${duplicate.message}`,
         typeof duplicate.jobId === 'number' ? duplicate.jobId : undefined,
       )
+    const competing = competingVehicleExecution(db, organizationId, job.vehicleId, job.id)
+    if (competing)
+      return reject(
+        'waiting_vehicle',
+        `Trabalho #${job.id} aguarda o trabalho #${competing.id} do mesmo veículo terminar.`,
+        { recoveryBlockCode: 'vehicle_execution_conflict', conflictingJobId: competing.id },
+      )
     const competingJobId = conflictingVehicleRecoveryJob(
       db,
       organizationId,
@@ -2324,13 +2358,21 @@ export function evaluateSelectorRecoveryCandidate(
       now,
       budgetKey,
       job.id,
+      loadedBuildClean.buildFingerprint,
     )
     const attemptsSoFar = availabilityBudget?.attempts ?? budget.attempts
     if (budget.preStartAborts >= 4 || (!audience && budget.exhausted)) {
       return reject(
         'validation_exhausted',
-        'Limite de validação em rascunho atingido para o trabalho #' + job.id + '.',
-        { attemptsSoFar, preStartAborts: budget.preStartAborts, budgetKey },
+        budget.preStartAborts >= 4
+          ? `Trabalho #${job.id} atingiu o limite de falhas antes do início no executor.`
+          : 'Limite de validação em rascunho atingido para o trabalho #' + job.id + '.',
+        {
+          attemptsSoFar,
+          preStartAborts: budget.preStartAborts,
+          budgetKey,
+          ...(budget.preStartAborts >= 4 ? { failureDomain: 'background_dispatch' as const } : {}),
+        },
       )
     }
     const nextEligibleAt =
@@ -2375,23 +2417,27 @@ export function evaluateSelectorRecoveryCandidate(
     if (decision.eligible) return { ...decision, jobDecisions }
   }
 
+  // A successful probe releases only the profile's selector pause. Other pending
+  // jobs with a failed validation still need their own successful draft.
   if (circuitBreaker || withRecoveryCols) {
     const pending = db
       .prepare(
         `SELECT j.id,j.vehicle_id vehicleId,j.status,j.paused,j.extension_visible visible,
-         j.fill_report fillReport,v.status vehicleStatus,v.sold_at soldAt
+         j.fill_report fillReport,j.recovery_state recoveryState,v.status vehicleStatus,v.sold_at soldAt
        FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
        WHERE j.organization_id=? AND j.social_account_id=? AND j.status='pending'
          AND j.paused=0 AND j.extension_visible=1 AND j.publish_attempt_at IS NULL
          ${circuitBreaker ? '' : "AND j.recovery_state IN ('validation_failed','validation_aborted','isolated_exhausted')"}
          AND (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at)<=CURRENT_TIMESTAMP)
-       ORDER BY j.recovery_attempts,j.queue_priority,COALESCE(j.scheduled_at,j.created_at),j.id
-       LIMIT 15`,
+       ORDER BY j.recovery_attempts,j.queue_priority,COALESCE(j.scheduled_at,j.created_at),j.id`,
       )
-      .all(organizationId, account.id) as Array<Parameters<typeof evaluateJob>[0]>
+      .all(organizationId, account.id) as Array<
+      Parameters<typeof evaluateJob>[0] & { recoveryState: string }
+    >
     for (const job of pending) {
       if (
         !circuitBreaker &&
+        job.recoveryState !== 'validation_failed' &&
         !jobHasUnresolvedAudienceValidation(db, organizationId, account.id, job.id)
       )
         continue
@@ -3413,17 +3459,8 @@ export function readValidationPlanningDomain(
 
 export function draftAbortFailureDomain(reason: string): FailureDomain {
   if (
-    reason.startsWith('pre_start_') ||
-    [
-      'acknowledged_never_started',
-      'content_script_unavailable',
-      'page_load_timeout',
-      'tab_create_failed',
-      'tab_closed',
-      'init_attempts_exhausted',
-      'start_response_lost_tab_closed',
-      'marketplace_form_timeout',
-    ].includes(reason)
+    isPreStartFailure(reason) ||
+    ['acknowledged_never_started', 'start_response_lost_tab_closed'].includes(reason)
   )
     return 'background_dispatch'
   if (
@@ -3460,6 +3497,7 @@ export function abortDraftValidationInTx(
       }
     | undefined
   if (!row) return
+  const dispatchFailure = isPreStartFailure(reason) && hasValidationBuildColumns(db)
   const evidenceJson = validationEvidenceJson(evidence, parseEvidenceRecord(row.evidenceJson), {
     status: 'aborted',
     failureDomain: draftAbortFailureDomain(reason),
@@ -3468,6 +3506,7 @@ export function abortDraftValidationInTx(
   db.prepare(
     `UPDATE selector_recovery_validations
      SET status='aborted',failure_reason=?,evidence_json=?,completed_at=CURRENT_TIMESTAMP
+       ${dispatchFailure ? ",failure_domain='background_dispatch'" : ''}
      WHERE id=?`,
   ).run(reason.slice(0, 500), evidenceJson, row.id)
   recordExecutorValidationResult(db, organizationId, accountId, {
@@ -3839,8 +3878,7 @@ export function completeDraftValidationInTx(
       if (other.vehicleStatus === 'Vendido' || other.soldAt !== null) continue
       if (input.publicationDuplicateRisk?.(input.organizationId, other.vehicleId, other.id))
         continue
-      if (vehicleRecoveryConflict(db, input.organizationId, other.vehicleId, other.id, true))
-        continue
+      if (vehicleRecoveryConflict(db, input.organizationId, other.vehicleId, other.id)) continue
       const assessment = classifyJobReconciliation(db, input.organizationId, other.id)
       if (!assessment || !assessment.safeForSelectorRecovery || !assessment.failedSelectorVersion) {
         continue

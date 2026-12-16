@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import {
   classifyJobReconciliation,
+  competingVehicleExecution,
   type JobReconciliationAssessment,
 } from './execution-reconciliation.ts'
 
@@ -75,6 +76,7 @@ export type UnresolvedJobBlockingClassification =
   | 'blocks_profile_active'
   | 'blocks_profile_uncertain'
   | 'blocks_profile_restriction'
+  | 'waiting_vehicle'
   | 'recoverable_via_validation'
   | 'isolatable_exhausted'
 
@@ -211,6 +213,24 @@ export function classifyUnresolvedJobBlocking(
       blocksOtherVehicles: true,
       assessment,
       reason: assessment.reason,
+    }
+  }
+
+  const competing =
+    assessment.safeForSelectorRecovery &&
+    competingVehicleExecution(db, organizationId, job.vehicleId, job.id)
+  if (competing) {
+    return {
+      jobId: job.id,
+      vehicleId: job.vehicleId,
+      status: job.status,
+      retryCount: job.retryCount,
+      maxRetries: job.maxRetries,
+      recoveryState,
+      blocking: 'waiting_vehicle',
+      blocksOtherVehicles: false,
+      assessment,
+      reason: `Trabalho #${job.id} aguarda o fim da execução #${competing.id} do mesmo veículo.`,
     }
   }
 
