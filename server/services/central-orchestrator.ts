@@ -2203,6 +2203,7 @@ export function pollExecutionCommand(
     }>
     const isolatedVehicleIds = new Set<number>()
     let recoveryResult: ReturnType<typeof evaluateSelectorRecoveryCandidate> | null = null
+    let deferredAudienceRecoveryVehicleId: number | null = null
     const pendingAudienceValidation = db
       .prepare(
         "SELECT 1 FROM publication_jobs WHERE organization_id=? AND social_account_id=? AND status='pending' AND recovery_state IN ('validation_failed','validation_aborted','isolated_exhausted') AND paused=0 AND extension_visible=1 LIMIT 1",
@@ -2242,7 +2243,29 @@ export function pollExecutionCommand(
           },
         )
         if (recoveryResult.eligible) {
-          return issueDraftValidationCommand(recoveryResult)
+          // A pending audience-only failure does not require a profile-wide
+          // recovery before an independent, explicitly authorized new job.
+          // Never defer an unresolved review, active lease or selector pause.
+          if (
+            unresolvedRows.length === 0 &&
+            recoveryResult.candidateStatus === 'pending' &&
+            recoveryResult.failureDomain === 'audience_availability' &&
+            account.mode === 'full' &&
+            account.paused === 0 &&
+            !capacity.blockedByDailyLimit &&
+            capacity.retryAfterSeconds <= 0
+          ) {
+            const recoveryVehicle = db
+              .prepare(
+                'SELECT vehicle_id vehicleId FROM publication_jobs WHERE organization_id=? AND social_account_id=? AND id=?',
+              )
+              .get(auth.organizationId, accountId, recoveryResult.jobId) as
+              | { vehicleId: number }
+              | undefined
+            deferredAudienceRecoveryVehicleId = recoveryVehicle?.vehicleId ?? null
+          }
+          if (deferredAudienceRecoveryVehicleId === null)
+            return issueDraftValidationCommand(recoveryResult)
         }
       }
 
@@ -2488,7 +2511,13 @@ export function pollExecutionCommand(
     let selected: (typeof candidates)[number] | null = null
     let lastSkipReason = ''
     let blockedAudienceJob: number | null = null
+    let blockedAudienceReason = ''
     for (const candidate of candidates) {
+      if (
+        deferredAudienceRecoveryVehicleId !== null &&
+        (candidate.vehicleId === deferredAudienceRecoveryVehicleId || candidate.recoveryState)
+      )
+        continue
       if (
         vehicleRecoveryConflict(db, auth.organizationId, candidate.vehicleId, candidate.id, false)
       ) {
@@ -2548,13 +2577,19 @@ export function pollExecutionCommand(
         jobHasUnresolvedAudienceValidation(db, auth.organizationId, accountId, candidate.id)
       ) {
         blockedAudienceJob = candidate.id
-        lastSkipReason =
+        blockedAudienceReason =
           audience.ambiguityReason ||
           'Destinos obrigatórios indisponíveis ou ainda sem validação para o trabalho #' +
             candidate.id +
             '.'
+        lastSkipReason = blockedAudienceReason
         continue
       }
+      if (
+        deferredAudienceRecoveryVehicleId !== null &&
+        audience.source !== 'marketplace_only'
+      )
+        continue
       if (candidate.recoveryState === 'validation_failed') {
         lastSkipReason = `Trabalho #${candidate.id} ainda precisa passar na validação em rascunho.`
         continue
@@ -2564,10 +2599,12 @@ export function pollExecutionCommand(
     }
 
     if (!selected) {
+      if (deferredAudienceRecoveryVehicleId !== null && recoveryResult?.eligible)
+        return issueDraftValidationCommand(recoveryResult)
       if (candidates.length > 0 && lastSkipReason) {
         return finishNoCommand(
           blockedAudienceJob ? 'blocked_audience' : 'no_eligible_job',
-          lastSkipReason,
+          blockedAudienceJob ? blockedAudienceReason : lastSkipReason,
           account.mode,
           blockedAudienceJob
             ? { blockingJobId: blockedAudienceJob, failureDomain: 'audience_availability' }
@@ -2620,11 +2657,11 @@ export function pollExecutionCommand(
             `INSERT INTO central_execution_commands
               (command_uid,organization_id,social_account_id,publication_job_id,
                authorized_instance_id,authorized_session_id,authorized_user_id,
-               policy_revision,autonomy_mode,auto_publish,selector_config_version,
+               policy_revision,autonomy_mode,auto_publish,command_purpose,selector_config_version,
                execution_engine_version,evidence_contract_version,build_commit,build_fingerprint,
                trigger_source,reservation_token,delivery_state,ack_state,delivery_attempts,
                expires_at,delivered_at,decision_reason)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
+             VALUES (?,?,?,?,?,?,?,?,?,?,'publish',?,?,?,?,?,'orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
           )
           .run(
             commandUid,
@@ -2651,10 +2688,10 @@ export function pollExecutionCommand(
             `INSERT INTO central_execution_commands
               (command_uid,organization_id,social_account_id,publication_job_id,
                authorized_instance_id,authorized_session_id,authorized_user_id,
-               policy_revision,autonomy_mode,auto_publish,trigger_source,
+               policy_revision,autonomy_mode,auto_publish,command_purpose,trigger_source,
                reservation_token,delivery_state,ack_state,delivery_attempts,
                expires_at,delivered_at,decision_reason)
-             VALUES (?,?,?,?,?,?,?,?,?,?,'orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
+             VALUES (?,?,?,?,?,?,?,?,?,?,'publish','orchestrator',?,'delivered','pending',1,?,CURRENT_TIMESTAMP,?)`,
           )
           .run(
             commandUid,
@@ -2685,13 +2722,19 @@ export function pollExecutionCommand(
       reason: `Orquestrador selecionou o trabalho #${selected.id} (prioridade ${selected.queuePriority}, modo ${activeMode}).`,
       policyRevision: policy.revision,
       autonomyMode: activeMode,
-      details: { autoPublish, queuePriority: selected.queuePriority, expiresAt },
+      details: {
+        commandPurpose: 'publish',
+        autoPublish,
+        queuePriority: selected.queuePriority,
+        expiresAt,
+      },
     })
     recordJobEventInline(db, auth.organizationId, selected.id, 'central_command_issued', null, {
       commandUid,
       accountId,
       policyRevision: policy.revision,
       mode: activeMode,
+      commandPurpose: 'publish',
       autoPublish,
       triggerSource: 'orchestrator',
       expiresAt,

@@ -8,6 +8,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { chromium } from '@playwright/test'
 import { jpegBase64 } from './helpers/images.mjs'
 import { startTestServer, createApiClient } from './helpers/server.mjs'
+import { audienceTargetKey } from '../server/services/audience-plan.ts'
 
 const fixture = readFileSync('tests/fixtures/marketplace-step1-vehicle-pt-BR.html', 'utf8')
 const itemId = '888999777'
@@ -46,7 +47,7 @@ byId('btn-advance').onclick = () => {
 </script></body>`,
 )
 
-async function run(withGroup, recover = false) {
+async function run(withGroup, recover = false, pendingAudienceRecovery = false) {
   const server = await startTestServer({ PUBLIC_ORIGIN: 'http://127.0.0.1:3333' })
   const db = new DatabaseSync(join(server.dataDir, 'autoflow.db'), { readOnly: true })
   const all = (sql) => db.prepare(sql).all()
@@ -106,9 +107,11 @@ async function run(withGroup, recover = false) {
       executionIntervalMinutes: 0,
       descriptionTemplate: '',
       autoAdvance: true,
-      fillGroups: withGroup || recover,
+      fillGroups: withGroup || recover || pendingAudienceRecovery,
       groups:
-        withGroup || recover ? [{ name: group, url: groupUrl, active: true, priority: 1 }] : [],
+        withGroup || recover || pendingAudienceRecovery
+          ? [{ name: group, url: groupUrl, active: true, priority: 1 }]
+          : [],
       autoPublish: false,
       autoRetry: true,
       maxRetries: 3,
@@ -142,36 +145,63 @@ async function run(withGroup, recover = false) {
       ),
     )
     await api('/settings', post({ ...settings, autoPublish: true }, 'PATCH'))
-    const vehicle = await api(
-      '/vehicles',
-      post({
-        year: 2024,
-        make: 'Toyota',
-        model: 'Corolla',
-        trim: 'XEi',
-        price: 125000,
-        km: 15000,
-        vehicleType: 'Carro/picape',
-        location: 'Criciúma, SC',
-        transmission: 'Automático',
-        fuelType: 'Flex',
-        bodyType: 'Sedã',
-        condition: 'Excelente',
-        exteriorColor: 'Prateado',
-        interiorColor: 'Preto',
-        description: 'Toyota Corolla XEi automático com revisões em dia e manual.',
-        status: 'Pronto',
-      }),
-    )
-    await api(
-      `/vehicles/${vehicle.id}/images`,
-      post({ name: 'foto.jpg', mimeType: 'image/jpeg', dataBase64: jpegBase64('vehicle') }),
-    )
-    const photos = await api(`/vehicles/${vehicle.id}/photos/curation`)
-    await api(
-      `/vehicles/${vehicle.id}/photos/selection`,
-      post({ photoIds: photos.recommendation, fingerprint: photos.fingerprint }),
-    )
+    const createVehicle = async (model, photoLabel) => {
+      const vehicle = await api(
+        '/vehicles',
+        post({
+          year: 2024,
+          make: 'Toyota',
+          model,
+          trim: 'XEi',
+          price: 125000,
+          km: 15000,
+          vehicleType: 'Carro/picape',
+          location: 'Criciúma, SC',
+          transmission: 'Automático',
+          fuelType: 'Flex',
+          bodyType: 'Sedã',
+          condition: 'Excelente',
+          exteriorColor: 'Prateado',
+          interiorColor: 'Preto',
+          description: `Toyota ${model} XEi automático com revisões em dia e manual.`,
+          status: 'Pronto',
+        }),
+      )
+      await api(
+        `/vehicles/${vehicle.id}/images`,
+        post({ name: 'foto.jpg', mimeType: 'image/jpeg', dataBase64: jpegBase64(photoLabel) }),
+      )
+      const photos = await api(`/vehicles/${vehicle.id}/photos/curation`)
+      await api(
+        `/vehicles/${vehicle.id}/photos/selection`,
+        post({ photoIds: photos.recommendation, fingerprint: photos.fingerprint }),
+      )
+      return vehicle
+    }
+    let historicalJob
+    if (pendingAudienceRecovery) {
+      const historicalVehicle = await createVehicle('Yaris', 'historical-audience-fixture')
+      historicalJob = await api(
+        '/publications',
+        post({ vehicleId: historicalVehicle.id, accountId }),
+      )
+      // Simulate only a previously failed audience validation, not a publish
+      // command or authorization. Both jobs were created through the API.
+      const history = new DatabaseSync(join(server.dataDir, 'autoflow.db'))
+      try {
+        history
+          .prepare("UPDATE publication_jobs SET recovery_state='validation_failed' WHERE id=?")
+          .run(historicalJob.id)
+        history
+          .prepare(
+            "INSERT INTO selector_recovery_validations(organization_id,social_account_id,publication_job_id,command_uid,previous_selector_version,loaded_selector_version,status,budget_key,failure_domain,completed_at) SELECT organization_id,social_account_id,id,'historical_audience_failure','2026.12.6','2026.12.7','failed',?,'audience_availability',datetime('now','-2 hours') FROM publication_jobs WHERE id=?",
+          )
+          .run('audience:' + audienceTargetKey([group + ' | ' + groupUrl]), historicalJob.id)
+      } finally {
+        history.close()
+      }
+    }
+    const vehicle = await createVehicle('Corolla', 'vehicle')
     if (recover) {
       // Only the historical selector pause is synthetic. Both commands come from the real poll.
       const history = new DatabaseSync(join(server.dataDir, 'autoflow.db'))
@@ -222,7 +252,7 @@ async function run(withGroup, recover = false) {
     await worker.evaluate(() => globalThis.recoverConsumer())
 
     for (let i = 0; i < 180; i++) {
-      const state = all('select status from publication_jobs')[0].status
+      const state = db.prepare('select status from publication_jobs where id=?').get(job.id).status
       if (!['pending', 'filling'].includes(state)) break
       if (i === 10 && !all('select id from central_execution_commands').length) break
       if (i === 5 && !all('select id from central_execution_commands').length)
@@ -248,7 +278,30 @@ async function run(withGroup, recover = false) {
     assert.equal(cmd.ack_state, 'acknowledged')
     assert.ok(cmd.execution_document_id)
     assert.deepEqual(clicks, [{ checked: withGroup, intent: true }])
-    const result = all('select status,result_url,fill_report,lease_token from publication_jobs')[0]
+    const result = db
+      .prepare('select status,result_url,fill_report,lease_token from publication_jobs where id=?')
+      .get(job.id)
+    const dispatched = db
+      .prepare(
+        "select details from central_orchestrator_decisions where publication_job_id=? and decision='dispatched'",
+      )
+      .all(job.id)
+    assert.equal(dispatched.length, 1)
+    assert.equal(JSON.parse(dispatched[0].details).commandPurpose, 'publish')
+    assert.equal(JSON.parse(dispatched[0].details).autoPublish, true)
+    if (historicalJob) {
+      const historical = db
+        .prepare('select status,recovery_state from publication_jobs where id=?')
+        .get(historicalJob.id)
+      assert.equal(historical.status, 'pending')
+      assert.equal(historical.recovery_state, 'validation_failed')
+      assert.equal(
+        db
+          .prepare('select count(*) n from central_execution_commands where publication_job_id=?')
+          .get(historicalJob.id).n,
+        0,
+      )
+    }
     assert.equal(result.status, 'completed')
     assert.equal(result.lease_token, null)
     assert.equal(cmd.delivery_state, 'completed')
@@ -313,6 +366,7 @@ async function run(withGroup, recover = false) {
     console.log({
       withGroup,
       recover,
+      pendingAudienceRecovery,
       build: cmd.build_fingerprint,
       commands: commands.map((c) => [c.command_purpose, c.auto_publish]),
       fields: report.filledCount,
@@ -346,3 +400,4 @@ async function run(withGroup, recover = false) {
 await run(false)
 await run(true)
 await run(false, true)
+await run(false, false, true)
