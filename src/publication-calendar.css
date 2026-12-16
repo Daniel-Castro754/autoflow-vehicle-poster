@@ -1,0 +1,133 @@
+.channel-calendar {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.channel-toolbar,
+.channel-agenda li,
+.channel-photos,
+.channel-calendar .channel-consent {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.channel-calendar-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  text-align: center;
+}
+.channel-calendar-grid strong,
+.channel-calendar p,
+.channel-calendar small {
+  color: var(--af-muted);
+  margin: 0;
+}
+.channel-calendar-grid button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--af-border);
+  background: var(--af-surface-muted);
+  color: var(--af-text);
+}
+.channel-calendar-grid button:hover,
+.channel-calendar-grid button[aria-pressed='true'] {
+  border-color: var(--af-accent-border);
+  background: var(--af-accent-muted);
+  color: var(--af-accent-text);
+}
+.channel-calendar-grid button[aria-pressed='true'] {
+  outline: 2px solid var(--af-focus);
+  outline-offset: -2px;
+}
+.channel-calendar-grid button span {
+  border-radius: 8px;
+  padding: 2px 6px;
+  background: var(--af-primary);
+  color: var(--af-primary-text);
+}
+.channel-stats,
+.channel-calendar fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.channel-stats div,
+.channel-calendar label,
+.channel-calendar form,
+.channel-agenda li div {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.channel-calendar form {
+  gap: 14px;
+}
+.channel-calendar input:not([type='checkbox']),
+.channel-calendar select {
+  min-width: 0;
+  width: 100%;
+  color: var(--af-text);
+  background: var(--af-input-bg);
+  border: 1px solid var(--af-input-border);
+  padding: 8px;
+  border-radius: 8px;
+}
+.channel-calendar input[type='checkbox'] {
+  width: auto;
+}
+.channel-calendar form button {
+  justify-self: start;
+}
+.channel-photos img {
+  width: 76px;
+  height: 64px;
+  object-fit: contain;
+  background: var(--af-surface-muted);
+  border-radius: 6px;
+}
+.channel-agenda {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  max-height: 340px;
+  overflow: auto;
+}
+.channel-agenda li {
+  padding: 10px 0;
+  border-top: 1px solid var(--af-border);
+}
+.channel-agenda li div {
+  flex: 1 1 180px;
+}
+.channel-calendar [role='alert'] {
+  color: var(--af-danger-fg);
+  background: var(--af-danger-bg);
+  border: 1px solid var(--af-danger-border);
+  padding: 10px;
+}
+@media (max-width: 650px) {
+  .channel-calendar-grid button {
+    flex-direction: column;
+    padding: 4px 1px;
+    gap: 4px;
+  }
+  .channel-calendar-grid button span {
+    padding: 1px 3px;
+  }
+  .channel-calendar-grid {
+    gap: 2px;
+  }
+}
