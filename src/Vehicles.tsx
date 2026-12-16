@@ -25,6 +25,8 @@ import {
 import { isAbortError, type ToastTone } from './api-client'
 import { FieldLabel, HelpTip } from './HelpTip'
 import { DrawerFocusGuard } from './DrawerFocusGuard'
+import { PublicationAudienceField } from './PublicationAudienceField'
+import { publicationAudienceFields } from './publication-audience'
 import { KpiCard, KpiGrid } from './ui'
 import { ListingVariantsPanel } from './ListingVariantsPanel'
 import { PhotoCurationPanel } from './PhotoCurationPanel'
@@ -1463,7 +1465,11 @@ function QueueDrawer({
     try {
       await api('/publications', {
         method: 'POST',
-        body: JSON.stringify({ vehicleId: vehicle.id, accountId }),
+        body: JSON.stringify({
+          vehicleId: vehicle.id,
+          accountId,
+          ...publicationAudienceFields(new FormData(event.currentTarget)),
+        }),
       })
       await onQueued()
     } catch (caught) {
@@ -1490,8 +1496,8 @@ function QueueDrawer({
         <h2>Escolher perfil do Brave</h2>
         <p>
           {vehicle.year} {vehicle.make} {vehicle.model} será exibido somente na fila do perfil
-          selecionado. Você pode adicionar outra tarefa para o mesmo veículo. Cada tarefa tem seu
-          próprio histórico; confirme que a nova publicação é permitida na plataforma.
+          selecionado. Cada tarefa tem seu próprio histórico. Confirme que a publicação é permitida
+          na plataforma e que não existe anúncio equivalente ativo.
         </p>
         {error && (
           <div className="auth-error">
@@ -1521,6 +1527,7 @@ function QueueDrawer({
                 ))}
               </select>
             </label>
+            <PublicationAudienceField />
             {!accounts.some((account) => !account.automationPaused) && (
               <div className="auth-error">
                 <CircleAlert />
@@ -1531,7 +1538,10 @@ function QueueDrawer({
               <Send />
               <div>
                 <strong>Depois de adicionar</strong>
-                <span>Abra a extensão nesse perfil do Brave e clique em “Abrir e preencher”.</span>
+                <span>
+                  No modo autônomo, o servidor despacha o trabalho quando estiver elegível. Nos
+                  demais modos, siga a ação indicada na extensão.
+                </span>
               </div>
             </div>
             <button className="primary" disabled={saving || !accountId}>

@@ -52,6 +52,8 @@ import { OperationalMonitor } from './OperationalMonitor'
 import { InterventionCenter } from './InterventionCenter'
 import { SchedulingInsights } from './SchedulingInsights'
 import { DrawerFocusGuard } from './DrawerFocusGuard'
+import { PublicationAudienceField } from './PublicationAudienceField'
+import { publicationAudienceFields } from './publication-audience'
 import { formatRate } from './management-metrics'
 import { OverviewPriorities } from './OverviewPriorities'
 import { ListingExpiryPanel } from './ListingExpiryPanel'
@@ -927,6 +929,7 @@ export function PublicationsView({
           vehicleId: Number(selectedVehicleId),
           accountId: f.get('accountId') ? Number(f.get('accountId')) : null,
           scheduledAt: schedule ? new Date(schedule).toISOString() : null,
+          ...publicationAudienceFields(f),
         }),
       })
       setOpen(false)
@@ -2203,6 +2206,7 @@ export function PublicationsView({
                   ))}
                 </select>
               </label>
+              <PublicationAudienceField />
               <label>
                 <FieldLabel help="Opcional. Enquanto o horário não chegar, o trabalho permanece visível no painel, mas não aparece na extensão.">
                   Agendar para
