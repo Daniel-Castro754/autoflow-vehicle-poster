@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { WORKFLOW_VERSION, executionVersion, stageLimitSeconds } from './publication-workflow.ts'
 import { logger } from '../lib/logger.ts'
 import { serializeBoundedJsonString } from '../lib/bounded-json.ts'
 import { setRequestCorrelation } from '../lib/request-context.ts'
@@ -591,9 +592,12 @@ export function reconcileOrphanExecutionCommandsInTx(
     const hardDeadlineExceeded =
       startedMs !== null && elapsedSeconds >= job.timeoutMinutes * 60 + HARD_DEADLINE_GRACE_SECONDS
     const stageUpdatedMs = parseSqliteTimestamp(job.executionStageUpdatedAt)
-    const stageTimeoutSeconds = Math.min(
-      STAGE_TIMEOUT_MAX_SECONDS,
-      Math.max(60, job.timeoutMinutes * 60),
+    const stageTimeoutSeconds = stageLimitSeconds(
+      job.executionStage || '',
+      leaseExpired && job.executionStage
+        ? executionVersion(db, cmd.organizationId, cmd.jobId, cmd.commandUid)
+        : 0,
+      Math.min(STAGE_TIMEOUT_MAX_SECONDS, Math.max(60, job.timeoutMinutes * 60)),
     )
     const stageTimedOut =
       leaseExpired &&
@@ -2261,8 +2265,7 @@ export function pollExecutionCommand(
                 'SELECT vehicle_id vehicleId FROM publication_jobs WHERE organization_id=? AND social_account_id=? AND id=?',
               )
               .get(auth.organizationId, accountId, recoveryResult.jobId) as
-              | { vehicleId: number }
-              | undefined
+              { vehicleId: number } | undefined
             deferredAudienceRecoveryVehicleId = recoveryVehicle?.vehicleId ?? null
           }
           if (deferredAudienceRecoveryVehicleId === null)
@@ -4059,6 +4062,7 @@ export function startExecutionCommand(
         instanceId,
         commandUid,
         centralProtocol: CENTRAL_PROTOCOL_VERSION,
+        workflowVersion: WORKFLOW_VERSION,
         centralRevision: guardResult.revision,
         centralMode: guardResult.mode,
         triggerSource: guardResult.triggerSource,

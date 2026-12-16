@@ -98,6 +98,7 @@ async function run(withGroup, recover = false, pendingAudienceRecovery = false) 
         }),
       )
     ).id
+    assert.deepEqual((await api('/operations/workflows')).workflows, [])
     const instanceId = 'executor_integration_01'
     await api('/extension/presence', post({ accountId, instanceId, autoRun: false }))
     const settings = {
@@ -372,6 +373,19 @@ async function run(withGroup, recover = false, pendingAudienceRecovery = false) 
         step,
       )
     assert.equal(requests.filter(([path]) => path.endsWith('/publish-started')).length, 1)
+    assert.equal(plan.workflowVersion, 1)
+    const checkpoints = all(
+      "SELECT details FROM publication_job_events WHERE event_type='workflow_checkpoint'",
+    )
+      .map((row) => JSON.parse(row.details))
+      .filter((row) => row.commandUid === plan.commandUid)
+    assert.ok(checkpoints.length > 0)
+    assert.ok(
+      checkpoints.every(
+        (row) =>
+          row.stage !== row.previousStage && row.workflowVersion === 1 && row.limitSeconds > 0,
+      ),
+    )
     assert.equal(plan.commandUid, report.photoEvidence.executionBinding.commandUid)
     assert.equal(cmd.execution_document_id, report.photoEvidence.executionBinding.documentId)
     console.log({

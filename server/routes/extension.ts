@@ -1,5 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
+import {
+  WORKFLOW_VERSION,
+  executionVersion,
+  stageLimitSeconds,
+} from '../services/publication-workflow.ts'
 import { randomBytes } from 'node:crypto'
 import { logger } from '../lib/logger.ts'
 import { setRequestCorrelation } from '../lib/request-context.ts'
@@ -1587,6 +1592,14 @@ export async function handleExtensionRoute(
       commandUid: stepGuard.managed ? stepGuard.commandUid : undefined,
       stage: stage || job.executionStage || undefined,
     })
+    const workflowVersion = stepGuard.managed
+      ? executionVersion(db, auth.organizationId, jobId, stepGuard.commandUid)
+      : 0
+    if (workflowVersion !== 0 && workflowVersion !== WORKFLOW_VERSION)
+      return send(res, 409, {
+        code: 'unsupported_workflow_version',
+        error: 'Versão de execução incompatível.',
+      })
     const effectiveStage = stage || job.executionStage || ''
     const stageChanged = Boolean(stage && stage !== (job.executionStage || ''))
     if (
@@ -1596,9 +1609,10 @@ export async function handleExtensionRoute(
       job.executionStageUpdatedAt
     ) {
       const stageUpdatedMs = parseSqliteTimestamp(job.executionStageUpdatedAt)
-      const stageTimeoutSeconds = Math.min(
-        STAGE_TIMEOUT_MAX_SECONDS,
-        Math.max(60, timeoutMinutes * 60),
+      const stageTimeoutSeconds = stageLimitSeconds(
+        effectiveStage,
+        workflowVersion,
+        Math.min(STAGE_TIMEOUT_MAX_SECONDS, Math.max(60, timeoutMinutes * 60)),
       )
       if (stageUpdatedMs !== null && nowMs - stageUpdatedMs >= stageTimeoutSeconds * 1000) {
         // Expire the active lease immediately upon rejecting a stage-timed-out heartbeat so the
@@ -1660,6 +1674,19 @@ export async function handleExtensionRoute(
              updated_at=CURRENT_TIMESTAMP
          WHERE organization_id=? AND command_uid=? AND delivery_state='started'`,
       ).run(stage, stage, stageChanged ? 1 : 0, auth.organizationId, stepGuard.commandUid)
+      if (stageChanged && workflowVersion === WORKFLOW_VERSION) {
+        recordJobEvent(auth.organizationId, jobId, 'workflow_checkpoint', null, {
+          commandUid: stepGuard.commandUid,
+          workflowVersion,
+          stage,
+          previousStage: job.executionStage,
+          limitSeconds: stageLimitSeconds(
+            stage,
+            workflowVersion,
+            Math.min(STAGE_TIMEOUT_MAX_SECONDS, Math.max(60, timeoutMinutes * 60)),
+          ),
+        })
+      }
     }
     extendCampaignReservationsInTx(
       db,
