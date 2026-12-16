@@ -41,7 +41,7 @@ O caminho global `fillGroups=false` continua disponível quando não há campanh
 { "vehicleId": 123, "accountId": 456, "audienceMode": "marketplace_only" }
 ```
 
-O servidor verifica acesso ao veículo e ao perfil e registra a opção no evento de criação. Não há mudança de tela. A omissão usa o plano normal. Valores desconhecidos são recusados. Uma campanha não pode antecipar esse trabalho e adicionar grupos. A opção não edita trabalhos antigos ou grupos históricos e não resolve conflitos. O servidor exige a fotografia do plano capturada no início do comando. Qualquer alteração ou reserva incompatível interrompe a autorização. O formulário em execução também rejeita grupos adicionais selecionados.
+O servidor verifica acesso ao veículo e ao perfil e registra a opção no evento de criação. Nos formulários individuais de nova publicação em Publicações e Veículos, escolha explicitamente “Somente Marketplace (sem grupos)”. O padrão continua sendo o plano normal; a criação em lote não muda. A omissão usa o plano normal. Valores desconhecidos são recusados. Uma campanha não pode antecipar esse trabalho e adicionar grupos. A opção não edita trabalhos antigos ou grupos históricos e não resolve conflitos. O servidor exige a fotografia do plano capturada no início do comando. Qualquer alteração ou reserva incompatível interrompe a autorização. O formulário em execução também rejeita grupos adicionais selecionados.
 
 ## Mapa de execução e de evidências
 

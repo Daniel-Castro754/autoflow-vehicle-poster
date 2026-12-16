@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { calculateTeamSummary, formatRate } from '../src/management-metrics.ts'
+import { publicationAudienceFields } from '../src/publication-audience.ts'
 
 assert.equal(formatRate(0, 0), 'Sem dados', 'Missing sample does not mean 0% success')
 assert.equal(formatRate(0, 12), '0%', 'Real failures must be distinguished from missing data')
@@ -34,6 +35,22 @@ assert.deepEqual(
 
 const read = (file) => readFileSync(new URL('../' + file, import.meta.url), 'utf8')
 const view = read('src/Views.tsx')
+const audienceForm = new FormData()
+assert.deepEqual(publicationAudienceFields(audienceForm), {})
+audienceForm.set('audienceMode', 'default')
+assert.deepEqual(publicationAudienceFields(audienceForm), {})
+audienceForm.set('audienceMode', 'marketplace_only')
+assert.deepEqual(publicationAudienceFields(audienceForm), { audienceMode: 'marketplace_only' })
+audienceForm.set('audienceMode', 'unexpected')
+assert.throws(() => publicationAudienceFields(audienceForm), /Modo de audiência desconhecido/)
+for (const path of ['src/Views.tsx', 'src/Vehicles.tsx']) {
+  const source = read(path)
+  assert(source.includes('<PublicationAudienceField />'))
+  assert(source.includes('...publicationAudienceFields('))
+}
+const audienceField = read('src/PublicationAudienceField.tsx')
+assert(audienceField.includes('name="audienceMode" defaultValue="default"'))
+assert(audienceField.includes('value="marketplace_only"'))
 const app = read('src/App.tsx')
 const css = read('src/management-workspaces.css')
 const capacityEditor = read('src/ProfileCapacityEditor.tsx')
