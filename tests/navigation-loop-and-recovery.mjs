@@ -87,6 +87,7 @@ function managedPollPayload({
 
 function createExtensionHarness({
   initialStorage = {},
+  clock = Date,
   initialTabs = [],
   buildFingerprint = 'fp-worker-20261206',
   readyAttempts = 8,
@@ -305,6 +306,7 @@ function createExtensionHarness({
   }
 
   const sandbox = {
+    Date: clock,
     chrome,
     fetch,
     console: { ...console, info: () => {}, warn: () => {} },
@@ -356,7 +358,14 @@ function createExtensionHarness({
 // permanent loading hits page_load_timeout cleanly with no loop.
 {
   let getCount = 0
+  // Deterministic simulated poll time. Windows timers may be coarser than a 4 ms tick.
+  const origin = Date.now()
   const slowLoad = createExtensionHarness({
+    clock: class extends Date {
+      static now() {
+        return origin + getCount * 4
+      }
+    },
     readyAttempts: 10,
     readyPollMs: 4,
     onTabGet: (_tabId, tab) => {
@@ -373,6 +382,7 @@ function createExtensionHarness({
     1,
     'Slow page load should proceed to /start once status becomes complete',
   )
+  assert.ok(getCount >= 5)
   assert.equal(slowLoad.stored.pendingJob?.jobId, 10)
 
   const stuckLoading = createExtensionHarness({

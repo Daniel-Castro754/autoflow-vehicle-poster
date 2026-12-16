@@ -5,6 +5,7 @@ import { organizationScheduleHistory } from '../services/schedule-history.ts'
 import { profileSupervisionReport } from '../services/profile-supervision.ts'
 import { systemReadiness } from '../services/system-readiness.ts'
 import { monitorFilters, operationalMonitor } from '../services/operational-monitor.ts'
+import { workflowSnapshot } from '../services/publication-workflow.ts'
 import { consolidatedOperationalDiagnostics } from '../services/operational-diagnostics.ts'
 
 export function handleOperationsRoute(
@@ -16,6 +17,12 @@ export function handleOperationsRoute(
   send: (res: ServerResponse, status: number, data: unknown) => void,
   isAdmin = false,
 ): boolean {
+  if (req.method === 'GET' && url.pathname === '/api/operations/workflows') {
+    res.setHeader('Cache-Control', 'no-store')
+    if (!isAdmin) send(res, 403, { error: 'Acesso restrito à administração.' })
+    else send(res, 200, { workflows: workflowSnapshot(db, auth.organizationId) })
+    return true
+  }
   if (req.method === 'GET' && url.pathname === '/api/operations/diagnostics') {
     res.setHeader('Cache-Control', 'no-store')
     if (!isAdmin) {

@@ -11,8 +11,8 @@ export function PublicationAudienceField() {
         <option value="marketplace_only">Somente Marketplace (sem grupos)</option>
       </select>
       <small>
-        A opção exclusiva exige gerenciamento central. A autorização, as permissões e a prevenção
-        de duplicidade continuam obrigatórias.
+        A opção exclusiva exige gerenciamento central. A autorização, as permissões e a prevenção de
+        duplicidade continuam obrigatórias.
       </small>
     </label>
   )

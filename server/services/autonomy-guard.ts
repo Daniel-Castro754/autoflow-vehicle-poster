@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { WORKFLOW_VERSION, executionVersion } from './publication-workflow.ts'
 import { readLiveExecutorPresence } from './autonomy-sync.ts'
 import { openResultConflict } from './result-conflicts.ts'
 import { activeListingEvidence } from './publication-ledger.ts'
@@ -515,6 +516,8 @@ export function centralPublishGuard(
     | undefined
 
   if (!command) return deny('command_required')
+  const version = executionVersion(db, org, jobId, command.commandUid)
+  if (version !== 0 && version !== WORKFLOW_VERSION) return deny('unsupported_workflow_version')
   // Hard invariant: controlled draft validation commands can NEVER publish.
   if (command.commandPurpose === 'draft_validation') return deny('draft_validation_no_publish')
   // Every Protocol 3 critical identity field is mandatory — missing values must reject.

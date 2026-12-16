@@ -961,6 +961,7 @@ console.log(
 function createBackgroundHarness({
   initialStorage = {},
   removeTabFails = false,
+  observedTabUrl = 'https://www.facebook.com/marketplace/create/vehicle',
   fetchHandler = null,
   tabMessageHandler = null,
 } = {}) {
@@ -1021,7 +1022,7 @@ function createBackgroundHarness({
       get: (tabId, cb) => {
         cb?.({
           id: tabId,
-          url: 'https://www.facebook.com/marketplace/create/vehicle',
+          url: observedTabUrl,
           status: 'complete',
           discarded: false,
         })
@@ -1097,7 +1098,7 @@ function createBackgroundHarness({
   ctx.globalThis = ctx
   const instrumentedBg =
     backgroundSource +
-    '\nglobalThis.__BG_EXPORTS__ = { safeRemoveTab, acknowledgeResult, validatePendingTab, queueFillResult, deliverResult };'
+    '\nglobalThis.__BG_EXPORTS__ = { safeRemoveTab, acknowledgeResult, validatePendingTab, queueFillResult, deliverResult, consultPendingPublications };'
   vm.runInContext(instrumentedBg, ctx)
 
   const sendMessage = (msg, sender = {}) =>
@@ -1383,6 +1384,47 @@ function createBackgroundHarness({
 
   // Final Contract Scenarios 4 & 5 (Background): Uncertain intermediate navigation followed by
   // POSITIVE verified DOM confirmation (under_review) after SW restart -> upgrades cleanly!
+  const missedNavigation = structuredClone(restarted.stored)
+  missedNavigation.activeAccountId = 1
+  const pending = missedNavigation.pendingPublishes['20']
+  pending.expectedListing = { model: 'Corolla', make: 'Toyota', year: 2024 }
+  pending.clickDispatchedAt = Date.now() - 60000
+  const check = () =>
+    createBackgroundHarness({
+      initialStorage: missedNavigation,
+      observedTabUrl: 'https://www.facebook.com/marketplace/item/9988771122/',
+      tabMessageHandler: (_, msg) => {
+        assert.equal(msg.type, 'AUTOFLOW_VERIFY_PUBLICATION_TARGET')
+        return {
+          ok: true,
+          confirmed: true,
+          identityVerified: true,
+          confirmationStatus: 'confirmed_correlated_selling_list',
+          listingState: 'active',
+          externalListingId: '9988771122',
+          resultUrl: 'https://www.facebook.com/marketplace/item/9988771122/',
+        }
+      },
+    })
+  for (const override of [
+    { phase: 'intent_persisted' },
+    { accountId: 2 },
+    { commandPurpose: 'draft_validation' },
+    { consultations: 5 },
+    { instanceId: 'different' },
+    { knownPreexistingItemIds: ['9988771122'] },
+  ]) {
+    const blocked = check()
+    Object.assign(blocked.stored.pendingPublishes['20'], override)
+    await blocked.exports.consultPendingPublications()
+    assert.equal(blocked.fetchCalls.length, 0)
+  }
+  const recovered = check()
+  await recovered.exports.consultPendingPublications()
+  await recovered.exports.consultPendingPublications()
+  assert.equal(recovered.fetchCalls.length, 1)
+  assert.ok(recovered.fetchCalls[0].url.endsWith('/fill-result'))
+  assert.equal(JSON.parse(recovered.fetchCalls[0].init.body).externalListingId, '9988771122')
   const verifiedSw = createBackgroundHarness({
     initialStorage: restarted.stored,
     tabMessageHandler: (_tabId, msg) => {

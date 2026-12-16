@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { inspectPublicationWorkflows } from './publication-workflow.ts'
 import { sendCriticalAlert } from './alerting.ts'
 import { getAlertCredentials } from './credential-vault.ts'
 import { publicationMayExist, ambiguousPublicationReport } from './publication-evidence.ts'
@@ -114,6 +115,24 @@ export async function runHealthCheck(
   let recoveredCount = 0
 
   if (options.autoRecover) {
+    const activeOrganizations =
+      hasStageColumns(db) && hasRecoveryStateColumn(db)
+        ? db
+            .prepare(
+              "SELECT DISTINCT organization_id id FROM publication_jobs WHERE status IN ('pending','filling','awaiting_confirmation','completed')",
+            )
+            .all()
+        : []
+    for (const { id } of activeOrganizations) {
+      try {
+        inspectPublicationWorkflows(db, Number(id))
+      } catch (error) {
+        logger.warn('HealthMonitor', 'Falha isolada na inspeção de publicações', {
+          organizationId: id,
+          error,
+        })
+      }
+    }
     try {
       const expired = expireStaleExecutionCommands(db)
       recoveredCount += expired.expiredCount + expired.reconciledOrphansCount

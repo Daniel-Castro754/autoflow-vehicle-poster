@@ -2790,6 +2790,7 @@ async function recoverConsumer() {
     try {
       await validatePendingTab()
       await flushPendingResults()
+      await consultPendingPublications()
       await synchronizeConflictResolutions()
       await synchronizeAutonomousConsumption()
       const previousReport = await reportExtensionPresence()
@@ -2965,7 +2966,87 @@ function verifyTabPublicationTarget(tabId, pending) {
   })
 }
 
-async function handlePendingTabNavigation(tabId, observedUrl, status, pending, token) {
+// An alarm can miss the navigation event after a service worker restart.
+// This activity only inspects the original tab. No preparation, dispatch or second click.
+async function consultPendingPublications() {
+  const data = await chrome.storage.local.get([
+    'pendingPublishes',
+    'pendingPublish',
+    'activeAccountId',
+    'instanceId',
+    'token',
+    'pendingResults',
+    'confirmedPublishes',
+  ])
+  if (!data.token || !data.activeAccountId || !data.instanceId) return
+  for (const pending of Object.values(pendingPublishes(data))) {
+    if (
+      !pending ||
+      pending.phase !== 'click_dispatched' ||
+      pending.commandPurpose !== 'publish' ||
+      pending.instanceId !== data.instanceId ||
+      Number(data.activeAccountId) !== pending.accountId ||
+      !pending.commandUid ||
+      !pending.leaseToken ||
+      !pending.expectedListing ||
+      !Number.isInteger(pending.tabId)
+    )
+      continue
+    const key = pending.jobId + ':' + pending.leaseToken
+    const age = Date.now() - Number(pending.clickDispatchedAt)
+    const count = Number(pending.consultations) || 0
+    const next = Number(pending.nextConsultationAt) || 0
+    if (
+      !Number.isFinite(age) ||
+      age < 30000 ||
+      age > 30 * 60000 ||
+      count >= 5 ||
+      next > Date.now() ||
+      data.confirmedPublishes?.[key] ||
+      data.pendingResults?.[key]?.payload?.published
+    )
+      continue
+    const tab = await new Promise((resolve) =>
+      chrome.tabs.get(pending.tabId, (item) => resolve(chrome.runtime.lastError ? null : item)),
+    )
+    if (
+      !tab ||
+      tab.discarded ||
+      tab.status !== 'complete' ||
+      !/^https:\/\/(?:www\.)?facebook\.com\/marketplace\/(?:item\/\d+|you\/(?:selling|dashboard))(?:[/?#]|$)/.test(
+        tab.url || '',
+      )
+    )
+      continue
+    const live = await chrome.storage.local.get([
+      'pendingPublishes',
+      'activeAccountId',
+      'instanceId',
+    ])
+    const current = live.pendingPublishes?.[pending.jobId]
+    if (
+      current?.leaseToken !== pending.leaseToken ||
+      current.commandUid !== pending.commandUid ||
+      current.phase !== 'click_dispatched' ||
+      live.activeAccountId !== data.activeAccountId ||
+      live.instanceId !== data.instanceId
+    )
+      continue
+    current.consultations = count + 1
+    current.nextConsultationAt = Date.now() + 60000 * 2 ** count
+    await chrome.storage.local.set({ pendingPublishes: live.pendingPublishes })
+    await handlePendingTabNavigation(pending.tabId, tab.url, 'complete', current, data.token, true)
+    return
+  }
+}
+async function handlePendingTabNavigation(
+  tabId,
+  observedUrl,
+  status,
+  pending,
+  token,
+  consultation = false,
+) {
   // Intenção persistida sem clique comprovadamente disparado NUNCA pode confirmar publicação.
   if (!pending || pending.phase !== 'click_dispatched') return
   const key = `${pending.jobId}:${pending.leaseToken}`
@@ -3007,6 +3088,7 @@ async function handlePendingTabNavigation(tabId, observedUrl, status, pending, t
   }
 
   if (itemId && preexistingIds.has(itemId)) {
+    if (consultation) return
     reconcileUncertainTabNavigation(pending, token, 'uncertain_preexisting_listing', {
       intermediateNavigation: true,
     })
@@ -3032,8 +3114,33 @@ async function handlePendingTabNavigation(tabId, observedUrl, status, pending, t
     VALID_CONFIRMED_LISTING_STATES.has(String(verification.listingState || '')),
   )
 
+  if (consultation) {
+    const state = await chrome.storage.local.get([
+      'token',
+      'activeAccountId',
+      'instanceId',
+      'pendingPublishes',
+      'pendingResults',
+      'confirmedPublishes',
+    ])
+    const live = state.pendingPublishes?.[pending.jobId]
+    if (
+      state.token !== token ||
+      !isPositiveCorrelated ||
+      !verifiedId ||
+      (itemId && itemId !== verifiedId) ||
+      live?.leaseToken !== pending.leaseToken ||
+      live.commandUid !== pending.commandUid ||
+      live.phase !== 'click_dispatched' ||
+      state.confirmedPublishes?.[key] ||
+      state.pendingResults?.[key]?.payload?.published ||
+      Number(state.activeAccountId) !== pending.accountId ||
+      state.instanceId !== pending.instanceId
+    )
+      return
+  }
   if (isPositiveCorrelated) {
-    reconcilePublishedTab(verification.resultUrl || observedUrl, pending, token, verification)
+    await reconcilePublishedTab(verification.resultUrl || observedUrl, pending, token, verification)
     return
   }
 
@@ -3127,7 +3234,7 @@ function reconcilePublishedTab(resultUrl, pending, token, verification) {
     ...(canonicalUrl ? { resultUrl: canonicalUrl } : {}),
     extensionVersion: chrome.runtime.getManifest().version,
   }
-  void queueFillResult(pending.jobId, token, payload).catch(() => {})
+  return queueFillResult(pending.jobId, token, payload).catch(() => {})
 }
 function reconcileUncertainTabNavigation(pending, token, confirmationStatus, meta = {}) {
   if (!pending || pending.phase !== 'click_dispatched') return

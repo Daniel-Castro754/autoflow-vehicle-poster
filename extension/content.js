@@ -3428,6 +3428,10 @@
   let executionCancelReason = ''
   let activeStageFlusher = null
   const CRITICAL_STAGE_FLUSH_SET = new Set([
+    'filling_fields',
+    'advance_dispatched',
+    'audience_loading',
+    'audience_mounted',
     'filling_location',
     'uploading_photos',
     'recovering_fields',
@@ -7338,6 +7342,37 @@
       )
     let groupsReady = !validationOnly && !automation.fillGroups
     let unexpectedGroupsSelected = false
+    // A navegação após o clique pode descarregar o documento antes do relatório final.
+    function snapshotPhotoEvidence(finalPhotoState) {
+      const cumulativePhotoSelected = Number(finalPhotoState?.cumulativeSelectedCount) || 0
+      const currentInputPhotos = Number(finalPhotoState?.currentInputFileCount) || 0
+      return {
+        expectedCount: expectedImageCount,
+        uploadMode: 'individual',
+        currentInputFileCount: currentInputPhotos,
+        cumulativeSelectedCount: cumulativePhotoSelected,
+        cumulativeAcceptedCount: Number(finalPhotoState?.cumulativeAcceptedCount) || 0,
+        completedImageCount: Number(finalPhotoState?.completedImageCount) || 0,
+        pendingImageCount: Number(finalPhotoState?.pendingImageCount) || 0,
+        executionBinding: finalPhotoState?.executionBinding || null,
+        // selectedCount reflects total files actually dispatched in this execution (not just the
+        // last 1-file DataTransfer snapshot remaining in input.files during individual uploads).
+        selectedCount: Math.max(cumulativePhotoSelected, currentInputPhotos),
+        acceptedCount:
+          finalPhotoState?.acceptedPhotoCount === null ||
+          finalPhotoState?.acceptedPhotoCount === undefined
+            ? null
+            : Number(finalPhotoState.acceptedPhotoCount),
+        verified: Boolean(finalPhotoState?.verified),
+        uploadCompleted: Boolean(
+          expectedImageCount > 0 &&
+          imageCount === expectedImageCount &&
+          finalPhotoState?.verified &&
+          finalPhotoState?.acceptedPhotoCount === expectedImageCount,
+        ),
+        inputFound: Boolean(finalPhotoState?.inputFound),
+      }
+    }
     if (automation.autoAdvance) {
       const recheckTransmission = async () => {
         const control = findTransmissionControl()
@@ -7609,6 +7644,7 @@
           groupsConfirmed: selectedGroups.length,
           groupsUnavailable: [...missingGroups],
           groupOutcomes,
+          photoEvidence: snapshotPhotoEvidence(lastVerifiedPhotoState),
           publishGate: publishGateEvaluation,
           flowIssues: [],
           publishAttempted: true,
@@ -8012,34 +8048,7 @@
           : 0
     fillQuality.formInvalidCount = Math.min(20, finalFormInvalidCount)
     fillQuality.nativeFormValid = finalFormInvalidCount === 0 && missing.length === 0
-    const cumulativePhotoSelected = Number(finalPhotoState?.cumulativeSelectedCount) || 0
-    const currentInputPhotos = Number(finalPhotoState?.currentInputFileCount) || 0
-    const normalizedPhotoEvidence = {
-      expectedCount: expectedImageCount,
-      uploadMode: 'individual',
-      currentInputFileCount: currentInputPhotos,
-      cumulativeSelectedCount: cumulativePhotoSelected,
-      cumulativeAcceptedCount: Number(finalPhotoState?.cumulativeAcceptedCount) || 0,
-      completedImageCount: Number(finalPhotoState?.completedImageCount) || 0,
-      pendingImageCount: Number(finalPhotoState?.pendingImageCount) || 0,
-      executionBinding: finalPhotoState?.executionBinding || null,
-      // selectedCount reflects total files actually dispatched in this execution (not just the
-      // last 1-file DataTransfer snapshot remaining in input.files during individual uploads).
-      selectedCount: Math.max(cumulativePhotoSelected, currentInputPhotos),
-      acceptedCount:
-        finalPhotoState?.acceptedPhotoCount === null ||
-        finalPhotoState?.acceptedPhotoCount === undefined
-          ? null
-          : Number(finalPhotoState.acceptedPhotoCount),
-      verified: Boolean(finalPhotoState?.verified),
-      uploadCompleted: Boolean(
-        expectedImageCount > 0 &&
-        imageCount === expectedImageCount &&
-        finalPhotoState?.verified &&
-        finalPhotoState?.acceptedPhotoCount === expectedImageCount,
-      ),
-      inputFound: Boolean(finalPhotoState?.inputFound),
-    }
+    const normalizedPhotoEvidence = snapshotPhotoEvidence(finalPhotoState)
     const liveAudienceStage =
       typeof inspectMarketplaceStage === 'function' ? inspectMarketplaceStage() : null
     const transitionPending =
