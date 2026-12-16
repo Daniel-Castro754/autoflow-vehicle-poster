@@ -12,7 +12,12 @@ import { inferIncidentTaxonomy } from './operational-incidents.ts'
 import { operationalHealth } from './operational-health.ts'
 import { classifyOperationalPublicationPhase } from './publication-evidence.ts'
 import { parseSqliteTimestamp } from './profile-capacity.ts'
-import { inspectValidationEvidenceIntegrity, readJobFailureBuild } from './selector-recovery.ts'
+import {
+  draftAbortFailureDomain,
+  inspectValidationEvidenceIntegrity,
+  readJobFailureBuild,
+  readValidationPlanningDomain,
+} from './selector-recovery.ts'
 
 // Consolidated, strictly read-only operational diagnostics.
 // Never mutates database state, leases, policies, pauses, or incidents.
@@ -221,6 +226,18 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
       publicationMayExist: reconciliation?.publicationMayExist ?? false,
       ...buildMeta,
       reason: decision.reason,
+      lastRecoveryDecision:
+        db
+          .prepare(
+            `SELECT decision,reason,created_at evaluatedAt,
+                json_extract(details,'$.recoveryBlockCode') recoveryBlockCode,
+                json_extract(details,'$.conflictingJobId') conflictingJobId
+         FROM central_orchestrator_decisions
+         WHERE organization_id=? AND publication_job_id=? AND json_valid(details)=1
+           AND (json_type(details,'$.recoveryState')='text' OR decision='selector_recovery_dispatched')
+         ORDER BY id DESC LIMIT 1`,
+          )
+          .get(organizationId, job.id) ?? null,
       updatedAt: job.updatedAt,
     }
     if (decision.blocking === 'blocks_profile_uncertain' || entry.publicationMayExist) {
@@ -399,6 +416,14 @@ export function consolidatedOperationalDiagnostics(db: DatabaseSync, organizatio
         delete rest.evidenceJson
         return {
           ...rest,
+          planningFailureDomain:
+            readValidationPlanningDomain(row.status, row.failureDomain, row.evidenceJson) ?? null,
+          failureDomain:
+            row.status === 'aborted'
+              ? draftAbortFailureDomain(String(row.failureReason || ''))
+              : row.status === 'failed'
+                ? row.failureDomain || null
+                : null,
           evidenceIntegrity: {
             evidenceValid: integrity.evidenceValid,
             evidenceBytes: integrity.evidenceBytes,

@@ -94,6 +94,7 @@ function createExtensionHarness({
   onPoll,
   onAck,
   onStart,
+  onTabCreate,
   onTabGet,
   onSendMessage,
   fireOnRemovedOnRemove = true,
@@ -178,6 +179,7 @@ function createExtensionHarness({
         return Promise.resolve(list)
       },
       create: async ({ url, active }) => {
+        onTabCreate?.()
         const tab = {
           id: ++nextTabId,
           url,
@@ -211,6 +213,7 @@ function createExtensionHarness({
         const cb = typeof arg3 === 'function' ? arg3 : arg4
         if (onSendMessage) {
           const outcome = onSendMessage(tabId, message, { tabs, stored })
+          if (outcome?.__noResponse) return
           if (outcome && outcome.__lastError) {
             chrome.runtime.lastError = { message: outcome.__lastError }
             cb?.(undefined)
@@ -530,6 +533,62 @@ function createExtensionHarness({
   assert.equal(startCalls, 2)
   assert.equal(h.stored.pendingJob?.jobId, 10)
   assert.equal(h.stored.pendingCommandStart, undefined)
+}
+
+// An acknowledged command whose content script never invokes the callback must fail before start.
+{
+  const h = createExtensionHarness({
+    readyAttempts: 50,
+    readyPollMs: 10,
+    onPoll: () => {
+      const response = managedPollPayload()
+      response.command.expiresAt = new Date(Date.now() + 180).toISOString()
+      return response
+    },
+    onSendMessage: (_id, message) =>
+      message.type === 'AUTOFLOW_MARKETPLACE_SESSION_STATUS' ? { __noResponse: true } : {},
+  })
+  const completed = await Promise.race([
+    h.runQueue().then(() => true),
+    h.settle(600).then(() => false),
+  ])
+  assert.equal(completed, true)
+  assert.equal(
+    h.requests.some((r) => r.url.endsWith('/start')),
+    false,
+  )
+  assert.equal(h.stored.activeCommandInit, undefined)
+  assert.equal(
+    h.requests.filter((r) => r.url.endsWith('/ack')).at(-1).body.reason,
+    'pre_start_command_expired',
+  )
+}
+
+// The browser can reject tab creation after the server has acknowledged delivery.
+{
+  let attempts = 0
+  const h = createExtensionHarness({
+    onTabCreate: () => {
+      if (++attempts === 1) throw new Error('browser refused tab creation')
+    },
+    onPoll: () =>
+      managedPollPayload({
+        commandUid: attempts ? 'cmd_nav_loop_0002' : 'cmd_nav_loop_0001',
+      }),
+  })
+  await h.runQueue()
+  assert.equal(
+    h.requests.filter((r) => r.url.endsWith('/ack')).at(-1).body.reason,
+    'tab_create_failed',
+  )
+  assert.equal(h.stored.activeCommandInit, undefined)
+  assert.equal(
+    h.requests.some((r) => r.url.endsWith('/start')),
+    false,
+  )
+  await h.runQueue()
+  assert.equal(h.createdTabs.length, 1)
+  assert.equal(h.stored.pendingJob?.commandUid, 'cmd_nav_loop_0002')
 }
 
 // Scenario 9: Service worker suspension with persisted activeCommandInit + open tab -> reuses tab without reload/recreate.

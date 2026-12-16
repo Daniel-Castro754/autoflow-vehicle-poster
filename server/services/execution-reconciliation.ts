@@ -18,7 +18,7 @@ export type ReconciliationClassification =
   | 'manual_review_required'
 
 // Recovery cannot compete with an active execution for the same vehicle.
-export function vehicleRecoveryConflict(
+export function conflictingVehicleRecoveryJob(
   db: DatabaseSync,
   org: number,
   vehicleId: number,
@@ -28,6 +28,7 @@ export function vehicleRecoveryConflict(
   const siblings = db
     .prepare(
       `SELECT j.id,j.status,
+        CASE WHEN j.lease_token IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP THEN 1 ELSE 0 END leased,
         EXISTS(SELECT 1 FROM central_execution_commands c
           WHERE c.organization_id=j.organization_id AND c.publication_job_id=j.id
             AND c.command_purpose='draft_validation' AND c.delivery_state='started'
@@ -36,15 +37,33 @@ export function vehicleRecoveryConflict(
       AND (j.status IN ('filling','awaiting_confirmation')
         OR (j.lease_token IS NOT NULL AND datetime(j.lease_expires_at)>CURRENT_TIMESTAMP))`,
     )
-    .all(org, vehicleId, jobId) as Array<{ id: number; status: string; validating: number }>
-  return siblings.some(
-    (other) =>
-      other.validating === 1 ||
-      (draft &&
-        (other.status !== 'awaiting_confirmation' ||
-          openResultConflict(db, org, other.id) ||
-          fullHistoryPublicationMayExist(db, org, other.id))),
+    .all(org, vehicleId, jobId) as Array<{
+    id: number
+    status: string
+    leased: number
+    validating: number
+  }>
+  return (
+    siblings.find(
+      (other) =>
+        other.validating === 1 ||
+        (draft &&
+          (other.leased === 1 ||
+            other.status !== 'awaiting_confirmation' ||
+            openResultConflict(db, org, other.id) ||
+            fullHistoryPublicationMayExist(db, org, other.id))),
+    )?.id ?? null
   )
+}
+
+export function vehicleRecoveryConflict(
+  db: DatabaseSync,
+  org: number,
+  vehicleId: number,
+  jobId: number,
+  draft: boolean,
+) {
+  return conflictingVehicleRecoveryJob(db, org, vehicleId, jobId, draft) !== null
 }
 
 export type JobReconciliationAssessment = {
