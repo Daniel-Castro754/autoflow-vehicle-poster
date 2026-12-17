@@ -281,6 +281,44 @@ try {
     body: JSON.stringify({ email: server.email, password: server.password }),
   })
   const client = createApiClient(server.base, login.token)
+  const seedDb = new DatabaseSync(join(server.dataDir, 'autoflow.db'))
+  const date = '2026-05-02T18:00:00Z'
+  const expected = new Map()
+  try {
+    const { organization_id: org } = seedDb.prepare('SELECT organization_id FROM users').get()
+    const { lastInsertRowid: vehicle } = seedDb
+      .prepare(
+        "INSERT INTO vehicles(organization_id,year,make,model,price,status) VALUES(?,2024,'A','B',56000,'Pronto')",
+      )
+      .run(org)
+    const addJob = seedDb.prepare(
+      "INSERT INTO publication_jobs(organization_id,vehicle_id,status,created_at,fill_report) VALUES(?,?,'completed',?,?)",
+    )
+    const addListing = seedDb.prepare(
+      'INSERT INTO publication_listing_ledger(organization_id,vehicle_id,publication_job_id,external_listing_id) VALUES(?,?,?,?)',
+    )
+    const evidence = { listingState: 'active', clickDispatched: true, published: true }
+    for (const [report, status, hasListing] of [
+      ['', 'completed', true],
+      ['{', 'completed', true],
+      [JSON.stringify(evidence), 'confirmed', true],
+      [JSON.stringify({ listingState: 'active', published: true }), 'completed', true],
+      [JSON.stringify(evidence), 'completed', false],
+    ]) {
+      const { lastInsertRowid: job } = addJob.run(org, vehicle, date, report)
+      if (hasListing) addListing.run(org, vehicle, job, String(job))
+      expected.set(Number(job), status)
+    }
+  } finally {
+    seedDb.close()
+  }
+  const seededCalendar = await client('/publication-channels/calendar?month=2026-05')
+  assert.equal(seededCalendar.configured, false)
+  assert.deepEqual(new Map(seededCalendar.entries.map(({ id, status }) => [id, status])), expected)
+  assert.equal(
+    seededCalendar.metrics.find(({ provider }) => provider === 'marketplace').confirmed,
+    1,
+  )
   const calendar = await client('/publication-channels/calendar')
   assert.equal(calendar.configured, false)
   assert.equal(calendar.metrics.length, 4)
