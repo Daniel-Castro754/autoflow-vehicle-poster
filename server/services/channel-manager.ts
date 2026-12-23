@@ -256,8 +256,11 @@ export function createChannelManager(
       UNION ALL SELECT j.id,'marketplace',COALESCE(a.label,''),unixepoch(COALESCE(j.scheduled_at,j.created_at))*1000,
         CASE WHEN j.status='completed' AND EXISTS(SELECT 1 FROM publication_listing_ledger l
            WHERE l.publication_job_id=j.id AND l.organization_id=j.organization_id AND l.status='active' AND l.external_listing_id IS NOT NULL)
-           AND json_valid(j.fill_report) AND json_extract(j.fill_report,'$.listingState')='active'
-           AND json_extract(j.fill_report,'$.clickDispatched')=1 AND json_extract(j.fill_report,'$.published')=1
+           AND CASE WHEN json_valid(j.fill_report) THEN
+             json_extract(j.fill_report,'$.listingState')='active'
+             AND json_extract(j.fill_report,'$.clickDispatched')=1
+             AND json_extract(j.fill_report,'$.published')=1
+           ELSE 0 END
            THEN 'confirmed' ELSE j.status END,'','','',v.make||' '||v.model||' '||v.year
         FROM publication_jobs j JOIN vehicles v ON v.id=j.vehicle_id AND v.organization_id=j.organization_id
         LEFT JOIN social_accounts a ON a.id=j.social_account_id AND a.organization_id=j.organization_id
