@@ -16,6 +16,10 @@ import {
   saveCampaignSettings,
 } from '../server/services/campaign-distribution.ts'
 import { expireStaleExecutionCommands } from '../server/services/central-orchestrator.ts'
+import {
+  hasUnmeteredImmediateCampaignJob,
+  centralProfileEligibleForRouting,
+} from '../server/services/autonomy-guard.ts'
 
 async function spawnServerOnDataDir(dataDir) {
   const port = await pickFreePort()
@@ -480,6 +484,33 @@ try {
     idempotencyKey: 'camp_test_click_001',
     triggerSource: 'immediate_publish',
   }
+  db.prepare(
+    'UPDATE organization_settings SET daily_limit=1,execution_interval_minutes=25 WHERE organization_id=?',
+  ).run(owner.org)
+  db.prepare(
+    'UPDATE autonomy_policies SET enabled=0,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE organization_id=?',
+  ).run(owner.org)
+  const stoppedPolicy = db
+    .prepare('SELECT revision FROM autonomy_policies WHERE organization_id=?')
+    .get(owner.org)
+  const limitedPreview = await api(
+    `/campaigns/preview?accountIds=${p1.id},${p2.id},${p3.id}&strategy=balanced_rotation&maxGroupsPerJob=3&triggerSource=campaign_center`,
+  )
+  assert.equal(
+    limitedPreview.preview.jobsToCreate,
+    0,
+    'other campaign triggers retain central authorization',
+  )
+  assert.equal(limitedPreview.preview.blockCounts.central_disabled, 6)
+  const immediatePreview = await api(
+    `/campaigns/preview?accountIds=${p1.id},${p2.id},${p3.id}&strategy=balanced_rotation&maxGroupsPerJob=3&triggerSource=immediate_publish`,
+  )
+  assert.equal(
+    immediatePreview.preview.jobsToCreate,
+    6,
+    'immediate launch bypasses central and profile capacity limits',
+  )
+  assert.equal(immediatePreview.preview.blockCounts.central_disabled, undefined)
   const camp1Res = await api('/campaigns/launch', {
     method: 'POST',
     body: JSON.stringify(launchPayload),
@@ -491,6 +522,46 @@ try {
   assert.equal(camp1.jobsCreated, 6)
   assert.equal(camp1.jobsSkipped, 3)
   assert.ok(camp1.grossMembersDisclaimer.includes('Não representa alcance real'))
+  const campaignAuthorization = db
+    .prepare('SELECT unmetered_immediate unmeteredImmediate FROM campaigns WHERE id=?')
+    .get(camp1.id)
+  assert.equal(campaignAuthorization.unmeteredImmediate, 1)
+  assert.equal(hasUnmeteredImmediateCampaignJob(db, owner.org, p1.id), true)
+  assert.equal(centralProfileEligibleForRouting(db, owner.org, p1.id).eligible, true)
+  const immediateDispatch = await api('/extension/commands/poll', {
+    method: 'POST',
+    body: JSON.stringify({
+      accountId: p1.id,
+      instanceId: instances[p1.id],
+      protocol: 3,
+      receivedRevision: stoppedPolicy.revision,
+      localPause: 'none',
+      autoRun: true,
+      facebookSession: { ready: true, reason: '' },
+      autonomyApplication: {
+        instanceId: instances[p1.id],
+        revision: stoppedPolicy.revision,
+        running: false,
+      },
+    }),
+  })
+  assert.ok(
+    immediateDispatch.command,
+    `authorized immediate campaign dispatches with central authorization off: ${JSON.stringify(immediateDispatch)}`,
+  )
+  assert.equal(immediateDispatch.command.immediateCampaignOverride, true)
+  db.prepare(
+    "UPDATE central_execution_commands SET delivery_state='expired' WHERE command_uid=?",
+  ).run(immediateDispatch.command.commandUid)
+  db.prepare(
+    'UPDATE autonomy_policies SET enabled=1,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE organization_id=?',
+  ).run(owner.org)
+  rev = db
+    .prepare('SELECT revision FROM autonomy_policies WHERE organization_id=?')
+    .get(owner.org).revision
+  db.prepare(
+    'UPDATE organization_settings SET daily_limit=30,execution_interval_minutes=0 WHERE organization_id=?',
+  ).run(owner.org)
 
   // Repeated click #1: SAME idempotencyKey -> MUST return exact same campaign idempotently!
   const dupClick1 = await api('/campaigns/launch', {
@@ -740,15 +811,15 @@ try {
       }),
     })
   }
-  // Verify operational cooldown is respected right after publishing before clearing for fast test pacing!
+  // Immediate campaigns bypass profile cooldowns until their own jobs finish.
   const p1CooldownPoll = await syncAndPoll(p1.id)
-  assert.equal(p1CooldownPoll.decision, 'blocked_interval')
+  assert.equal(p1CooldownPoll.decision, 'dispatched')
   db.prepare(
     'UPDATE social_accounts SET next_publication_allowed_at=NULL WHERE organization_id=?',
   ).run(owner.org)
 
   // P1 & P3 automatically receive their NEXT sequential job (V2)!
-  const poll1Next = await syncAndPoll(p1.id)
+  const poll1Next = p1CooldownPoll
   const poll3Next = await syncAndPoll(p3.id)
   assert.equal(poll1Next.decision, 'dispatched')
   assert.equal(poll3Next.decision, 'dispatched')

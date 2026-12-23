@@ -8,6 +8,7 @@ import { autonomyProfilePolicy, AutonomyPolicyError } from './autonomy-policy.ts
 import {
   centralManaged,
   centralReservationGuard,
+  hasUnmeteredImmediateCampaignJob,
   hasConflictingListing,
   type ActiveAutonomyMode,
   type AutonomyMode,
@@ -155,6 +156,7 @@ export type SerializedExecutionCommand = {
   document: string
   documentId: string
   redelivered?: boolean
+  immediateCampaignOverride?: boolean
 }
 
 type CommandRow = {
@@ -236,6 +238,17 @@ function serializeCommand(row: CommandRow, redelivered = false): SerializedExecu
     documentId: row.documentId || '',
     ...(redelivered ? { redelivered: true } : {}),
   }
+}
+
+function serializeCommandForDelivery(
+  db: DatabaseSync,
+  row: CommandRow,
+  redelivered = false,
+): SerializedExecutionCommand {
+  const command = serializeCommand(row, redelivered)
+  if (hasUnmeteredImmediateCampaignJob(db, row.organizationId, row.accountId, row.jobId))
+    command.immediateCampaignOverride = true
+  return command
 }
 
 const alwaysRecordDecisions = new Set([
@@ -1061,7 +1074,13 @@ export function expireStaleExecutionCommandsInTx(
       : Boolean(job && job.status === 'pending')
 
     let revokeReason = ''
-    if (!policy || policy.managed !== 1 || policy.enabled !== 1) revokeReason = 'central_disabled'
+    if (
+      !policy ||
+      policy.managed !== 1 ||
+      (policy.enabled !== 1 &&
+        !hasUnmeteredImmediateCampaignJob(db, cmd.organizationId, cmd.accountId, cmd.jobId))
+    )
+      revokeReason = 'central_disabled'
     else if (policy.revision !== cmd.policyRevision) revokeReason = 'policy_revision_changed'
     else if (
       !account ||
@@ -1508,7 +1527,12 @@ export function pollExecutionCommand(
       }
     }
 
-    if (!policy || policy.managed !== 1 || policy.enabled !== 1) {
+    const hasImmediateCampaignJob = hasUnmeteredImmediateCampaignJob(
+      db,
+      auth.organizationId,
+      accountId,
+    )
+    if (!policy || policy.managed !== 1 || (policy.enabled !== 1 && !hasImmediateCampaignJob)) {
       return finishNoCommand(
         'blocked_policy',
         'Autorização global da Central de Autonomia desligada.',
@@ -1696,7 +1720,7 @@ export function pollExecutionCommand(
         nextScheduledAt,
         decision: 'selector_recovery_dispatched',
         reason: recovery.reason,
-        command: serializeCommand(createdRow),
+        command: serializeCommandForDelivery(db, createdRow),
         ...(autonomyRelease ? { autonomyRelease } : {}),
       }
     }
@@ -1890,8 +1914,8 @@ export function pollExecutionCommand(
                 `Execução do trabalho #${existingForAccount.jobId} já iniciada na aba ${existingForAccount.tabId}; recupere a identidade local via /start.`,
                 account.mode,
                 {
-                  activeCommand: serializeCommand(existingForAccount),
-                  recoveryCommand: serializeCommand(existingForAccount, true),
+                  activeCommand: serializeCommandForDelivery(db, existingForAccount),
+                  recoveryCommand: serializeCommandForDelivery(db, existingForAccount, true),
                 },
               )
             }
@@ -2051,7 +2075,7 @@ export function pollExecutionCommand(
           'execution_in_progress',
           `Execução do trabalho #${existingForAccount.jobId} já está em andamento.`,
           account.mode,
-          { activeCommand: serializeCommand(existingForAccount) },
+          { activeCommand: serializeCommandForDelivery(db, existingForAccount) },
         )
       }
       if (receivedRevision !== policy.revision) {
@@ -2140,7 +2164,7 @@ export function pollExecutionCommand(
         nextScheduledAt,
         decision: 'command_redelivered',
         reason: `Reenvio idempotente do comando para o trabalho #${redeliveredRow.jobId}.`,
-        command: serializeCommand(redeliveredRow, true),
+        command: serializeCommandForDelivery(db, redeliveredRow, true),
         ...(autonomyRelease ? { autonomyRelease } : {}),
       }
     }
@@ -2257,8 +2281,8 @@ export function pollExecutionCommand(
             recoveryResult.failureDomain === 'audience_availability' &&
             account.mode === 'full' &&
             account.paused === 0 &&
-            !capacity.blockedByDailyLimit &&
-            capacity.retryAfterSeconds <= 0
+            (hasImmediateCampaignJob ||
+              (!capacity.blockedByDailyLimit && capacity.retryAfterSeconds <= 0))
           ) {
             const recoveryVehicle = db
               .prepare(
@@ -2466,14 +2490,14 @@ export function pollExecutionCommand(
       }
     }
 
-    if (capacity.blockedByDailyLimit) {
+    if (!hasImmediateCampaignJob && capacity.blockedByDailyLimit) {
       return finishNoCommand(
         'blocked_capacity',
         `Limite diário do perfil atingido (${capacity.used}/${capacity.dailyLimit}).`,
         account.mode,
       )
     }
-    if (capacity.retryAfterSeconds > 0) {
+    if (!hasImmediateCampaignJob && capacity.retryAfterSeconds > 0) {
       return finishNoCommand(
         'blocked_interval',
         `Aguardando intervalo operacional (${capacity.retryAfterSeconds}s restantes).`,
@@ -2495,9 +2519,17 @@ export function pollExecutionCommand(
            AND (j.scheduled_at IS NULL OR datetime(j.scheduled_at)<=CURRENT_TIMESTAMP)
            AND j.publish_attempt_at IS NULL
            AND (j.lease_expires_at IS NULL OR datetime(j.lease_expires_at)<=CURRENT_TIMESTAMP)
+           AND (?=0 OR EXISTS (
+             SELECT 1 FROM campaign_jobs cj
+             JOIN campaigns c ON c.id=cj.campaign_id AND c.organization_id=cj.organization_id
+             WHERE cj.organization_id=j.organization_id AND cj.publication_job_id=j.id
+               AND cj.social_account_id=j.social_account_id
+               AND c.trigger_source='immediate_publish' AND c.unmetered_immediate=1
+               AND c.status IN ('active','partial') AND cj.disposition IN ('created','expedited')
+           ))
          ORDER BY j.queue_priority ASC, COALESCE(j.scheduled_at, j.created_at) ASC, j.id ASC`,
       )
-      .all(auth.organizationId, accountId) as Array<{
+      .all(auth.organizationId, accountId, hasImmediateCampaignJob ? 1 : 0) as Array<{
       id: number
       vehicleId: number
       status: string
@@ -2757,7 +2789,7 @@ export function pollExecutionCommand(
       nextScheduledAt,
       decision: 'dispatched',
       reason: `Comando emitido para o trabalho #${selected.id} em modo ${activeMode}.`,
-      command: serializeCommand(createdRow),
+      command: serializeCommandForDelivery(db, createdRow),
       ...(autonomyRelease ? { autonomyRelease } : {}),
     }
   } catch (error) {
@@ -2904,7 +2936,8 @@ export function acknowledgeExecutionCommand(
       if (
         !policy ||
         policy.managed !== 1 ||
-        policy.enabled !== 1 ||
+        (policy.enabled !== 1 &&
+          !hasUnmeteredImmediateCampaignJob(db, auth.organizationId, accountId, cmd.jobId)) ||
         policy.revision !== cmd.policyRevision
       ) {
         db.prepare(
@@ -3314,7 +3347,12 @@ export function startExecutionCommand(
       )
       .get(auth.organizationId) as
       { managed: number; enabled: number; revision: number } | undefined
-    if (!livePolicy || livePolicy.managed !== 1 || livePolicy.enabled !== 1)
+    if (
+      !livePolicy ||
+      livePolicy.managed !== 1 ||
+      (livePolicy.enabled !== 1 &&
+        !hasUnmeteredImmediateCampaignJob(db, auth.organizationId, accountId, cmd.jobId))
+    )
       throw new CentralCommandError(
         409,
         'Autorização global da Central de Autonomia desligada.',
@@ -3653,7 +3691,12 @@ export function startExecutionCommand(
         )
         .get(auth.organizationId) as
         { managed: number; enabled: number; revision: number } | undefined
-      if (!livePolicy || livePolicy.managed !== 1 || livePolicy.enabled !== 1)
+      if (
+        !livePolicy ||
+        livePolicy.managed !== 1 ||
+        (livePolicy.enabled !== 1 &&
+          !hasUnmeteredImmediateCampaignJob(db, auth.organizationId, accountId, cmd.jobId))
+      )
         throw new CentralCommandError(
           409,
           'Autorização global da Central de Autonomia desligada.',
@@ -4458,7 +4501,7 @@ export function issueManualExecutionCommand(
     })
     db.exec('COMMIT')
     inTx = false
-    return { ok: true, command: serializeCommand(createdRow) }
+    return { ok: true, command: serializeCommandForDelivery(db, createdRow) }
   } catch (error) {
     if (inTx) {
       try {

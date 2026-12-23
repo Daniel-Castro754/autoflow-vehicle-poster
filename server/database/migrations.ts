@@ -1184,6 +1184,18 @@ const migrations: Migration[] = [
       source_hash TEXT NOT NULL, encrypted_token TEXT NOT NULL, expires_at INTEGER NOT NULL
     );`,
   },
+  {
+    version: 47,
+    columns: [
+      [
+        'campaigns',
+        'unmetered_immediate',
+        'INTEGER NOT NULL DEFAULT 0 CHECK(unmetered_immediate IN (0,1))',
+      ],
+    ],
+    sql: `CREATE INDEX IF NOT EXISTS idx_campaign_unmetered_active
+      ON campaigns(organization_id,unmetered_immediate,status,id DESC);`,
+  },
 ]
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {

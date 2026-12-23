@@ -1126,7 +1126,7 @@ export function CampaignsCenterView({
         onClose={() => setLaunchOpen(false)}
         api={api}
         notify={notify}
-        triggerSource="campaign_center"
+        triggerSource="immediate_publish"
         onLaunched={(campaignId) => {
           void loadOverview(undefined, campaignId)
         }}

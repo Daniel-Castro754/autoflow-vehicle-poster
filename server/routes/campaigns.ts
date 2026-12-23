@@ -53,10 +53,11 @@ export async function handleCampaignsRoute(
       const strategy = url.searchParams.get('strategy') || undefined
       const maxRaw = url.searchParams.get('maxGroupsPerJob')
       const maxGroupsPerJob = maxRaw !== null && maxRaw !== '' ? Number(maxRaw) : undefined
+      const triggerSource = url.searchParams.get('triggerSource') || undefined
       const preview = previewCampaignLaunch(
         db,
         auth,
-        { accountIds, vehicleIds, strategy, maxGroupsPerJob },
+        { accountIds, vehicleIds, strategy, maxGroupsPerJob, triggerSource },
         deps,
       )
       send(res, 200, { ok: true, preview })

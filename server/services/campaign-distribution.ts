@@ -1640,6 +1640,7 @@ export function listCampaignProfiles(
   organizationId: number,
   rankedGroups?: RankedGroupItem[],
   nowMs = Date.now(),
+  options: { unmeteredImmediate?: boolean } = {},
 ): CampaignProfileSummary[] {
   const policyRow = db
     .prepare(
@@ -1697,7 +1698,7 @@ export function listCampaignProfiles(
     } else if (acc.automationPaused === 1) {
       blockReason = 'profile_paused'
       blockMessage = acc.automationPauseReason || 'Automação pausada neste perfil.'
-    } else if (centralManaged && !centralEnabled) {
+    } else if (centralManaged && !centralEnabled && !options.unmeteredImmediate) {
       blockReason = 'central_disabled'
       blockMessage = 'Autorização global da Central de Autonomia está desligada.'
     } else if (centralManaged && acc.autonomyMode === 'disabled') {
@@ -1747,6 +1748,7 @@ function evaluateCampaignPlan(
     roundNumber: number
     cooldownHours: number
     nowMs: number
+    unmeteredImmediate: boolean
   },
   deps: Pick<
     CampaignLaunchDeps,
@@ -1760,7 +1762,9 @@ function evaluateCampaignPlan(
     nowMs: input.nowMs,
     groupTarget: deps.groupTarget,
   })
-  const allProfiles = listCampaignProfiles(db, org, rankedGroups, input.nowMs)
+  const allProfiles = listCampaignProfiles(db, org, rankedGroups, input.nowMs, {
+    unmeteredImmediate: input.unmeteredImmediate,
+  })
   const profileMap = new Map(allProfiles.map((p) => [p.id, p]))
   const selectedProfiles = input.accountIds
     .map((id) => profileMap.get(id))
@@ -2081,7 +2085,9 @@ function evaluateCampaignPlan(
       }
 
       // Needs a NEW job -> verify remaining daily quota for this profile!
-      const quotaLeft = remainingCreateQuota.get(profile.id) ?? 0
+      const quotaLeft = input.unmeteredImmediate
+        ? Number.MAX_SAFE_INTEGER
+        : (remainingCreateQuota.get(profile.id) ?? 0)
       if (quotaLeft <= 0) {
         pairs.push({
           vehicleId: v.id,
@@ -2096,7 +2102,7 @@ function evaluateCampaignPlan(
         })
         continue
       }
-      remainingCreateQuota.set(profile.id, quotaLeft - 1)
+      if (!input.unmeteredImmediate) remainingCreateQuota.set(profile.id, quotaLeft - 1)
 
       const waveIndex = waveIndexByAccount.get(profile.id) || 0
       waveIndexByAccount.set(profile.id, waveIndex + 1)
@@ -2196,6 +2202,12 @@ export function previewCampaignLaunch(
   const strategy = sanitizeCampaignStrategy(input.strategy, settings.defaultStrategy)
   const maxGroupsPerJob = sanitizeMaxGroupsPerJob(input.maxGroupsPerJob, settings.maxGroupsPerJob)
   const weights = parseAndValidateWeights(input.weights, settings.weights)
+  const triggerSource =
+    input.triggerSource === 'immediate_publish'
+      ? 'immediate_publish'
+      : input.triggerSource === 'campaign_center' || input.triggerSource === 'api'
+        ? input.triggerSource
+        : 'api'
 
   const nextRound = hasCampaignTables(db)
     ? (
@@ -2219,6 +2231,7 @@ export function previewCampaignLaunch(
       roundNumber: nextRound,
       cooldownHours: settings.rotationCooldownHours,
       nowMs,
+      unmeteredImmediate: triggerSource === 'immediate_publish',
     },
     deps,
   )
@@ -2326,9 +2339,11 @@ export function launchImmediateCampaign(
   const maxGroupsPerJob = sanitizeMaxGroupsPerJob(input.maxGroupsPerJob, settings.maxGroupsPerJob)
   const weights = parseAndValidateWeights(input.weights, settings.weights)
   const triggerSource =
-    input.triggerSource === 'campaign_center' || input.triggerSource === 'api'
-      ? input.triggerSource
-      : 'immediate_publish'
+    input.triggerSource === 'immediate_publish'
+      ? 'immediate_publish'
+      : input.triggerSource === 'campaign_center' || input.triggerSource === 'api'
+        ? input.triggerSource
+        : 'api'
 
   const rawKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : ''
   if (rawKey && !/^[a-zA-Z0-9._:-]{8,120}$/.test(rawKey)) {
@@ -2410,6 +2425,7 @@ export function launchImmediateCampaign(
         roundNumber: nextRound,
         cooldownHours: settings.rotationCooldownHours,
         nowMs,
+        unmeteredImmediate: triggerSource === 'immediate_publish',
       },
       deps,
     )
@@ -2473,18 +2489,19 @@ export function launchImmediateCampaign(
     const campRes = db
       .prepare(
         `INSERT INTO campaigns
-          (organization_id,name,trigger_source,idempotency_key,request_fingerprint,
+          (organization_id,name,trigger_source,unmetered_immediate,idempotency_key,request_fingerprint,
            strategy,max_groups_per_job,weights_json,selected_account_ids_json,
            status,round_number,total_vehicles_evaluated,total_pairs_evaluated,
            jobs_created,jobs_expedited,jobs_skipped,total_assigned_groups,
            gross_potential_members,has_approximate_members,unknown_member_groups_count,
            created_by,completed_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         auth.organizationId,
         campaignName,
         triggerSource,
+        triggerSource === 'immediate_publish' ? 1 : 0,
         idempotencyKey,
         requestFingerprint,
         strategy,

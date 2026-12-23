@@ -1175,6 +1175,33 @@ const prepareRequests = (result) => result.requests.filter((r) => r.url.includes
   assert.equal(startedBody.policyRevision, 12)
 }
 
+// 2a. Immediate campaign permit works with Central disabled, without enabling general dispatch.
+{
+  const immediateCmd = managedCommand({
+    commandUid: 'cmd_central_immediate_01',
+    immediateCampaignOverride: true,
+    triggerSource: 'immediate_publish',
+  })
+  const result = await runConsumer(
+    {},
+    { pollResponse: managedPoll(false, 'supervised', immediateCmd), startMode: 'supervised' },
+    managedSettings,
+  )
+  assert.equal(ackRequests(result).length, 1)
+  assert.equal(JSON.parse(ackRequests(result)[0].options.body).status, 'accepted')
+  assert.equal(startRequests(result).length, 1)
+  assert.equal(result.createdTabs.length, 1)
+
+  const ordinaryCmd = managedCommand({ commandUid: 'cmd_central_ordinary_while_disabled' })
+  const rejected = await runConsumer(
+    {},
+    { pollResponse: managedPoll(false, 'supervised', ordinaryCmd), startMode: 'supervised' },
+    managedSettings,
+  )
+  assert.equal(startRequests(rejected).length, 0)
+  assert.equal(rejected.createdTabs.length, 0)
+}
+
 // 3. Manual mode: waiting without command keeps autoRun=false; explicit operator command executes with autoPublish=false!
 {
   const waiting = await runConsumer(

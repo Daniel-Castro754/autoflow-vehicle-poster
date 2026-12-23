@@ -140,7 +140,8 @@ export function centralProfileEligibleForRouting(
     .get(org) as Policy | undefined
   if (!policy || policy.centralManaged !== 1)
     return { eligible: false, mode: 'disabled', reason: 'not_managed' }
-  if (policy.enabled !== 1) return { eligible: false, mode: 'disabled', reason: 'central_disabled' }
+  if (policy.enabled !== 1 && !hasUnmeteredImmediateCampaignJob(db, org, accountId))
+    return { eligible: false, mode: 'disabled', reason: 'central_disabled' }
   const account = db
     .prepare(
       `SELECT a.automation_paused paused,a.status,a.platform,a.browser_profile profile,
@@ -181,6 +182,47 @@ export function centralProfileEligibleForRouting(
   return { eligible: true, mode: account.mode, reason: 'ok' }
 }
 
+/** Explicit admin launches through “Publicar veículos disponíveis agora” get a
+ * campaign-scoped authorization. It applies only to new immediate campaigns,
+ * only while their linked jobs are unresolved, and never to scheduled/API work.
+ * Missing campaign schema fails closed for legacy/minimal test databases.
+ */
+export function hasUnmeteredImmediateCampaignJob(
+  db: DatabaseSync,
+  org: number,
+  accountId: number | undefined,
+  jobId?: number,
+): boolean {
+  try {
+    const row = db
+      .prepare(
+        `SELECT 1 ok
+         FROM campaign_jobs cj
+         JOIN campaigns c ON c.id=cj.campaign_id AND c.organization_id=cj.organization_id
+         JOIN publication_jobs j ON j.id=cj.publication_job_id AND j.organization_id=cj.organization_id
+         WHERE cj.organization_id=? AND (? IS NULL OR cj.social_account_id=?)
+           AND c.trigger_source='immediate_publish' AND c.unmetered_immediate=1
+           AND c.status IN ('active','partial') AND cj.disposition IN ('created','expedited')
+           AND j.paused=0 AND j.extension_visible=1
+           AND j.status IN ('pending','filling','awaiting_confirmation')
+           AND (? IS NULL OR j.id=?)
+           AND (? IS NOT NULL OR j.status='pending')
+         LIMIT 1`,
+      )
+      .get(
+        org,
+        accountId ?? null,
+        accountId ?? null,
+        jobId ?? null,
+        jobId ?? null,
+        jobId ?? null,
+      ) as { ok?: number } | undefined
+    return row?.ok === 1
+  } catch {
+    return false
+  }
+}
+
 /** Server policy is authoritative. In central-managed organizations, extensions
  * cannot self-select jobs via legacy or protocol 2 payloads; a server-issued
  * protocol 3 execution command bound to org, profile, instance, job, revision
@@ -204,7 +246,12 @@ export function centralReservationGuard(
       ? { managed: false, allowed: true }
       : { managed: true, allowed: false, reason: 'managed_policy_unavailable' }
   const deny = (reason: string): GuardResult => ({ managed: true, allowed: false, reason })
-  if (!p || p.centralManaged !== 1 || p.enabled !== 1) return deny('central_disabled')
+  if (
+    !p ||
+    p.centralManaged !== 1 ||
+    (p.enabled !== 1 && !hasUnmeteredImmediateCampaignJob(db, org, accountId, jobId))
+  )
+    return deny('central_disabled')
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return deny('protocol_required')
   const input = raw as Record<string, unknown>
   if (input.protocol !== 3) return deny('protocol_upgrade_required')
@@ -437,7 +484,12 @@ export function centralPublishGuard(
     .get(org) as Policy | undefined
   if (p?.centralManaged === 0) return { managed: false, allowed: true }
   const deny = (reason: string): PublishGuardResult => ({ managed: true, allowed: false, reason })
-  if (!p || p.centralManaged !== 1 || p.enabled !== 1) return deny('central_disabled')
+  if (
+    !p ||
+    p.centralManaged !== 1 ||
+    (p.enabled !== 1 && !hasUnmeteredImmediateCampaignJob(db, org, undefined, jobId))
+  )
+    return deny('central_disabled')
 
   const job = db
     .prepare(
@@ -653,7 +705,12 @@ export function centralExecutionStepGuard(
     reason,
   })
   if (!p || p.centralManaged !== 1) return deny('central_disabled')
-  if (step !== 'publish_not_clicked' && p.enabled !== 1) return deny('central_disabled')
+  if (
+    step !== 'publish_not_clicked' &&
+    p.enabled !== 1 &&
+    !hasUnmeteredImmediateCampaignJob(db, org, accountId, jobId)
+  )
+    return deny('central_disabled')
   if (!context.leaseToken) return deny('lease_mismatch')
 
   const command = db
