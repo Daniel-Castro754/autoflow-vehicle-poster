@@ -1183,7 +1183,7 @@ function isValidCentralCommand(cmd, policy, accountId, instanceId) {
     cmd.jobId > 0 &&
     cmd.accountId === accountId &&
     cmd.instanceId === instanceId &&
-    policy?.enabled === true &&
+    (policy?.enabled === true || cmd.immediateCampaignOverride === true) &&
     cmd.policyRevision === policy.revision &&
     ['manual', 'supervised', 'full'].includes(cmd.mode) &&
     cmd.mode === policy.profile?.desiredMode &&

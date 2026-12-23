@@ -5,11 +5,11 @@ globalThis.AUTOFLOW_EXTENSION_BUILD = Object.freeze({
   executionEngineVersion: '2026.12.4',
   evidenceContractVersion: '2026.12.4',
   protocolVersion: 3,
-  buildFingerprint: 'bf27497f538a4b49',
+  buildFingerprint: 'cfed8de5d322d7d6',
   componentHashes: {
     selectorsHash: 'e9c89ef195ee',
     engineHash: '82424d4ea942',
-    backgroundHash: '01f2bd7a0917',
+    backgroundHash: 'f9f43d9e0ac3',
     manifestHash: '5b982aa26a56',
     uiHash: 'ae95dd59715d',
   },

@@ -116,6 +116,7 @@ export function ImmediateCampaignModal({
       accountIds: selectedKey,
       strategy,
       maxGroupsPerJob: String(maxGroupsPerJob),
+      triggerSource,
     })
     void (async () => {
       try {
@@ -135,7 +136,7 @@ export function ImmediateCampaignModal({
       active = false
       controller.abort()
     }
-  }, [open, api, selectedKey, strategy, maxGroupsPerJob, previewRequestKey])
+  }, [open, api, selectedKey, strategy, maxGroupsPerJob, previewRequestKey, triggerSource])
 
   const loadingInit = open && loadedOpenCount === 0 && profiles.length === 0
   const preview = selectedKey && previewState.key === previewRequestKey ? previewState.data : null
@@ -210,7 +211,8 @@ export function ImmediateCampaignModal({
             <h2 id="camp-launch-title">Publicar veículos disponíveis agora</h2>
             <p>
               Avalia o estoque apto para cada perfil selecionado, distribui grupos sem colisão e
-              despacha pelo orquestrador central no modo Full.
+              despacha pelo orquestrador central no modo Full, sem cota diária nem intervalo
+              operacional para esta publicação imediata.
             </p>
           </div>
           <button
@@ -266,7 +268,9 @@ export function ImmediateCampaignModal({
                     </div>
                     <div className="camp-profile-chip__meta">
                       <span>
-                        Cota: {profile.queuedToday}/{profile.dailyLimit}
+                        {triggerSource === 'immediate_publish'
+                          ? 'Sem limite de publicações nesta ação'
+                          : `Cota: ${profile.queuedToday}/${profile.dailyLimit}`}
                       </span>
                       <span>{profile.eligibleGroupCount} grupos aptos</span>
                     </div>
